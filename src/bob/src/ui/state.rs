@@ -332,18 +332,41 @@ pub(super) struct Viewport {
     pub rows: Vec<Anchor>,
     pub top: usize,
     pub height: usize,
-    pending_scroll: isize,
+    pub(super) pending_scroll: isize,
     pending_follow: bool,
+    /// Only a window of the transcript is laid out; these say whether rows
+    /// were left out before and after it.
+    pub more_above: bool,
+    pub more_below: bool,
 }
 impl Viewport {
-    pub fn scroll(&mut self, delta: isize) {
+    /// Scrolls within the laid-out rows. Movement past their edge, when more
+    /// transcript lies beyond it, is carried to the next layout and returned.
+    pub fn scroll(&mut self, delta: isize) -> isize {
+        if delta == isize::MAX {
+            self.top = self.rows.len().saturating_sub(self.height);
+            self.anchor = None;
+            self.pending_scroll = 0;
+            self.pending_follow = false;
+            return 0;
+        }
         let max = self.rows.len().saturating_sub(self.height);
+        let old_top = self.top;
         self.top = self.top.saturating_add_signed(delta).min(max);
-        self.anchor = if self.top == max {
+        let rest = delta - (self.top as isize - old_top as isize);
+        let carried = if (rest < 0 && self.more_above) || (rest > 0 && self.more_below) {
+            self.pending_scroll = self.pending_scroll.saturating_add(rest);
+            self.pending_follow = rest > 0;
+            rest
+        } else {
+            0
+        };
+        self.anchor = if self.top == max && !self.more_below && carried == 0 {
             None
         } else {
             self.rows.get(self.top).cloned()
         };
+        carried
     }
     pub fn position(&mut self, height: usize) -> usize {
         let rows = &self.rows;
@@ -387,7 +410,7 @@ impl Viewport {
             let old_top = self.top;
             self.top = self.top.saturating_add_signed(self.pending_scroll).min(max);
             self.pending_scroll -= self.top as isize - old_top as isize;
-            self.anchor = if self.top == max && self.pending_follow {
+            self.anchor = if self.top == max && self.pending_follow && !self.more_below {
                 self.pending_scroll = 0;
                 None
             } else {
@@ -594,14 +617,17 @@ impl Pane {
         self.rendered = None;
     }
     pub fn visible_notices(&self) -> impl Iterator<Item = &Notice> {
-        self.notices.iter().filter(|notice| {
-            self.view.as_ref().is_some_and(|view| {
-                let first = view.entries.first().map(|entry| entry.sequence);
-                let before = self.before.or(self.pinned_before);
-                (self.history.older_exhausted || first.is_none_or(|first| notice.sequence >= first))
-                    && notice.sequence <= view.entry_sequence
-                    && before.is_none_or(|before| notice.sequence < before)
-            })
+        self.notices
+            .iter()
+            .filter(|notice| self.notice_visible(notice))
+    }
+    pub fn notice_visible(&self, notice: &Notice) -> bool {
+        self.view.as_ref().is_some_and(|view| {
+            let first = view.entries.first().map(|entry| entry.sequence);
+            let before = self.before.or(self.pinned_before);
+            (self.history.older_exhausted || first.is_none_or(|first| notice.sequence >= first))
+                && notice.sequence <= view.entry_sequence
+                && before.is_none_or(|before| notice.sequence < before)
         })
     }
     pub fn invalidate_metadata(&mut self) {
@@ -621,8 +647,8 @@ impl Pane {
             self.viewport.pending_follow = false;
         }
         self.history.direction = Some(delta < 0);
-        self.viewport.scroll(delta);
-        let travelled = self.viewport.top as isize - old_top as isize;
+        let carried = self.viewport.scroll(delta);
+        let travelled = self.viewport.top as isize - old_top as isize + carried;
         if (delta < 0 && !self.history.older_exhausted) || (delta > 0 && self.before.is_some()) {
             self.history.debt = self
                 .history
@@ -1411,6 +1437,10 @@ impl App {
                 .map_err(|error| format!("{error:#}"));
             Reply::ApprovalOptions { key, result }
         });
+    }
+    pub fn backfilling(&self) -> bool {
+        self.pane()
+            .is_some_and(|pane| pane.history_query().is_some())
     }
     pub fn refresh(&mut self, jobs: &mut JoinSet<Reply>) {
         self.refresh_inline(jobs);

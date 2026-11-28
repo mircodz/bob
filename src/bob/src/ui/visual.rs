@@ -87,6 +87,14 @@ pub(super) fn refresh_reply(reply: &Reply) -> bool {
     }
 }
 
+pub(super) fn history_page(reply: &Reply) -> bool {
+    match reply {
+        Reply::View { .. } => true,
+        Reply::Runtime { reply, .. } => history_page(reply),
+        _ => false,
+    }
+}
+
 pub(super) fn reply_urgency(reply: &Reply) -> Urgency {
     match reply {
         Reply::Inline(reply) if !reply.is_error() => Urgency::Stream,

@@ -206,6 +206,25 @@ pub(super) fn handoff(pane: &mut Pane) {
     pane.rendered = None;
 }
 
+/// Whether a long saved reply is still hidden behind its streamed text. Asks
+/// for its full text meanwhile, so the hand-off shows the whole reply.
+pub(super) fn streaming(pane: &Pane, entry: &Entry) -> bool {
+    let mut cache = pane.inline.cache.borrow_mut();
+    let source = Source::entry(entry);
+    if cache.bodies.get(&source).is_some_and(|body| body.complete) {
+        return false;
+    }
+    let shown = entry
+        .operation
+        .as_ref()
+        .is_some_and(|operation| pane.live_segments.shows(operation));
+    if shown {
+        cache.bodies.entry(source.clone()).or_default();
+        cache.want(source, pane.inline.epoch);
+    }
+    shown
+}
+
 /// Rows for a long saved reply: its full text once loaded, its preview until
 /// then. Returns None while the streamed text of the same reply is still on
 /// screen, so the reply is never shown twice during the handoff.

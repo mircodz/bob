@@ -200,10 +200,15 @@ pub(crate) async fn run(options: Options, terminal_titles: bool) -> Result<()> {
                     match reply {
                         Some(Ok(reply)) => {
                             let reply_urgency = visual::reply_urgency(&reply);
+                            let page = visual::history_page(&reply);
                             if app.reply_visual(*reply) {
                                 urgency = Some(reply_urgency);
                             }
-                            app.refresh_inline(&mut jobs);
+                            if page && app.backfilling() {
+                                app.refresh(&mut jobs);
+                            } else {
+                                app.refresh_inline(&mut jobs);
+                            }
                         }
                         Some(Err(error)) => {
                             app.status = format!("Background task failed: {error}; pending results are unknown. Restart to inspect.");

@@ -1385,6 +1385,85 @@ fn dismissed_artifact_and_entry_page_replies_do_not_reopen_inspector() {
 }
 
 #[test]
+fn long_conversation_lays_out_a_window_and_scrolls_end_to_end() {
+    let entries: Vec<Entry> = (1..=2000)
+        .map(|i| {
+            let kind = if i % 2 == 0 {
+                EntryKind::Assistant
+            } else {
+                EntryKind::Submission
+            };
+            entry(i, kind, &format!("message {i}: {}", "word ".repeat(30)))
+        })
+        .collect();
+    let mut app = app(entries);
+    let (width, height) = (100, 30);
+    let numbers = |shown: &str| -> Vec<i64> {
+        shown
+            .split("message ")
+            .skip(1)
+            .filter_map(|rest| rest.split(':').next()?.parse().ok())
+            .collect()
+    };
+    let shown = screen(&render(&mut app, width, height));
+    assert!(numbers(&shown).contains(&2000), "{shown}");
+    let pane = app.pane().unwrap();
+    assert!(pane.viewport.anchor.is_none());
+    assert!(pane.viewport.more_above && !pane.viewport.more_below);
+    let full = render::transcript(pane, true, width).len();
+    assert!(pane.rendered.as_ref().unwrap().rows.len() * 10 < full);
+
+    let mut previous = numbers(&shown);
+    let mut steps = 0;
+    while !previous.contains(&1) {
+        steps += 1;
+        assert!(steps < 1000, "never reached the first message");
+        let builds = app.pane().unwrap().render_builds;
+        app.pane_mut().unwrap().scroll(-(height as isize / 2));
+        let shown = screen(&render(&mut app, width, height));
+        assert!(app.pane().unwrap().render_builds - builds <= 3);
+        let current = numbers(&shown);
+        assert!(
+            current.iter().any(|number| previous.contains(number)),
+            "scrolling up skipped content:\n{shown}"
+        );
+        previous = current;
+    }
+    assert!(!app.pane().unwrap().viewport.more_above);
+    assert!(app.pane().unwrap().viewport.anchor.is_some());
+
+    let mut steps = 0;
+    while app.pane().unwrap().viewport.anchor.is_some() {
+        steps += 1;
+        assert!(steps < 1000, "never returned to the end");
+        app.pane_mut().unwrap().scroll(height as isize / 2);
+        let shown = screen(&render(&mut app, width, height));
+        let current = numbers(&shown);
+        assert!(
+            current.iter().any(|number| previous.contains(number)),
+            "scrolling down skipped content:\n{shown}"
+        );
+        previous = current;
+    }
+    assert!(previous.contains(&2000));
+
+    app.pane_mut().unwrap().scroll(-(height as isize * 40));
+    render(&mut app, width, height);
+    let anchor = app.pane().unwrap().viewport.anchor.clone().unwrap();
+    render(&mut app, 60, 24);
+    assert_eq!(app.pane().unwrap().viewport.anchor, Some(anchor.clone()));
+    let pane = app.pane().unwrap();
+    assert_eq!(
+        pane.viewport.rows[pane.viewport.top].identity,
+        anchor.identity
+    );
+    app.pane_mut().unwrap().viewport.scroll(isize::MAX);
+    let shown = screen(&render(&mut app, width, height));
+    assert!(app.pane().unwrap().viewport.anchor.is_none());
+    assert!(numbers(&shown).contains(&2000));
+}
+
+#[test]
 fn scrolling_follows_bottom_but_reading_anchor_survives_resize_and_switch() {
     let entries = (1..=60)
         .map(|i| {

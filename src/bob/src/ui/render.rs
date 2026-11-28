@@ -3,7 +3,7 @@ use super::*;
 use bob_kernel::Entry;
 use ratatui::{layout::Rect, style::Modifier, text::Span};
 use std::{
-    collections::{hash_map::DefaultHasher, HashSet},
+    collections::{hash_map::DefaultHasher, HashMap, HashSet},
     hash::{Hash, Hasher},
 };
 
@@ -15,6 +15,36 @@ pub(super) struct InspectorCache {
 pub(super) struct RenderCache {
     pub key: u64,
     pub rows: Vec<Row>,
+    pub more_above: bool,
+    pub more_below: bool,
+}
+impl RenderCache {
+    /// Whether the screen needs transcript this window left out: the anchor
+    /// lies beyond it, or the visible rows come within half a margin of an
+    /// edge that has more transcript behind it.
+    fn outside(&self, viewport: &Viewport, top: usize, height: usize, margin: usize) -> bool {
+        if !self.more_above && !self.more_below {
+            return false;
+        }
+        let sequence = |row: &Row| row.anchor.identity.sequence();
+        let first = self.rows.iter().find_map(sequence);
+        let last = self.rows.iter().rev().find_map(sequence);
+        let anchored = viewport
+            .anchor
+            .as_ref()
+            .map(|anchor| anchor.identity.sequence());
+        let beyond = match anchored {
+            None => self.more_below,
+            Some(None) => self.more_below,
+            Some(Some(sequence)) => {
+                (self.more_above && first.is_none_or(|first| sequence < first))
+                    || (self.more_below && last.is_none_or(|last| sequence > last))
+            }
+        };
+        beyond
+            || (self.more_above && top < margin / 2)
+            || (self.more_below && top + height + margin / 2 > viewport.rows.len())
+    }
 }
 fn cache_key(pane: &Pane, root: bool, width: u16) -> u64 {
     let mut hash = DefaultHasher::new();
@@ -70,7 +100,16 @@ pub(super) fn content_key(view: &View) -> u64 {
                 tool.state.hash(&mut hash);
                 preview(&tool.input_preview).hash(&mut hash);
                 tool.result.hash(&mut hash);
-                format!("{:?}", tool.presentation).hash(&mut hash);
+                tool.presentation
+                    .as_ref()
+                    .map(|presentation| {
+                        (
+                            &presentation.summary,
+                            &presentation.body_preview,
+                            presentation.exit_code,
+                        )
+                    })
+                    .hash(&mut hash);
             }
         }
     }
@@ -332,7 +371,7 @@ fn append_notice(rows: &mut Vec<Row>, notice: &state::Notice, width: u16) {
 
 pub(super) fn transcript(pane: &Pane, root: bool, width: u16) -> Vec<Row> {
     let mut rows = Vec::new();
-    let Some(view) = &pane.view else {
+    if pane.view.is_none() {
         append(
             &mut rows,
             0,
@@ -342,28 +381,72 @@ pub(super) fn transcript(pane: &Pane, root: bool, width: u16) -> Vec<Row> {
             width,
         );
         return rows;
+    }
+    for (spec, _) in specs(pane, root) {
+        rows.extend(layout(pane, root, &spec, width));
+    }
+    rows
+}
+
+/// One piece of the transcript, decided without laying out any text. Indices
+/// point into the pane's view entries and notices.
+pub(super) enum Spec {
+    Notice(usize),
+    Group(Vec<(usize, Option<usize>)>),
+    Tool { entry: usize, result: Option<usize> },
+    Entry(usize),
+    Error,
+}
+
+/// What the transcript shows, in order, each piece with the first sequence it
+/// covers. Tool results and exploration groups are found through maps, so this
+/// stays linear in the conversation and lays out no text.
+pub(super) fn specs(pane: &Pane, root: bool) -> Vec<(Spec, i64)> {
+    let Some(view) = &pane.view else {
+        return Vec::new();
     };
-    let notices: Vec<_> = pane.visible_notices().collect();
+    let entries = &view.entries;
+    let notices: Vec<usize> = pane
+        .notices
+        .iter()
+        .enumerate()
+        .filter(|(_, notice)| pane.notice_visible(notice))
+        .map(|(index, _)| index)
+        .collect();
+    let mut results = HashMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        if matches!(entry.kind, EntryKind::ToolResult | EntryKind::ToolError) {
+            if let Some(operation) = &entry.operation {
+                results.entry(operation).or_insert(index);
+            }
+        }
+    }
     let mut groups = Vec::new();
     let mut start = 0;
-    for notice in &notices {
-        let end = view
-            .entries
-            .partition_point(|entry| entry.sequence <= notice.sequence);
-        groups.extend(exploration::groups(&view.entries[start..end]));
+    for &notice in &notices {
+        let sequence = pane.notices[notice].sequence;
+        let end = entries.partition_point(|entry| entry.sequence <= sequence);
+        groups.extend(offset(
+            exploration::group_indices(&entries[start..end]),
+            start,
+        ));
         start = end;
     }
-    groups.extend(exploration::groups(&view.entries[start..]));
+    groups.extend(offset(exploration::group_indices(&entries[start..]), start));
+    let tool_id = |index: usize| &entries[index].tool.as_ref().unwrap().id;
+    let mut group_at = HashMap::new();
+    for (index, group) in groups.iter().enumerate() {
+        group_at.entry(tool_id(group[0])).or_insert(index);
+    }
+    let mut specs = Vec::new();
     let mut notices = notices.into_iter().peekable();
     let mut seen = HashSet::new();
-    for entry in &view.entries {
-        while notices
-            .peek()
-            .is_some_and(|notice| notice.sequence < entry.sequence)
+    for (index, entry) in entries.iter().enumerate() {
+        while let Some(notice) =
+            notices.next_if(|&notice| pane.notices[notice].sequence < entry.sequence)
         {
-            append_notice(&mut rows, notices.next().unwrap(), width);
+            specs.push((Spec::Notice(notice), pane.notices[notice].sequence));
         }
-        let agent_failure = agent_failure(entry);
         if root && !entry.visible_in_root() {
             continue;
         }
@@ -371,112 +454,247 @@ pub(super) fn transcript(pane: &Pane, root: bool, width: u16) -> Vec<Row> {
             continue;
         }
         if let Some(tool) = &entry.tool {
-            if !seen.insert(tool.id.clone()) {
+            if !seen.insert(&tool.id) {
                 continue;
             }
-            if let Some(group) = groups.iter().find(|group| group.first() == &tool.id) {
-                group.render(pane, &mut rows, width);
-                seen.extend(
-                    group
-                        .entries
-                        .iter()
-                        .map(|entry| entry.tool.as_ref().unwrap().id.clone()),
-                );
+            if let Some(&group) = group_at.get(&tool.id) {
+                let members = &groups[group];
+                seen.extend(members.iter().map(|&member| tool_id(member)));
+                let members = members
+                    .iter()
+                    .map(|&member| (member, results.get(tool_id(member)).copied()))
+                    .collect();
+                specs.push((Spec::Group(members), entry.sequence));
                 continue;
             }
-            let result = view.entries.iter().find(|candidate| {
-                candidate.operation.as_ref() == Some(&tool.id)
-                    && matches!(candidate.kind, EntryKind::ToolResult | EntryKind::ToolError)
-            });
-            let output_page = pane.expanded_outputs.get(&tool.id);
-            let mut full_entry;
-            let shown = if pane.full_inputs.contains_key(&tool.id) || output_page.is_some() {
-                full_entry = entry.clone();
-                let shown_tool = full_entry.tool.as_mut().unwrap();
-                if let Some(input) = pane.full_inputs.get(&tool.id) {
-                    shown_tool.input_preview = input.clone();
-                }
-                if output_page.is_some() {
-                    if let Some(presentation) = &mut shown_tool.presentation {
-                        presentation.body_preview = None;
-                    }
-                }
-                &full_entry
-            } else {
-                entry
-            };
-            let mut full_result;
-            let result = if let (Some(page), Some(result)) = (output_page, result) {
-                full_result = result.clone();
-                full_result.text = page.text.clone();
-                full_result.is_preview = page.next_offset.is_some();
-                Some(&full_result)
-            } else {
-                result
-            };
-            let input_state = if pane.pending_inputs.contains(&tool.id) {
-                tool_render::BashInputState::Loading
-            } else if let Some(error) = pane.input_errors.get(&tool.id) {
-                tool_render::BashInputState::Failed(error)
-            } else {
-                tool_render::BashInputState::Unavailable
-            };
-            tool_render::tool_with_input_state(
-                &mut rows,
-                shown,
-                result,
-                pane.expanded.contains(&tool.id),
-                width,
-                input_state,
-            );
-            if pane.expanded.contains(&tool.id) {
-                let status = if pane.pending_outputs.contains_key(&tool.id) {
-                    Some(("Loading full output…".into(), Palette::DIM()))
-                } else {
-                    pane.output_errors.get(&tool.id).map(|error| {
-                        (
-                            format!("Full output unavailable: {}", safe(error)),
-                            Palette::ERROR(),
-                        )
-                    })
-                };
-                if let Some((status, color)) = status {
-                    append(
-                        &mut rows,
-                        entry.sequence,
-                        vec![
-                            Line::styled(format!("    {status}"), text().fg(color)),
-                            Line::default(),
-                        ],
-                        false,
-                        HitAction::Output(tool.id.clone()),
-                        width,
-                    );
-                }
-            }
+            let result = results.get(&tool.id).copied();
+            specs.push((
+                Spec::Tool {
+                    entry: index,
+                    result,
+                },
+                entry.sequence,
+            ));
             continue;
         }
-        let long_body = if super::inline::long(entry) {
-            match super::inline::rows(pane, entry, width) {
-                Some(body) => Some(body),
-                None => continue,
+        if super::inline::long(entry) && super::inline::streaming(pane, entry) {
+            continue;
+        }
+        specs.push((Spec::Entry(index), entry.sequence));
+    }
+    for notice in notices {
+        specs.push((Spec::Notice(notice), pane.notices[notice].sequence));
+    }
+    if view.error.is_some() {
+        specs.push((Spec::Error, i64::MAX - 1));
+    }
+    specs
+}
+
+fn offset(groups: Vec<Vec<usize>>, start: usize) -> impl Iterator<Item = Vec<usize>> {
+    groups
+        .into_iter()
+        .map(move |group| group.into_iter().map(|index| index + start).collect())
+}
+
+/// Rows of one piece of the transcript.
+pub(super) fn layout(pane: &Pane, root: bool, spec: &Spec, width: u16) -> Vec<Row> {
+    let Some(view) = &pane.view else {
+        return Vec::new();
+    };
+    let entries = &view.entries;
+    match spec {
+        Spec::Notice(index) => {
+            let mut rows = Vec::new();
+            append_notice(&mut rows, &pane.notices[*index], width);
+            rows
+        }
+        Spec::Group(members) => {
+            let mut rows = Vec::new();
+            exploration::Group {
+                entries: members
+                    .iter()
+                    .map(|&(member, _)| &entries[member])
+                    .collect(),
+                results: members
+                    .iter()
+                    .map(|&(_, result)| result.map(|result| &entries[result]))
+                    .collect(),
             }
-        } else {
-            None
-        };
-        if matches!(entry.kind, EntryKind::Assistant | EntryKind::Recovery) {
-            if let Some(thinking) = &entry.thinking {
-                thinking_rows(
-                    &mut rows,
-                    entry.sequence,
-                    thinking,
-                    pane.expanded_thinking.contains(&entry.sequence),
-                    width,
-                );
+            .render(pane, &mut rows, width);
+            rows
+        }
+        Spec::Tool { entry, result } => tool_rows(
+            pane,
+            &entries[*entry],
+            result.map(|result| &entries[result]),
+            width,
+        ),
+        Spec::Entry(index) => entry_rows(pane, root, &entries[*index], width),
+        Spec::Error => view
+            .error
+            .as_deref()
+            .map_or_else(Vec::new, |error| error_rows(error, width)),
+    }
+}
+
+/// Transcript rows around one place, without laying out the rest of the
+/// conversation: at least `above` rows before the piece holding sequence
+/// `around` and `below` rows from it on, or `above + below` rows ending at the
+/// last piece when following. Also returns whether pieces were left out above
+/// and below.
+fn window(
+    pane: &Pane,
+    root: bool,
+    width: u16,
+    around: Option<i64>,
+    above: usize,
+    below: usize,
+) -> (Vec<Row>, bool, bool) {
+    if pane.view.is_none() {
+        return (transcript(pane, root, width), false, false);
+    }
+    let specs = specs(pane, root);
+    let start = around.map_or(specs.len(), |sequence| {
+        specs
+            .partition_point(|(_, first)| *first <= sequence)
+            .saturating_sub(1)
+    });
+    let mut after = Vec::new();
+    let mut end = start;
+    while end < specs.len() && after.len() < below {
+        after.extend(layout(pane, root, &specs[end].0, width));
+        end += 1;
+    }
+    let wanted = above + below.saturating_sub(after.len());
+    let mut first = start;
+    let mut chunks = Vec::new();
+    let mut count = 0;
+    while first > 0 && count < wanted {
+        first -= 1;
+        let chunk = layout(pane, root, &specs[first].0, width);
+        count += chunk.len();
+        chunks.push(chunk);
+    }
+    let mut rows = Vec::with_capacity(count + after.len());
+    for chunk in chunks.into_iter().rev() {
+        rows.extend(chunk);
+    }
+    rows.extend(after);
+    (rows, first > 0, end < specs.len())
+}
+
+fn tool_rows(pane: &Pane, entry: &Entry, result: Option<&Entry>, width: u16) -> Vec<Row> {
+    let mut rows = Vec::new();
+    let tool = entry.tool.as_ref().unwrap();
+    let output_page = pane.expanded_outputs.get(&tool.id);
+    let mut full_entry;
+    let shown = if pane.full_inputs.contains_key(&tool.id) || output_page.is_some() {
+        full_entry = entry.clone();
+        let shown_tool = full_entry.tool.as_mut().unwrap();
+        if let Some(input) = pane.full_inputs.get(&tool.id) {
+            shown_tool.input_preview = input.clone();
+        }
+        if output_page.is_some() {
+            if let Some(presentation) = &mut shown_tool.presentation {
+                presentation.body_preview = None;
             }
         }
-        if let Some(body) = long_body {
-            rows.extend(body);
+        &full_entry
+    } else {
+        entry
+    };
+    let mut full_result;
+    let result = if let (Some(page), Some(result)) = (output_page, result) {
+        full_result = result.clone();
+        full_result.text = page.text.clone();
+        full_result.is_preview = page.next_offset.is_some();
+        Some(&full_result)
+    } else {
+        result
+    };
+    let input_state = if pane.pending_inputs.contains(&tool.id) {
+        tool_render::BashInputState::Loading
+    } else if let Some(error) = pane.input_errors.get(&tool.id) {
+        tool_render::BashInputState::Failed(error)
+    } else {
+        tool_render::BashInputState::Unavailable
+    };
+    tool_render::tool_with_input_state(
+        &mut rows,
+        shown,
+        result,
+        pane.expanded.contains(&tool.id),
+        width,
+        input_state,
+    );
+    if pane.expanded.contains(&tool.id) {
+        let status = if pane.pending_outputs.contains_key(&tool.id) {
+            Some(("Loading full output…".into(), Palette::DIM()))
+        } else {
+            pane.output_errors.get(&tool.id).map(|error| {
+                (
+                    format!("Full output unavailable: {}", safe(error)),
+                    Palette::ERROR(),
+                )
+            })
+        };
+        if let Some((status, color)) = status {
+            append(
+                &mut rows,
+                entry.sequence,
+                vec![
+                    Line::styled(format!("    {status}"), text().fg(color)),
+                    Line::default(),
+                ],
+                false,
+                HitAction::Output(tool.id.clone()),
+                width,
+            );
+        }
+    }
+    rows
+}
+
+fn entry_rows(pane: &Pane, root: bool, entry: &Entry, width: u16) -> Vec<Row> {
+    let mut rows = Vec::new();
+    let agent_failure = agent_failure(entry);
+    let long_body = if super::inline::long(entry) {
+        match super::inline::rows(pane, entry, width) {
+            Some(body) => Some(body),
+            None => return rows,
+        }
+    } else {
+        None
+    };
+    if matches!(entry.kind, EntryKind::Assistant | EntryKind::Recovery) {
+        if let Some(thinking) = &entry.thinking {
+            thinking_rows(
+                &mut rows,
+                entry.sequence,
+                thinking,
+                pane.expanded_thinking.contains(&entry.sequence),
+                width,
+            );
+        }
+    }
+    if let Some(body) = long_body {
+        rows.extend(body);
+        rows.push(Row {
+            anchor: Anchor {
+                identity: AnchorId::Entry(entry.sequence),
+                line: 0,
+                offset: 0,
+            },
+            line: Line::default(),
+            band: false,
+            hit: HitAction::Entry(entry.sequence),
+        });
+        return rows;
+    }
+    if entry.kind == EntryKind::Assistant {
+        if !entry.text.trim().is_empty() {
+            rows.extend(super::live::complete_rows(entry, width));
             rows.push(Row {
                 anchor: Anchor {
                     identity: AnchorId::Entry(entry.sequence),
@@ -487,235 +705,219 @@ pub(super) fn transcript(pane: &Pane, root: bool, width: u16) -> Vec<Row> {
                 band: false,
                 hit: HitAction::Entry(entry.sequence),
             });
-            continue;
         }
-        if entry.kind == EntryKind::Assistant {
-            if !entry.text.trim().is_empty() {
-                rows.extend(super::live::complete_rows(entry, width));
-                rows.push(Row {
-                    anchor: Anchor {
-                        identity: AnchorId::Entry(entry.sequence),
-                        line: 0,
-                        offset: 0,
-                    },
-                    line: Line::default(),
-                    band: false,
-                    hit: HitAction::Entry(entry.sequence),
-                });
-            }
-            continue;
-        }
-        let kind = if !root && entry.kind == EntryKind::Coordination && entry.parent_guidance {
-            EntryKind::Submission
-        } else {
-            entry.kind
-        };
-        let band = kind == EntryKind::Submission;
-        let mut lines = match kind {
-            EntryKind::Coordination => {
-                if let Some((state, body)) = agent_failure {
-                    let mut lines = vec![header(
-                        "Agent report".into(),
-                        if state == "failed" {
-                            OperationState::Failed
-                        } else {
-                            OperationState::Cancelled
-                        },
-                        String::new(),
-                    )];
-                    lines.extend(
-                        safe(body)
-                            .lines()
-                            .map(|line| Line::styled(line.to_owned(), text())),
-                    );
-                    lines
-                } else if let Some(sender) = &entry.sender {
-                    let name = sender
-                        .name
-                        .as_deref()
-                        .filter(|name| !name.trim().is_empty())
-                        .unwrap_or(&sender.thread.0);
-                    let name = safe(name).split_whitespace().collect::<Vec<_>>().join(" ");
-                    let mut lines = vec![Line::styled(format!("Message from {name}"), bold())];
-                    lines.extend(markdown::markdown(&entry.text).into_iter().map(|mut line| {
-                        line.spans.insert(0, Span::raw("   "));
-                        line
-                    }));
-                    lines
-                } else {
-                    safe(&entry.text)
-                        .lines()
-                        .map(|line| Line::styled(line.to_owned(), text()))
-                        .collect()
-                }
-            }
-            EntryKind::ToolError => {
-                append(
-                    &mut rows,
-                    entry.sequence,
-                    vec![header(
-                        "Tool".into(),
-                        OperationState::Unknown,
-                        "Details unavailable · inspect".into(),
-                    )],
-                    false,
-                    HitAction::Entry(entry.sequence),
-                    width,
-                );
-                let truncated = append_output(&mut rows, entry, &entry.text, width, 6);
-                if truncated {
-                    vec![Line::styled(
-                        "  … click to inspect retained output",
-                        text().fg(Palette::DIM()),
-                    )]
-                } else {
-                    Vec::new()
-                }
-            }
-            EntryKind::ToolResult => {
-                let truncated = append_output(&mut rows, entry, &entry.text, width, 6);
-                if truncated {
-                    vec![Line::styled(
-                        "  … click to inspect retained output",
-                        text().fg(Palette::DIM()),
-                    )]
-                } else {
-                    Vec::new()
-                }
-            }
-            EntryKind::Assistant if entry.text.trim().is_empty() && !entry.is_preview => continue,
-            EntryKind::Assistant => markdown::markdown(&entry.text),
-            EntryKind::Submission => {
-                append(
-                    &mut rows,
-                    entry.sequence,
-                    vec![Line::default()],
-                    true,
-                    HitAction::Entry(entry.sequence),
-                    width,
-                );
-                let body_width = width.saturating_sub(BAND_INSET * 2 + 4).max(1) as usize;
-                for (line, source) in safe(&entry.text).split('\n').enumerate() {
-                    for (offset, mut content) in
-                        prose_wrap(&Line::styled(source.to_owned(), text()), body_width)
-                    {
-                        let marker = if line == 0 && offset == 0 {
-                            "› "
-                        } else {
-                            "  "
-                        };
-                        content
-                            .spans
-                            .insert(0, Span::styled(marker, text().fg(Palette::DIM())));
-                        rows.push(Row {
-                            anchor: Anchor {
-                                identity: AnchorId::Entry(entry.sequence),
-                                line: line + 1,
-                                offset,
-                            },
-                            line: content,
-                            band: true,
-                            hit: HitAction::Entry(entry.sequence),
-                        });
-                    }
-                }
-                vec![Line::default()]
-            }
-            EntryKind::ToolCall => vec![header(
-                "Tool".into(),
-                OperationState::Unknown,
-                "Details unavailable · inspect".into(),
-            )],
-            EntryKind::AgentStarted => vec![header(
-                "Started agent:".into(),
-                OperationState::Done,
-                entry
-                    .text
-                    .strip_prefix("Started agent ")
-                    .unwrap_or(&entry.text)
-                    .split(" (")
-                    .next()
-                    .unwrap_or("agent")
-                    .to_owned(),
-            )],
-            EntryKind::Recovery => match model_failure(&entry.text) {
-                Some((summary, detail)) => {
-                    let (title, next) = summary.split_once(" · ").unwrap_or((summary, ""));
-                    let state = if title.ends_with("failed") {
+        return rows;
+    }
+    let kind = if !root && entry.kind == EntryKind::Coordination && entry.parent_guidance {
+        EntryKind::Submission
+    } else {
+        entry.kind
+    };
+    let band = kind == EntryKind::Submission;
+    let mut lines = match kind {
+        EntryKind::Coordination => {
+            if let Some((state, body)) = agent_failure {
+                let mut lines = vec![header(
+                    "Agent report".into(),
+                    if state == "failed" {
                         OperationState::Failed
-                    } else if title.ends_with("cancelled") {
-                        OperationState::Cancelled
                     } else {
-                        OperationState::Interrupted
-                    };
-                    let mut spans = vec![
-                        Span::styled("• ", Style::default().fg(state_color(&state))),
-                        Span::styled(safe(title), bold()),
-                    ];
-                    if state != OperationState::Cancelled && !detail.trim().is_empty() {
-                        spans.push(Span::styled(
-                            format!(" · {}", safe(&failure_cause(detail))),
-                            text(),
-                        ));
-                    }
-                    if !next.is_empty() {
-                        spans.push(Span::styled(
-                            format!(" · {}", safe(next)),
-                            Style::default().fg(state_color(&state)),
-                        ));
-                    }
-                    vec![Line::from(spans)]
-                }
-                None => vec![Line::styled(safe(&entry.text), text().fg(Palette::WARN()))],
-            },
-            _ => safe(&entry.text)
-                .lines()
-                .map(|line| Line::styled(line.to_owned(), text()))
-                .collect(),
-        };
-        if entry.is_preview {
-            lines.push(Line::styled(
-                "… preview · click to inspect retained content",
-                Style::default().fg(Palette::DIM()),
-            ));
-        }
-        append(
-            &mut rows,
-            entry.sequence,
-            lines,
-            band,
-            HitAction::Entry(entry.sequence),
-            width,
-        );
-        append(
-            &mut rows,
-            entry.sequence,
-            vec![Line::default()],
-            false,
-            HitAction::Entry(entry.sequence),
-            width,
-        );
-    }
-    for notice in notices {
-        append_notice(&mut rows, notice, width);
-    }
-    if let Some(error) = &view.error {
-        append(
-            &mut rows,
-            i64::MAX - 1,
-            std::iter::once(Line::styled("Kernel error", bold().fg(Palette::ERROR())))
-                .chain(
-                    safe(error)
+                        OperationState::Cancelled
+                    },
+                    String::new(),
+                )];
+                lines.extend(
+                    safe(body)
                         .lines()
                         .map(|line| Line::styled(line.to_owned(), text())),
-                )
-                .chain(std::iter::once(Line::default()))
-                .collect(),
-            false,
-            HitAction::Composer,
-            width,
-        );
+                );
+                lines
+            } else if let Some(sender) = &entry.sender {
+                let name = sender
+                    .name
+                    .as_deref()
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or(&sender.thread.0);
+                let name = safe(name).split_whitespace().collect::<Vec<_>>().join(" ");
+                let mut lines = vec![Line::styled(format!("Message from {name}"), bold())];
+                lines.extend(markdown::markdown(&entry.text).into_iter().map(|mut line| {
+                    line.spans.insert(0, Span::raw("   "));
+                    line
+                }));
+                lines
+            } else {
+                safe(&entry.text)
+                    .lines()
+                    .map(|line| Line::styled(line.to_owned(), text()))
+                    .collect()
+            }
+        }
+        EntryKind::ToolError => {
+            append(
+                &mut rows,
+                entry.sequence,
+                vec![header(
+                    "Tool".into(),
+                    OperationState::Unknown,
+                    "Details unavailable · inspect".into(),
+                )],
+                false,
+                HitAction::Entry(entry.sequence),
+                width,
+            );
+            let truncated = append_output(&mut rows, entry, &entry.text, width, 6);
+            if truncated {
+                vec![Line::styled(
+                    "  … click to inspect retained output",
+                    text().fg(Palette::DIM()),
+                )]
+            } else {
+                Vec::new()
+            }
+        }
+        EntryKind::ToolResult => {
+            let truncated = append_output(&mut rows, entry, &entry.text, width, 6);
+            if truncated {
+                vec![Line::styled(
+                    "  … click to inspect retained output",
+                    text().fg(Palette::DIM()),
+                )]
+            } else {
+                Vec::new()
+            }
+        }
+        EntryKind::Assistant if entry.text.trim().is_empty() && !entry.is_preview => return rows,
+        EntryKind::Assistant => markdown::markdown(&entry.text),
+        EntryKind::Submission => {
+            append(
+                &mut rows,
+                entry.sequence,
+                vec![Line::default()],
+                true,
+                HitAction::Entry(entry.sequence),
+                width,
+            );
+            let body_width = width.saturating_sub(BAND_INSET * 2 + 4).max(1) as usize;
+            for (line, source) in safe(&entry.text).split('\n').enumerate() {
+                for (offset, mut content) in
+                    prose_wrap(&Line::styled(source.to_owned(), text()), body_width)
+                {
+                    let marker = if line == 0 && offset == 0 {
+                        "› "
+                    } else {
+                        "  "
+                    };
+                    content
+                        .spans
+                        .insert(0, Span::styled(marker, text().fg(Palette::DIM())));
+                    rows.push(Row {
+                        anchor: Anchor {
+                            identity: AnchorId::Entry(entry.sequence),
+                            line: line + 1,
+                            offset,
+                        },
+                        line: content,
+                        band: true,
+                        hit: HitAction::Entry(entry.sequence),
+                    });
+                }
+            }
+            vec![Line::default()]
+        }
+        EntryKind::ToolCall => vec![header(
+            "Tool".into(),
+            OperationState::Unknown,
+            "Details unavailable · inspect".into(),
+        )],
+        EntryKind::AgentStarted => vec![header(
+            "Started agent:".into(),
+            OperationState::Done,
+            entry
+                .text
+                .strip_prefix("Started agent ")
+                .unwrap_or(&entry.text)
+                .split(" (")
+                .next()
+                .unwrap_or("agent")
+                .to_owned(),
+        )],
+        EntryKind::Recovery => match model_failure(&entry.text) {
+            Some((summary, detail)) => {
+                let (title, next) = summary.split_once(" · ").unwrap_or((summary, ""));
+                let state = if title.ends_with("failed") {
+                    OperationState::Failed
+                } else if title.ends_with("cancelled") {
+                    OperationState::Cancelled
+                } else {
+                    OperationState::Interrupted
+                };
+                let mut spans = vec![
+                    Span::styled("• ", Style::default().fg(state_color(&state))),
+                    Span::styled(safe(title), bold()),
+                ];
+                if state != OperationState::Cancelled && !detail.trim().is_empty() {
+                    spans.push(Span::styled(
+                        format!(" · {}", safe(&failure_cause(detail))),
+                        text(),
+                    ));
+                }
+                if !next.is_empty() {
+                    spans.push(Span::styled(
+                        format!(" · {}", safe(next)),
+                        Style::default().fg(state_color(&state)),
+                    ));
+                }
+                vec![Line::from(spans)]
+            }
+            None => vec![Line::styled(safe(&entry.text), text().fg(Palette::WARN()))],
+        },
+        _ => safe(&entry.text)
+            .lines()
+            .map(|line| Line::styled(line.to_owned(), text()))
+            .collect(),
+    };
+    if entry.is_preview {
+        lines.push(Line::styled(
+            "… preview · click to inspect retained content",
+            Style::default().fg(Palette::DIM()),
+        ));
     }
+    append(
+        &mut rows,
+        entry.sequence,
+        lines,
+        band,
+        HitAction::Entry(entry.sequence),
+        width,
+    );
+    append(
+        &mut rows,
+        entry.sequence,
+        vec![Line::default()],
+        false,
+        HitAction::Entry(entry.sequence),
+        width,
+    );
+    rows
+}
+
+fn error_rows(error: &str, width: u16) -> Vec<Row> {
+    let mut rows = Vec::new();
+    append(
+        &mut rows,
+        i64::MAX - 1,
+        std::iter::once(Line::styled("Kernel error", bold().fg(Palette::ERROR())))
+            .chain(
+                safe(error)
+                    .lines()
+                    .map(|line| Line::styled(line.to_owned(), text())),
+            )
+            .chain(std::iter::once(Line::default()))
+            .collect(),
+        false,
+        HitAction::Composer,
+        width,
+    );
     rows
 }
 
@@ -1069,38 +1271,88 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
             pane.content_key = pane.view.as_ref().map(content_key);
         }
         let key = cache_key(pane, root, transcript_area.width);
-        let cache = match pane.rendered.take().filter(|cache| cache.key == key) {
-            Some(cache) => cache,
-            None => {
-                let rows = transcript(pane, root, transcript_area.width);
-                pane.viewport.rows = rows.iter().map(|row| row.anchor.clone()).collect();
-                #[cfg(test)]
-                {
-                    pane.render_builds += 1;
+        let height = transcript_area.height as usize;
+        let margin = height.max(8) * 2;
+        let mut cache = pane.rendered.take().filter(|cache| cache.key == key);
+        let mut builds = 0u32;
+        let top = loop {
+            let current = match cache.take() {
+                Some(current) => current,
+                None => {
+                    let scale = 1usize << builds.min(10);
+                    builds += 1;
+                    let around = pane
+                        .viewport
+                        .anchor
+                        .as_ref()
+                        .and_then(|anchor| anchor.identity.sequence());
+                    let pending = pane.viewport.pending_scroll;
+                    let (rows, more_above, more_below) = window(
+                        pane,
+                        root,
+                        transcript_area.width,
+                        around,
+                        margin * scale + pending.min(0).unsigned_abs(),
+                        (height + margin) * scale + pending.max(0).unsigned_abs(),
+                    );
+                    pane.viewport.rows = rows.iter().map(|row| row.anchor.clone()).collect();
+                    #[cfg(test)]
+                    {
+                        pane.render_builds += 1;
+                    }
+                    RenderCache {
+                        key,
+                        rows,
+                        more_above,
+                        more_below,
+                    }
                 }
-                RenderCache { key, rows }
+            };
+            pane.viewport.more_above = current.more_above;
+            pane.viewport.more_below = current.more_below;
+            let live_rows = pane
+                .live_rendered
+                .as_ref()
+                .filter(|_| !current.more_below)
+                .map_or(&[][..], |cache| cache.rows.as_slice());
+            let activity = if current.more_below {
+                &[][..]
+            } else {
+                activity_rows.as_slice()
+            };
+            pane.viewport.rows.truncate(current.rows.len());
+            pane.viewport.rows.extend(
+                live_rows
+                    .iter()
+                    .chain(activity)
+                    .map(|row| row.anchor.clone()),
+            );
+            if pane.viewport.anchor.is_none() {
+                pane.pinned_before = None;
             }
+            let top = pane.viewport.position(height);
+            if builds < 8 && current.outside(&pane.viewport, top, height, margin) {
+                continue;
+            }
+            cache = Some(current);
+            break top;
         };
+        let cache = cache.unwrap();
         let live_rows = pane
             .live_rendered
             .as_ref()
+            .filter(|_| !cache.more_below)
             .map_or(&[][..], |cache| cache.rows.as_slice());
-        pane.viewport.rows.truncate(cache.rows.len());
-        pane.viewport.rows.extend(
-            live_rows
-                .iter()
-                .chain(&activity_rows)
-                .map(|row| row.anchor.clone()),
-        );
-        if pane.viewport.anchor.is_none() {
-            pane.pinned_before = None;
-        }
-        let top = pane.viewport.position(transcript_area.height as usize);
+        let activity = if cache.more_below {
+            &[][..]
+        } else {
+            activity_rows.as_slice()
+        };
         for (y, row) in cache
             .rows
             .iter()
             .chain(live_rows)
-            .chain(&activity_rows)
+            .chain(activity)
             .skip(top)
             .take(transcript_area.height as usize)
             .enumerate()

@@ -10,31 +10,32 @@ use std::collections::HashSet;
 
 pub(super) struct Group<'a> {
     pub entries: Vec<&'a Entry>,
+    /// Each tool's result entry, when the caller has looked them up.
+    pub results: Vec<Option<&'a Entry>>,
 }
 
-pub(super) fn groups(entries: &[Entry]) -> Vec<Group<'_>> {
+/// Runs of three or more exploration tools, as indices into `entries`.
+pub(super) fn group_indices(entries: &[Entry]) -> Vec<Vec<usize>> {
     let mut groups = Vec::new();
     let mut run = Vec::new();
     let mut seen = HashSet::new();
-    let finish = |run: &mut Vec<_>, groups: &mut Vec<_>| {
+    let finish = |run: &mut Vec<usize>, groups: &mut Vec<Vec<usize>>| {
         if run.len() >= 3 {
-            groups.push(Group {
-                entries: std::mem::take(run),
-            });
+            groups.push(std::mem::take(run));
         } else {
             run.clear();
         }
     };
-    for entry in entries {
+    for (index, entry) in entries.iter().enumerate() {
         if super::visibility::hidden_tool(entry) {
             continue;
         }
         if let Some(tool) = &entry.tool {
-            if !seen.insert(tool.id.clone()) {
+            if !seen.insert(&tool.id) {
                 continue;
             }
             match tool.name.as_str() {
-                "read_file" | "grep" | "glob" | "list_dir" => run.push(entry),
+                "read_file" | "grep" | "glob" | "list_dir" => run.push(index),
                 _ => finish(&mut run, &mut groups),
             }
         } else if !(entry.kind == EntryKind::Assistant
@@ -46,6 +47,16 @@ pub(super) fn groups(entries: &[Entry]) -> Vec<Group<'_>> {
     }
     finish(&mut run, &mut groups);
     groups
+}
+
+pub(super) fn groups(entries: &[Entry]) -> Vec<Group<'_>> {
+    group_indices(entries)
+        .into_iter()
+        .map(|run| Group {
+            entries: run.into_iter().map(|index| &entries[index]).collect(),
+            results: Vec::new(),
+        })
+        .collect()
 }
 
 impl Group<'_> {
@@ -135,12 +146,7 @@ impl Group<'_> {
                     | OperationState::Interrupted
                     | OperationState::Cancelled
             );
-            let result = pane.view.as_ref().and_then(|view| {
-                view.entries.iter().find(|candidate| {
-                    candidate.operation.as_ref() == Some(&tool.id)
-                        && matches!(candidate.kind, EntryKind::ToolResult | EntryKind::ToolError)
-                })
-            });
+            let result = self.results.get(index).copied().flatten();
             if !expanded && !failed && running != Some(index) {
                 continue;
             }

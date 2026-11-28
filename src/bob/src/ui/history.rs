@@ -1,5 +1,7 @@
 use super::super::exploration;
 use super::{AnchorId, Pane, View};
+use bob_kernel::Entry;
+use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Query {
@@ -61,8 +63,9 @@ impl Pane {
         match self.history.direction {
             Some(false)
                 if self.before.is_some()
-                    && (self.viewport.top.saturating_add(height * 2)
-                        >= self.viewport.rows.len()
+                    && ((!self.viewport.more_below
+                        && self.viewport.top.saturating_add(height * 2)
+                            >= self.viewport.rows.len())
                         || self.history.debt > 0) =>
             {
                 view.entries
@@ -84,11 +87,12 @@ impl Pane {
         };
         if self.before.is_none()
             && (self.viewport.anchor.is_none()
-                || self
-                    .viewport
-                    .top
-                    .saturating_add(self.viewport.height.max(1) * 2)
-                    >= self.viewport.rows.len())
+                || (!self.viewport.more_below
+                    && self
+                        .viewport
+                        .top
+                        .saturating_add(self.viewport.height.max(1) * 2)
+                        >= self.viewport.rows.len()))
         {
             if let Some(last) = view.entries.last() {
                 return Query::Newer(last.sequence);
@@ -167,23 +171,42 @@ impl Pane {
             }
             Query::Refresh(_) => {}
         }
-        for incoming in std::mem::take(&mut view.entries) {
-            // A queued submission moves to its delivery position when consumed;
-            // drop the stale copy so the transcript holds it exactly once.
-            if let Some(submission) = &incoming.submission {
-                entries.retain(|entry| {
-                    entry.sequence == incoming.sequence
-                        || entry
-                            .submission
-                            .as_ref()
-                            .is_none_or(|old| old.id != submission.id)
-                });
-            }
-            match entries.binary_search_by_key(&incoming.sequence, |entry| entry.sequence) {
-                Ok(index) => entries[index] = incoming,
-                Err(index) => entries.insert(index, incoming),
+        // A queued submission moves to its delivery position when consumed;
+        // keep only its latest copy so the transcript holds it exactly once.
+        let incoming = std::mem::take(&mut view.entries);
+        let mut latest = HashMap::new();
+        for entry in &incoming {
+            if let Some(submission) = &entry.submission {
+                latest.insert(submission.id.clone(), entry.sequence);
             }
         }
+        let current = |entry: &Entry| {
+            entry.submission.as_ref().is_none_or(|submission| {
+                latest
+                    .get(&submission.id)
+                    .is_none_or(|&sequence| sequence == entry.sequence)
+            })
+        };
+        entries.retain(current);
+        let mut incoming: Vec<_> = incoming.into_iter().filter(current).collect();
+        incoming.sort_by_key(|entry| entry.sequence);
+        let mut merged = Vec::with_capacity(entries.len() + incoming.len());
+        let mut old = entries.into_iter().peekable();
+        for entry in incoming {
+            while let Some(earlier) = old.next_if(|earlier| earlier.sequence < entry.sequence) {
+                merged.push(earlier);
+            }
+            old.next_if(|same| same.sequence == entry.sequence);
+            if merged
+                .last()
+                .is_some_and(|last: &Entry| last.sequence == entry.sequence)
+            {
+                merged.pop();
+            }
+            merged.push(entry);
+        }
+        merged.extend(old);
+        let mut entries = merged;
         let root = entries.first().is_some_and(|entry| {
             view.threads
                 .iter()
@@ -201,10 +224,20 @@ impl Pane {
                     && !entry.is_preview);
             Some(entry.sequence) == first || Some(entry.sequence) == last || !hidden
         });
+        let mut next_old = 0;
         for group in exploration::groups(&entries) {
             let first = group.entries[0].sequence;
             let last = group.entries.last().unwrap().sequence;
-            for (old_first, old_last, expanded, anchored) in &old_groups {
+            while old_groups
+                .get(next_old)
+                .is_some_and(|&(_, old_last, _, _)| old_last < first)
+            {
+                next_old += 1;
+            }
+            for (old_first, old_last, expanded, anchored) in &old_groups[next_old..] {
+                if *old_first > last {
+                    break;
+                }
                 if first <= *old_last && last >= *old_first {
                     if *expanded {
                         self.expanded.insert(group.first().clone());
