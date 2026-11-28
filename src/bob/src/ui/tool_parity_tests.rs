@@ -148,15 +148,6 @@ async fn real_file_mutations_render_unfenced_diffs_and_retain_original_notices()
             .prepare(workspace.invocation(&thread, name, input.clone()))
             .await
             .unwrap();
-        let recovery = prepared
-            .presentation
-            .as_ref()
-            .unwrap()
-            .details
-            .iter()
-            .find_map(|detail| detail.strip_prefix("Displaced original retained at: "))
-            .unwrap()
-            .to_owned();
         let (_sender, cancel) = watch::channel(false);
         let result = service.execute(prepared, cancel).await.unwrap();
         assert!(!result.is_error && !result.interrupted, "{}", result.text);
@@ -164,7 +155,11 @@ async fn real_file_mutations_render_unfenced_diffs_and_retain_original_notices()
             std::fs::read_to_string(workspace.0.join("source.rs")).unwrap(),
             after
         );
-        assert_eq!(std::fs::read_to_string(&recovery).unwrap(), before);
+        assert!(std::fs::read_dir(&workspace.0).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".bob-")));
         assert!(!result.text.contains("```diff"));
         assert!(result.text.contains("+1 -1\n@@ -1,3 +1,3 @@"));
         let (call, output) = entries(name, input, &result);
@@ -172,10 +167,6 @@ async fn real_file_mutations_render_unfenced_diffs_and_retain_original_notices()
         for expanded in [false, true] {
             let rows = render(&call, &output, expanded);
             let shown = text(&rows);
-            assert!(
-                shown.contains("displaced original retained"),
-                "{name}: {shown}"
-            );
             assert!(shown.contains("+1 -1"));
             assert!(shown.contains("@@ -1,3 +1,3 @@"));
             for (word, sign, color, background) in [
@@ -211,9 +202,6 @@ async fn real_file_mutations_render_unfenced_diffs_and_retain_original_notices()
                 assert!(
                     matches!(&row.hit, HitAction::Tool(id) if Some(id) == call.operation.as_ref())
                 );
-            }
-            if expanded {
-                assert!(shown.contains(&recovery));
             }
         }
         assert_eq!(output.text, original);

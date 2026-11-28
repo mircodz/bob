@@ -123,16 +123,11 @@ pub(super) fn prepared(invocation: &Invocation, bound: &Bound) -> Result<ToolPre
             path,
             snapshot,
             result_sha256,
-            staged,
-            backup,
+            ..
         } => {
             details.extend([
                 format!("Before sha256: {}", snapshot.sha256),
                 format!("After sha256: {result_sha256}"),
-                format!(
-                    "Displaced original retained at: {}",
-                    dunce::simplified(if cfg!(unix) { staged } else { backup }).display()
-                ),
             ]);
             (
                 match invocation.name.as_str() { "write_file" => "Write file", "multi_edit" => "Edit file", _ => "Edit file" }.into(),

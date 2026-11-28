@@ -45,7 +45,7 @@ fn descriptors() -> Vec<ToolDescriptor> {
     [
         ("read_file", "Read a regular UTF-8 file up to 16 MiB with display-only 1-based line numbers. Output is capped at 2000 lines, 256 KiB, and 2000 Unicode characters per line. Page with offset/limit and the reported column_offset cursor. Only returned bytes establish thread-local read evidence. Applicable scoped project conventions are attached, subordinate to human requests and permissions.", EffectClass::Read,
             json!({"path": {"type":"string", "minLength":1}, "offset":{"type":"integer","minimum":1}, "limit":{"type":"integer","minimum":1}, "column_offset":{"type":"integer","minimum":1}}), vec!["path"]),
-        ("edit_file", "Replace an exact string in a previously read unchanged UTF-8 file. Match uniquely or set replace_all. Preserve whitespace; never include read_file display line numbers. Prefer multi_edit for several edits. Identity-bound staged publication retains displaced originals for recovery.", EffectClass::Write,
+        ("edit_file", "Replace an exact string in a previously read unchanged UTF-8 file. Match uniquely or set replace_all. Preserve whitespace; never include read_file display line numbers. Prefer multi_edit for several edits.", EffectClass::Write,
             json!({"path": {"type":"string", "minLength":1}, "old_string":{"type":"string", "minLength":1}, "new_string":{"type":"string"}, "replace_all":{"type":"boolean"}}), vec!["path", "old_string", "new_string"]),
         ("multi_edit", "Apply sequential exact-string edits to ONE previously read file in a single atomic publication. Each edit sees the preceding result; if any edit fails nothing is written. Each old_string must match uniquely or set replace_all.", EffectClass::Write,
             json!({"path":{"type":"string","minLength":1},"edits":{"type":"array","minItems":1,"items":{"type":"object","properties":{"old_string":{"type":"string","minLength":1},"new_string":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["old_string","new_string"],"additionalProperties":false}}}), vec!["path","edits"]),
@@ -305,11 +305,16 @@ fn preview(invocation: &Invocation, bound: &Bound) -> Result<String> {
             path,
             snapshot,
             result_sha256,
-            staged,
-            backup,
+            ..
         } => {
-            let recovery = if cfg!(unix) { staged } else { backup };
-            format!("{} {}\nBefore sha256: {}\nAfter sha256: {}\nDisplaced original retained at: {}\n{}", invocation.name, dunce::simplified(path).display(), snapshot.sha256, result_sha256, dunce::simplified(recovery).display(), mutation_preview(invocation)?)
+            format!(
+                "{} {}\nBefore sha256: {}\nAfter sha256: {}\n{}",
+                invocation.name,
+                dunce::simplified(path).display(),
+                snapshot.sha256,
+                result_sha256,
+                mutation_preview(invocation)?
+            )
         }
         Action::Shell {
             executable,

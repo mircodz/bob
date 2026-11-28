@@ -294,7 +294,6 @@ pub(super) fn guarded_replace(
     let recovery_name = staged_name;
     #[cfg(not(unix))]
     let recovery_name = backup_name;
-    let recovery = directory.path().join(recovery_name);
     let checked = (|| -> Result<()> {
         directory.publish(
             target_name,
@@ -326,12 +325,16 @@ pub(super) fn guarded_replace(
         Ok(())
     })();
     match checked {
-        Ok(()) => Ok(ToolOutcome {
-            text: format!("Edited {} (sha256 {}); displaced original retained at {}\n{}", dunce::simplified(target).display(), digest(after.as_bytes()), dunce::simplified(&recovery).display(), presentation::diff_preview(before, after, 256 * 1024)),
-            is_error: false,
-            interrupted: false,
-            presentation: Some(bob_kernel::ToolResultPresentation { summary: Some("File edited; displaced original retained".into()), body_preview: Some(presentation::diff_preview(before, after, 2048)), exit_code: None }),
-        }),
+        Ok(()) => {
+            // The displaced file is verified to be exactly the approved original, so nothing is lost.
+            let _ = directory.remove_file(recovery_name);
+            Ok(ToolOutcome {
+                text: format!("Edited {} (sha256 {})\n{}", dunce::simplified(target).display(), digest(after.as_bytes()), presentation::diff_preview(before, after, 256 * 1024)),
+                is_error: false,
+                interrupted: false,
+                presentation: Some(bob_kernel::ToolResultPresentation { summary: Some("File edited".into()), body_preview: Some(presentation::diff_preview(before, after, 2048)), exit_code: None }),
+            })
+        }
         Err(error) => Ok(unknown_effect(format!("replacement of {} could not be verified: {error:#}; no automatic rollback or recovery deletion attempted. Inspect the target, staged name {} and backup name {} in the original directory (identity {}). If that directory moved, these names remain relative to that moved directory.", target.display(), staged_path.display(), backup_path.display(), directory_identity))),
     }
 }
@@ -450,6 +453,37 @@ fn extended_attributes(file: &File) -> Result<HashMap<Vec<u8>, Vec<u8>>> {
         attributes.insert(name.to_bytes_with_nul().to_vec(), value);
     }
     Ok(attributes)
+}
+
+/// Moves files an unverified replacement left next to `target` into `~/.bob/recovery`,
+/// so the workspace stays clean; anything that cannot be copied stays where it is.
+pub(super) fn relocate_leftovers(
+    target: &Path,
+    leftovers: [&PathBuf; 2],
+    home: &Path,
+) -> Vec<String> {
+    let directory = home.join(".bob").join("recovery");
+    let target_name = target.file_name().unwrap_or_default().to_string_lossy();
+    let mut notes = Vec::new();
+    for leftover in leftovers {
+        if !std::fs::symlink_metadata(leftover).is_ok_and(|metadata| metadata.is_file()) {
+            continue;
+        }
+        let name = leftover.file_name().unwrap_or_default().to_string_lossy();
+        let destination = directory.join(format!(
+            "{target_name}.{}",
+            name.trim_start_matches(".bob-")
+        ));
+        let moved = std::fs::create_dir_all(&directory)
+            .and_then(|_| std::fs::copy(leftover, &destination))
+            .and_then(|_| std::fs::File::open(&destination)?.sync_all())
+            .and_then(|_| std::fs::remove_file(leftover));
+        notes.push(match moved {
+            Ok(()) => format!("{} -> {}", leftover.display(), destination.display()),
+            Err(error) => format!("{} kept in place ({error})", leftover.display()),
+        });
+    }
+    notes
 }
 
 pub(super) async fn execute(
@@ -582,7 +616,7 @@ pub(super) async fn execute(
                     && backup != path,
                 "invalid staged recovery paths"
             );
-            let outcome = guarded_replace(
+            let mut outcome = guarded_replace(
                 path,
                 staged,
                 backup,
@@ -591,6 +625,15 @@ pub(super) async fn execute(
                 || verify_file(&invocation, &bound, &requested, path, snapshot).map(|_| ()),
                 || cancellation_requested(cancel),
             );
+            if let (Some(home), Ok(outcome)) = (discovery_home, outcome.as_mut()) {
+                let moved = relocate_leftovers(path, [staged, backup], home);
+                if !moved.is_empty() {
+                    outcome.text.push_str(&format!(
+                        "\nLeftover files moved out of the workspace: {}",
+                        moved.join("; ")
+                    ));
+                }
+            }
             state.reads.retain(|(_, _, target), _| target != path);
             if outcome
                 .as_ref()

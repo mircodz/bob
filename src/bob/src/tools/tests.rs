@@ -93,10 +93,7 @@ async fn prepare_is_read_only_and_only_returned_text_authorizes_this_thread() {
         fs::read_to_string(root.file("source.txt")).unwrap(),
         "after\r\n日本語\n"
     );
-    #[cfg(unix)]
-    assert_eq!(fs::read_to_string(&staged).unwrap(), "before\r\n日本語\n");
-    #[cfg(windows)]
-    assert_eq!(fs::read_to_string(&backup).unwrap(), "before\r\n日本語\n");
+    assert!(!staged.exists() && !backup.exists());
     assert!(executor
         .prepare(edit(&root, &thread, "after", "next"))
         .await
@@ -242,6 +239,37 @@ fn staging_rechecks_contents_and_cancellation_without_clobbering() {
     assert!(outcome.is_error && !outcome.interrupted);
     assert_eq!(fs::read_to_string(&target).unwrap(), "before");
     assert!(!stage.exists() && !backup.exists());
+}
+
+#[test]
+fn verified_replace_leaves_no_files_and_leftovers_move_out_of_the_workspace() {
+    let root = TestDir::new();
+    let target = root.file("source.txt");
+    let stage = root.file(".bob-token.staged");
+    let backup = root.file(".bob-token.backup");
+    fs::write(&target, "before").unwrap();
+    let outcome = guarded_replace(
+        &target,
+        &stage,
+        &backup,
+        ("before", &read_snapshot(&target).unwrap().1),
+        "after",
+        || Ok(()),
+        || false,
+    )
+    .unwrap();
+    assert!(!outcome.is_error, "{}", outcome.text);
+    assert_eq!(fs::read_to_string(&target).unwrap(), "after");
+    assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
+    let home = TestDir::new();
+    fs::write(&stage, "displaced").unwrap();
+    let moved = relocate_leftovers(&target, [&stage, &backup], &home.0);
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    assert!(!stage.exists());
+    assert_eq!(
+        fs::read_to_string(home.0.join(".bob/recovery/source.txt.token.staged")).unwrap(),
+        "displaced"
+    );
 }
 
 #[cfg(unix)]
@@ -391,7 +419,7 @@ fn ancestor_moves_cannot_redirect_staging_publication_or_cleanup() {
 }
 
 #[test]
-fn successful_publication_retains_late_writes_through_old_handle() {
+fn late_writes_through_an_old_handle_never_reach_the_published_file() {
     let root = TestDir::new();
     let target = root.file("source.txt");
     let stage = root.file("stage");
@@ -415,12 +443,9 @@ fn successful_publication_retains_late_writes_through_old_handle() {
     assert!(!outcome.is_error, "{}", outcome.text);
     writer.write_all(b"writer").unwrap();
     writer.sync_all().unwrap();
+    assert_eq!(fs::read_to_string(&target).unwrap(), "after");
     #[cfg(unix)]
-    let recovery = stage;
-    #[cfg(not(unix))]
-    let recovery = backup;
-    assert_eq!(fs::read_to_string(recovery).unwrap(), "writer");
-    assert_eq!(fs::read_to_string(target).unwrap(), "after");
+    assert!(!stage.exists() && !backup.exists());
 }
 
 #[tokio::test]

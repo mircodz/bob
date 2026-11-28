@@ -216,7 +216,7 @@ async fn multi_edit_is_sequential_and_has_one_atomic_publication() {
         fs::read_to_string(root.file("file")).unwrap(),
         "three\r\nkeep\n"
     );
-    assert_eq!(fs::read_dir(&root.0).unwrap().count(), 2);
+    assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
 }
 
 #[test]
