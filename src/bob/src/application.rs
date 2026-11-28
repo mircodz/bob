@@ -74,6 +74,27 @@ fn selected_session(options: &LaunchOptions) -> Result<Option<SessionSnapshot>> 
     }
 }
 
+/// The transcript page of the session this launch resumes, read without starting providers or
+/// the runtime, so the conversation can be shown while initialization continues.
+pub fn preview(
+    mut options: LaunchOptions,
+) -> Result<Option<(bob_kernel::ThreadId, bob_kernel::View)>> {
+    if matches!(options.selection, SessionSelection::New) {
+        return Ok(None);
+    }
+    options.workspace = std::fs::canonicalize(&options.workspace)?;
+    options.database = storage::canonical_database(&options.database)?;
+    let Some(session) = selected_session(&options)? else {
+        return Ok(None);
+    };
+    let view = SessionCatalog::open(&options.database)?.transcript(
+        Some(session.thread.clone()),
+        None,
+        options.page_size,
+    )?;
+    Ok(Some((session.thread, view)))
+}
+
 pub fn provider_spec(options: &LaunchOptions, config: &BobConfig) -> String {
     launch_model_spec(options, config, None)
 }

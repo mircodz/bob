@@ -143,6 +143,15 @@ pub(crate) async fn run(options: Options, terminal_titles: bool) -> Result<()> {
     guard.set_title(terminal.backend_mut(), &app.terminal_title());
     terminal.draw(|frame| draw(frame, &mut app))?;
     app.refresh_inline(&mut jobs);
+    let preview = options.clone();
+    jobs.spawn(async move {
+        let preview = tokio::task::spawn_blocking(move || bob::application::preview(preview))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten();
+        Reply::Preview(Box::new(preview))
+    });
     jobs.spawn(async move {
         Reply::ApplicationReady(Box::new(
             initialize(options, terminal_titles)

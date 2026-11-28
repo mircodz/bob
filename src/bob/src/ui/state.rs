@@ -2829,6 +2829,18 @@ impl App {
                 self.files_loaded = true;
                 self.refresh_completion();
             }
+            Reply::Preview(preview) => {
+                let Some((thread, view)) = *preview else {
+                    return;
+                };
+                // Shown read-only until the runtime is ready; Ready then replaces the view.
+                if self.handle.is_none() && self.selected.is_none() {
+                    self.select_initial(thread.clone());
+                    let pane = self.panes.get_mut(&thread).unwrap();
+                    pane.history.older_exhausted = true;
+                    pane.view = Some(view);
+                }
+            }
             Reply::ApplicationReady(ready) if ready.is_ok() => {
                 let Ok((application, view)) = *ready else {
                     unreachable!()
@@ -3571,6 +3583,7 @@ pub(super) enum Reply {
         files: Vec<String>,
     },
     ApplicationReady(Box<std::result::Result<(bob::application::Application, View), String>>),
+    Preview(Box<Option<(ThreadId, View)>>),
     Metadata {
         thread: ThreadId,
         key: (u64, i64),

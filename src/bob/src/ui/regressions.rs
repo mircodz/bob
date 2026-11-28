@@ -448,6 +448,30 @@ fn app(entries: Vec<Entry>) -> App {
     app.pane_mut().unwrap().view = Some(view(1, entries));
     app
 }
+
+#[test]
+fn resumed_conversation_shows_before_the_runtime_is_ready_and_keeps_the_draft() {
+    let mut app = App::new(80);
+    app.draft_mut().insert("typed while loading");
+    app.reply(Reply::Preview(Box::new(Some((
+        ThreadId("root".into()),
+        view(5, vec![entry(5, EntryKind::Assistant, "previous answer")]),
+    )))));
+    assert!(app.handle.is_none());
+    let shown = screen(&render(&mut app, 100, 20));
+    assert!(shown.contains("previous answer"), "{shown}");
+    assert!(shown.contains("typed while loading"), "{shown}");
+    let mut jobs = JoinSet::new();
+    assert!(!app.submit(&mut jobs));
+    assert!(jobs.is_empty());
+    assert_eq!(app.pane().unwrap().draft.text, "typed while loading");
+    app.reply(Reply::Preview(Box::new(Some((
+        ThreadId("other".into()),
+        view(9, vec![entry(9, EntryKind::Assistant, "late preview")]),
+    )))));
+    assert_eq!(app.selected, Some(ThreadId("root".into())));
+}
+
 fn render(app: &mut App, width: u16, height: u16) -> Buffer {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal.draw(|frame| draw(frame, app)).unwrap();
