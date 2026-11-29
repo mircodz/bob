@@ -127,6 +127,9 @@ pub struct VoiceConfig {
     pub model: Option<String>,
 }
 
+/// Model requests a turn may make before it stops, unless the config sets `max_turns`.
+pub const DEFAULT_MAX_TURNS: u32 = 200;
+
 impl Default for BobConfig {
     fn default() -> Self {
         BobConfig {
@@ -134,7 +137,7 @@ impl Default for BobConfig {
             model: String::new(),
             reasoning: String::new(),
             system: None,
-            max_turns: Some(crate::agent::agent::DEFAULT_MAX_TURNS),
+            max_turns: Some(DEFAULT_MAX_TURNS),
             theme: None,
             shell: None,
             permissions: PermissionsConfig {
@@ -1190,10 +1193,7 @@ mod tests {
     #[test]
     fn parsed_config_overrides_defaults_and_preserves_omitted_fields() {
         let default = BobConfig::default();
-        assert_eq!(
-            default.max_turns,
-            Some(crate::agent::agent::DEFAULT_MAX_TURNS)
-        );
+        assert_eq!(default.max_turns, Some(DEFAULT_MAX_TURNS));
         let text = r#"
             provider = "anthropic:claude-sonnet"
             max_turns = 12

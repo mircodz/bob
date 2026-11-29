@@ -442,9 +442,9 @@ mod tests {
     }
 
     async fn service(config: McpServerConfig, transport: Arc<MockTransport>) -> McpService {
-        McpService::start_with(&[config], move |config| {
+        McpService::start_with(&[config], move |_| {
             let transport = transport.clone();
-            async move { McpClient::from_transport(config.name, transport).await }
+            async move { McpClient::from_transport(transport).await }
         })
         .await
     }
@@ -511,7 +511,7 @@ done
                     match config.name.as_str() {
                         "slow" => futures::future::pending().await,
                         "bad" => anyhow::bail!("Bearer secret-in-error"),
-                        _ => McpClient::from_transport(config.name, transport).await,
+                        _ => McpClient::from_transport(transport).await,
                     }
                 }
             },
@@ -750,7 +750,7 @@ done
             } else {
                 healthy.clone()
             };
-            async move { McpClient::from_transport(config.name, transport).await }
+            async move { McpClient::from_transport(transport).await }
         })
         .await;
         let descriptors = service.descriptors();
@@ -812,16 +812,16 @@ done
     #[tokio::test]
     async fn duplicate_server_names_and_ambiguous_tool_names_are_not_registered() {
         let transport = MockTransport::new(json!([{"name":"run"}]));
-        let service = McpService::start_with(&[config("same"), config("same")], |config| {
+        let service = McpService::start_with(&[config("same"), config("same")], |_| {
             let transport = transport.clone();
-            async move { McpClient::from_transport(config.name, transport).await }
+            async move { McpClient::from_transport(transport).await }
         })
         .await;
         assert!(service.descriptors().is_empty());
         assert!(transport.requests.lock().unwrap().is_empty());
         let service = McpService::start_with(&[config("a_b"), config("a")], |config| async move {
             let raw = if config.name == "a" { "b_c" } else { "c" };
-            McpClient::from_transport(config.name, MockTransport::new(json!([{"name":raw}]))).await
+            McpClient::from_transport(MockTransport::new(json!([{"name":raw}]))).await
         })
         .await;
         assert!(service.descriptors().is_empty());
@@ -829,9 +829,8 @@ done
             .statuses()
             .iter()
             .all(|status| status.state == McpState::Failed));
-        let service = McpService::start_with(&[config("web")], |config| async move {
-            McpClient::from_transport(config.name, MockTransport::new(json!([{"name":"fetch"}])))
-                .await
+        let service = McpService::start_with(&[config("web")], |_| async move {
+            McpClient::from_transport(MockTransport::new(json!([{"name":"fetch"}]))).await
         })
         .await;
         assert!(!service.contains("web_fetch"));

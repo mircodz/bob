@@ -1,17 +1,12 @@
 [package]
 name = "bob-core"
-autotests = false
 version.workspace = true
 edition.workspace = true
-description = "Provider-agnostic, multi-agent coding assistant — core (no UI)."
+description = "Configuration, providers, permissions and integration clients for bob (no UI)."
 
 [lib]
 name = "bob_core"
 path = "src/lib.rs"
-
-[features]
-# Exposes provider test doubles to CLI tests.
-testing = []
 
 [dependencies]
 bob-types.workspace = true
@@ -22,8 +17,6 @@ serde_json.workspace = true
 futures.workspace = true
 async-trait.workspace = true
 regex.workspace = true
-glob.workspace = true
-globset = "0.4"
 sha2.workspace = true
 anyhow.workspace = true
 dunce.workspace = true
@@ -42,7 +35,3 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
-
-[[test]]
-name = "integration"
-path = "tests/integration.rs"

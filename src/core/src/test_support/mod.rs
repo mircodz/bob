@@ -1,5 +1,3 @@
-pub(crate) mod agent;
-pub(crate) mod files;
 pub(crate) mod http;
 #[cfg(windows)]
 pub(crate) mod windows_rpc;

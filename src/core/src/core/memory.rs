@@ -276,62 +276,6 @@ impl MemoryRepository for SqliteMemoryRepository {
     }
 }
 
-pub(crate) struct SqliteMemories {
-    pub(crate) path: PathBuf,
-}
-
-impl MemoryRepository for SqliteMemories {
-    fn remember(&self, scope: &MemoryScope, value: &str) -> anyhow::Result<MemoryEntry> {
-        let value = content(value)?;
-        let (kind, key) = scope.key();
-        let mut connection = super::session::open_db_at(&self.path)?;
-        let transaction =
-            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        transaction.execute(
-            "INSERT INTO memories (scope, scope_key, content) VALUES (?1, ?2, ?3)
-             ON CONFLICT(scope, scope_key, content) DO NOTHING",
-            params![kind, key, value],
-        )?;
-        let id = transaction.query_row(
-            "SELECT id FROM memories WHERE scope = ?1 AND scope_key = ?2 AND content = ?3",
-            params![kind, key, value],
-            |row| row.get(0),
-        )?;
-        transaction.commit()?;
-        Ok(MemoryEntry {
-            id,
-            scope: scope.clone(),
-            content: value.into(),
-        })
-    }
-
-    fn list(&self, scope: &MemoryScope) -> anyhow::Result<Vec<MemoryEntry>> {
-        let (kind, key) = scope.key();
-        let connection = super::session::open_db_at(&self.path)?;
-        let mut statement = connection.prepare(
-            "SELECT id, content FROM memories WHERE scope = ?1 AND scope_key = ?2 ORDER BY id DESC",
-        )?;
-        let rows = statement.query_map(params![kind, key], |row| {
-            Ok(MemoryEntry {
-                id: row.get(0)?,
-                scope: scope.clone(),
-                content: row.get(1)?,
-            })
-        })?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
-    }
-
-    fn forget(&self, scope: &MemoryScope, id: i64) -> anyhow::Result<bool> {
-        let (kind, key) = scope.key();
-        let connection = super::session::open_db_at(&self.path)?;
-        let removed = connection.execute(
-            "DELETE FROM memories WHERE id = ?1 AND scope = ?2 AND scope_key = ?3",
-            params![id, kind, key],
-        )?;
-        Ok(removed != 0)
-    }
-}
-
 pub async fn with_memory_context(
     base: String,
     directory: String,
@@ -377,8 +321,6 @@ pub async fn with_memory_context(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    use crate::core::store::{MemoryStore, SessionStore, SqliteStore};
 
     use crate::test_support::TestDir;
 
@@ -430,9 +372,7 @@ mod tests {
             let dir = TestDir::new();
             let repositories: Vec<Box<dyn MemoryRepository>> = vec![
                 Box::new(InMemoryMemories::default()),
-                Box::new(SqliteMemories {
-                    path: dir.join("order.db"),
-                }),
+                Box::new(SqliteMemoryRepository::open(dir.join("order.db")).unwrap()),
             ];
             let a = MemoryScope::Repo("a".into());
             let b = MemoryScope::Repo("b".into());
@@ -466,9 +406,7 @@ mod tests {
             let dir = TestDir::new();
             let repositories: Vec<Box<dyn MemoryRepository>> = vec![
                 Box::new(InMemoryMemories::default()),
-                Box::new(SqliteMemories {
-                    path: dir.join("limits.db"),
-                }),
+                Box::new(SqliteMemoryRepository::open(dir.join("limits.db")).unwrap()),
             ];
             for repo in repositories {
                 let value = "界".repeat(MAX_MEMORY_CHARS);
@@ -567,12 +505,11 @@ mod tests {
                 std::fs::create_dir_all(a.join(".git")).unwrap();
                 std::fs::create_dir_all(b.join(".git")).unwrap();
                 let db = dir.0.join("memories.db");
-                let store: Arc<dyn SessionStore> = if sqlite {
-                    Arc::new(SqliteStore::open(&db).unwrap())
+                let repo: Arc<dyn MemoryRepository> = if sqlite {
+                    Arc::new(SqliteMemoryRepository::open(&db).unwrap())
                 } else {
-                    Arc::new(MemoryStore::new())
+                    Arc::new(InMemoryMemories::default())
                 };
-                let repo = store.memory_repository().unwrap();
                 let scope_a = MemoryScope::repo(&a).unwrap();
                 let scope_b = MemoryScope::repo(&b).unwrap();
                 let one = repo.remember(&scope_a, " Prefer small patches. ").unwrap();
@@ -596,10 +533,9 @@ mod tests {
                 assert!(text.contains("Explain the verification result."));
                 assert!(!text.contains("private to b"));
                 assert!(text.ends_with("Human instructions"));
-                let repo = if sqlite {
+                let repo: Arc<dyn MemoryRepository> = if sqlite {
                     drop(repo);
-                    drop(store);
-                    SqliteStore::open(&db).unwrap().memory_repository().unwrap()
+                    Arc::new(SqliteMemoryRepository::open(&db).unwrap())
                 } else {
                     repo
                 };
@@ -648,11 +584,19 @@ mod tests {
                     .unwrap(),
                 "base"
             );
-            let file = dir.join("not-a-directory");
-            std::fs::write(&file, "file").unwrap();
-            let failed = Arc::new(SqliteMemories {
-                path: file.join("db"),
-            });
+            struct Unavailable;
+            impl MemoryRepository for Unavailable {
+                fn remember(&self, _: &MemoryScope, _: &str) -> anyhow::Result<MemoryEntry> {
+                    anyhow::bail!("memory storage unavailable")
+                }
+                fn list(&self, _: &MemoryScope) -> anyhow::Result<Vec<MemoryEntry>> {
+                    anyhow::bail!("memory storage unavailable")
+                }
+                fn forget(&self, _: &MemoryScope, _: i64) -> anyhow::Result<bool> {
+                    anyhow::bail!("memory storage unavailable")
+                }
+            }
+            let failed = Arc::new(Unavailable);
             assert!(with_memory_context(
                 "base".into(),
                 dir.0.to_string_lossy().into(),
@@ -665,8 +609,7 @@ mod tests {
         #[tokio::test]
         async fn context_is_bounded_and_default_memory_never_creates_files() {
             let dir = TestDir::new();
-            let store = MemoryStore::new();
-            let repo = store.memory_repository().unwrap();
+            let repo: Arc<dyn MemoryRepository> = Arc::new(InMemoryMemories::default());
             let scope = MemoryScope::repo(&dir.0).unwrap();
             assert_eq!(
                 with_memory_context(

@@ -200,65 +200,55 @@ pub(crate) async fn response(
 }
 
 pub(crate) fn workflow_spec() -> ToolSpec {
-    use crate::agent::env::AgentEnv;
-    use crate::agent::team::AgentRegistry;
-    use crate::core::events::EventBus;
-    use crate::providers::mock::MockProvider;
-    use crate::tools::jobs::JobRegistry;
-    use crate::tools::registry::{Tool, ToolRegistry};
-    use crate::tools::workflow_tool::WorkflowTool;
-    use std::sync::atomic::AtomicBool;
-
-    WorkflowTool {
-        env: AgentEnv {
-            provider: Arc::new(MockProvider::new(vec![])),
-            subagent_tools: ToolRegistry::new(None),
-            bus: EventBus::new(),
-            cwd: String::new(),
-            subagent_system: None,
-            jobs: JobRegistry::new(),
-            team: AgentRegistry::new(),
-            lsp: None,
-            parent_cancel: Arc::new(AtomicBool::new(false)),
-            definitions: Default::default(),
-            hooks: Default::default(),
-            memory: None,
-        },
+    ToolSpec {
+        name: "workflow".into(),
+        description: "Run a structured pipeline.\nExamples:\n[{\"steps\":[{\"agent\":{\"prompt\":\"日本語\"}}]}]".into(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "steps": {"$ref": "#/$defs/steps"},
+                "read_only": {"type": "boolean", "default": false}
+            },
+            "required": ["steps"],
+            "$defs": {
+                "steps": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/step"}},
+                "step": {"oneOf": [
+                    {"type": "object", "required": ["agent"], "properties": {"agent": {"type": "object"}}},
+                    {"type": "object", "required": ["loop"], "properties": {"loop": {"$ref": "#/$defs/steps"}}}
+                ]}
+            }
+        }),
     }
-    .spec()
 }
 
+/// Nested `$ref`/`oneOf` schemas must reach the wire unchanged, with no root combiners.
 pub(crate) fn assert_workflow_tool(tool: &Value, schema_key: &str, spec: &ToolSpec) {
     assert_eq!(tool["name"], "workflow");
     assert_eq!(tool["description"], spec.description);
-    let schema = &tool[schema_key];
-    assert_eq!(schema, &spec.input_schema);
-    assert_eq!(schema["type"], "object");
-    for combiner in ["oneOf", "anyOf", "allOf"] {
-        assert!(schema.get(combiner).is_none(), "root contains {combiner}");
-    }
-    assert_eq!(schema["properties"]["steps"]["$ref"], "#/$defs/steps");
-    assert_eq!(schema["properties"]["read_only"]["default"], false);
-    assert!(!schema["required"]
-        .as_array()
-        .is_some_and(|required| required.iter().any(|field| field == "read_only")));
-    assert_eq!(
-        schema["$defs"]["step"]["oneOf"].as_array().unwrap().len(),
-        4
-    );
-    let examples: Vec<Value> = serde_json::from_str(
-        tool["description"]
-            .as_str()
-            .unwrap()
-            .split_once("Examples:\n")
-            .unwrap()
-            .1,
-    )
-    .unwrap();
-    assert_eq!(examples.len(), 3);
-    for example in examples {
-        crate::workflow::input::validate(&example).unwrap();
-    }
+    assert_eq!(tool[schema_key], spec.input_schema);
+}
+
+/// One tool that accepts empty arguments and two with path arguments.
+pub(crate) fn path_tool_specs() -> Vec<ToolSpec> {
+    let spec = |name: &str, schema: Value| ToolSpec {
+        name: name.into(),
+        description: format!("{name} fixture"),
+        input_schema: schema,
+    };
+    vec![
+        spec(
+            "list_agents",
+            json!({"type":"object","properties":{"limit":{"type":"integer","minimum":1}}}),
+        ),
+        spec(
+            "read_file",
+            json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}),
+        ),
+        spec(
+            "list_dir",
+            json!({"type":"object","properties":{"path":{"type":"string"}}}),
+        ),
+    ]
 }
 
 pub(crate) fn tool_output_fixture() -> (Message, ShellOutput) {

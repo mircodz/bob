@@ -158,6 +158,64 @@ fn replace_file(temporary: &mut TemporaryFile, to: &Path) -> io::Result<()> {
     windows::replace(temporary, to)
 }
 
+/// Upper bound for any bounded read, whatever limit a caller asks for.
+pub(crate) const MAX_READ_BYTES: usize = 16 * 1024 * 1024;
+
+/// Reads a regular UTF-8 file of at most `limit` bytes without following a final symlink or
+/// reparse point.
+pub(crate) fn read_regular_limited(path: &Path, limit: usize) -> io::Result<String> {
+    let limit = limit.min(MAX_READ_BYTES);
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_NOCTTY);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "reparse-point files are not supported",
+            ));
+        }
+    }
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "only regular files are supported",
+        ));
+    }
+    let too_large = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds the {limit}-byte safe-read limit"),
+        )
+    };
+    if metadata.len() > limit as u64 {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    io::Read::read_to_end(&mut io::Read::take(file, (limit + 1) as u64), &mut bytes)?;
+    if bytes.len() > limit {
+        return Err(too_large());
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "file is not UTF-8 text"))
+}
+
 #[cfg(test)]
 #[path = "file_update_tests.rs"]
 mod tests;

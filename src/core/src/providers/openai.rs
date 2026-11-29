@@ -1264,15 +1264,8 @@ mod tests {
         }
 
         fn tool_options() -> GenerateOptions {
-            use crate::tools::registry::Tool;
             GenerateOptions {
-                tools: vec![
-                    crate::tools::coordinate::ListAgentsTool {
-                        team: Default::default(),
-                    }
-                    .spec(),
-                    crate::tools::builtin::ReadFileTool.spec(),
-                ],
+                tools: crate::test_support::http::path_tool_specs(),
                 ..Default::default()
             }
         }

@@ -1,8 +1,5 @@
-use crate::core::types::ToolSpec;
-use crate::tools::registry::{Tool, ToolContext, ToolError, ToolResult};
-use async_trait::async_trait;
 use regex::Regex;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 pub const MAX_WEB_BODY_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_WEB_PREVIEW_CHARS: usize = 200_000;
@@ -189,153 +186,6 @@ async fn read_bounded_body(mut response: reqwest::Response) -> anyhow::Result<Ve
     Ok(bytes)
 }
 
-pub struct WebFetchTool;
-
-#[async_trait]
-impl Tool for WebFetchTool {
-    fn is_read_only(&self) -> bool {
-        true
-    }
-    fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            name: "web_fetch".to_string(),
-            description:
-                "Fetch a URL over HTTP(S) and return its readable text content (HTML is stripped \
-                to plain text). Use this to read documentation, issues, or pages the user links. \
-                You must have a specific URL — this does not search the web. Output is truncated \
-                for very large pages."
-                    .to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "url": { "type": "string" },
-                    "max_chars": { "type": "number", "description": "Truncate output to this many chars (default 20000)." }
-                },
-                "required": ["url"]
-            }),
-        }
-    }
-
-    async fn execute(&self, input: Value, _ctx: &ToolContext) -> ToolResult {
-        let url = input["url"].as_str().unwrap_or("");
-        if !url.starts_with("http://") && !url.starts_with("https://") {
-            return Err(ToolError::invalid_input(
-                "url must start with http:// or https://",
-            ));
-        }
-        let cap = input["max_chars"].as_u64().unwrap_or(20_000) as usize;
-
-        let res = match reqwest::get(url).await {
-            Ok(r) => r,
-            Err(e) => return Err(ToolError::failed(format!("{}", e))),
-        };
-        if !res.status().is_success() {
-            return Err(ToolError::failed(format!(
-                "HTTP {} fetching {}",
-                res.status().as_u16(),
-                url
-            )));
-        }
-        let content_type = res
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        let body = match res.text().await {
-            Ok(b) => b,
-            Err(e) => return Err(ToolError::failed(format!("{}", e))),
-        };
-        let text = if content_type.contains("html") {
-            html_to_text(&body)
-        } else {
-            body
-        };
-        if text.chars().count() > cap {
-            let truncated: String = text.chars().take(cap).collect();
-            Ok(format!("{}\n…[truncated]", truncated).into())
-        } else {
-            Ok(text.into())
-        }
-    }
-}
-
-pub struct WebSearchTool;
-
-#[async_trait]
-impl Tool for WebSearchTool {
-    fn is_read_only(&self) -> bool {
-        true
-    }
-    fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            name: "web_search".to_string(),
-            description:
-                "Search the web and return a ranked list of results (title, URL, and a short \
-                snippet). Use this when you need current information or don't already have a URL — \
-                then call web_fetch on the most relevant result to read the full page. Good for \
-                docs, error messages, library/API changes, and recent events. Returns titles + \
-                URLs + snippets, not full page text."
-                    .to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string", "description": "The search query." },
-                    "max_results": { "type": "number", "description": "How many results to return (default 8, max 20)." }
-                },
-                "required": ["query"]
-            }),
-        }
-    }
-
-    async fn execute(&self, input: Value, _ctx: &ToolContext) -> ToolResult {
-        let query = input["query"].as_str().unwrap_or("").trim();
-        if query.is_empty() {
-            return Err(ToolError::invalid_input("query is required"));
-        }
-        let limit = (input["max_results"].as_u64().unwrap_or(8) as usize).clamp(1, 20);
-
-        // The keyless HTML endpoint requires a browser-like User-Agent.
-        let client = reqwest::Client::builder()
-            .user_agent(concat!(
-                "Mozilla/5.0 (compatible; mircodz/bob/",
-                env!("CARGO_PKG_VERSION"),
-                "; +https://github.com/mircodz/bob)"
-            ))
-            .build()
-            .map_err(|e| ToolError::failed(e.to_string()))?;
-        let res = client
-            .post("https://html.duckduckgo.com/html/")
-            .form(&[("q", query)])
-            .send()
-            .await
-            .map_err(|e| ToolError::failed(format!("search request failed: {}", e)))?;
-        if !res.status().is_success() {
-            return Err(ToolError::failed(format!(
-                "search returned HTTP {}",
-                res.status().as_u16()
-            )));
-        }
-        let body = res
-            .text()
-            .await
-            .map_err(|e| ToolError::failed(e.to_string()))?;
-
-        let results = parse_ddg_results(&body, limit);
-        if results.is_empty() {
-            return Ok(format!("no results for \"{}\".", query).into());
-        }
-        let mut out = String::new();
-        for (i, r) in results.iter().enumerate() {
-            out.push_str(&format!("{}. {}\n   {}\n", i + 1, r.title, r.url));
-            if !r.snippet.is_empty() {
-                out.push_str(&format!("   {}\n", r.snippet));
-            }
-        }
-        Ok(out.trim_end().into())
-    }
-}
-
 struct SearchResult {
     title: String,
     url: String,
@@ -457,7 +307,7 @@ fn html_to_text(html: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{files::tool_context, TestDir};
+    use serde_json::json;
 
     #[test]
     fn durable_web_validation_and_preview_preserve_full_unicode_content() {
@@ -513,34 +363,6 @@ mod tests {
         assert!(futures::poll!(&mut request).is_pending());
         drop(request);
         drop(release);
-    }
-
-    #[tokio::test]
-    async fn invalid_fetch_schemes_and_blank_searches_fail_before_network_io() {
-        let dir = TestDir::new();
-        let ctx = tool_context(dir.path());
-        for input in [
-            json!({}),
-            json!({"url": "file:///not-read"}),
-            json!({"url": "ftp://example.invalid"}),
-        ] {
-            let error = WebFetchTool.execute(input, &ctx).await.unwrap_err();
-            assert_eq!(
-                error.kind,
-                crate::tools::registry::ToolErrorKind::InvalidInput
-            );
-            assert!(error
-                .message
-                .contains("url must start with http:// or https://"));
-        }
-        for input in [json!({}), json!({"query": " \n\t "})] {
-            let error = WebSearchTool.execute(input, &ctx).await.unwrap_err();
-            assert_eq!(
-                error.kind,
-                crate::tools::registry::ToolErrorKind::InvalidInput
-            );
-            assert!(error.message.contains("query is required"));
-        }
     }
 
     #[test]

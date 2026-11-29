@@ -293,8 +293,10 @@ impl LspClient {
             let text = match text {
                 Some(text) => text,
                 None => {
-                    disk_text = crate::tools::filesystem::read_regular(path)
-                        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+                    disk_text = crate::core::file_update::read_regular_limited(
+                        path,
+                        crate::core::file_update::MAX_READ_BYTES,
+                    )?;
                     &disk_text
                 }
             };
@@ -319,7 +321,8 @@ impl LspClient {
         }).await.map_err(|_| anyhow::anyhow!("document synchronization timed out"))?
     }
 
-    pub(crate) async fn lock_documents(&self) -> anyhow::Result<tokio::sync::MutexGuard<'_, ()>> {
+    #[cfg(test)]
+    async fn lock_documents(&self) -> anyhow::Result<tokio::sync::MutexGuard<'_, ()>> {
         tokio::time::timeout(
             std::time::Duration::from_secs(15),
             self.inner.sync_lock.lock(),
@@ -671,10 +674,6 @@ mod startup_tests;
 mod tests {
     use super::*;
     use crate::test_support::TestDir;
-    use crate::tools::builtin::{ReadFileTool, WriteFileTool};
-    use crate::tools::edit::{EditFileTool, MultiEditTool};
-    use crate::tools::lsp_actions::RenameSymbolTool;
-    use crate::tools::registry::{Tool, ToolContext};
     use std::time::Duration;
     use tokio::io::AsyncWriteExt;
 
@@ -859,112 +858,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn edits_sync_documents_without_returning_automatic_diagnostics() {
-        let (directory, client, server, ctx) = fixture_context();
-        let file = directory.join("sample.rs");
-        let mut reader = BufReader::new(server);
-        client.inner.diagnostics.lock().unwrap().insert(path_to_uri(&file), FileDiagnostics {
-            diagnostics: vec![json!({"severity":1,"message":"cached diagnostic","range":{"start":{"line":0,"character":0}}})],
-            generation: 0,
-            version: Some(0),
-        });
-        let written = WriteFileTool
-            .execute(
-                json!({"path":"sample.rs","content":"fn sample() { let n = 1; }"}),
-                &ctx,
-            )
-            .await
-            .unwrap();
-        let opened = receive_frame(&mut reader).await;
-        ReadFileTool
-            .execute(json!({"path":"sample.rs"}), &ctx)
-            .await
-            .unwrap();
-        let edited = EditFileTool
-            .execute(
-                json!({"path":"sample.rs","old_string":"n = 1","new_string":"n = 2"}),
-                &ctx,
-            )
-            .await
-            .unwrap();
-        let changed = receive_frame(&mut reader).await;
-        let multi = MultiEditTool
-            .execute(
-                json!({"path":"sample.rs","edits":[{"old_string":"n = 2","new_string":"n = 3"}]}),
-                &ctx,
-            )
-            .await
-            .unwrap();
-        for result in [&written, &edited, &multi] {
-            assert!(!result.as_text().unwrap().contains("<diagnostics>"));
-            assert!(!result.as_text().unwrap().contains("cached diagnostic"));
-        }
-        let changed_again = receive_frame(&mut reader).await;
-        for (message, (version, number)) in
-            [opened, changed, changed_again]
-                .into_iter()
-                .zip([(1, 1), (2, 2), (3, 3)])
-        {
-            assert_eq!(message["params"]["textDocument"]["version"], version);
-            let text = if version == 1 {
-                assert_eq!(message["method"], "textDocument/didOpen");
-                &message["params"]["textDocument"]["text"]
-            } else {
-                assert_eq!(message["method"], "textDocument/didChange");
-                &message["params"]["contentChanges"][0]["text"]
-            };
-            assert!(text.as_str().unwrap().contains(&format!("n = {number}")));
-        }
-        assert_eq!(client.diagnostics_for(&file).len(), 1);
-        client.inner.connection.disconnect();
-    }
-
-    #[tokio::test]
-    async fn committed_writes_and_edits_return_success_while_sync_is_stalled() {
-        let (directory, client, _server, ctx) = fixture_context();
-        let file = directory.join("sample.rs");
-        let lock = client.lock_documents().await.unwrap();
-        let results = tokio::time::timeout(Duration::from_secs(1), async {
-            let written = WriteFileTool
-                .execute(json!({"path":"sample.rs","content":"one"}), &ctx)
-                .await
-                .unwrap();
-            let edited = EditFileTool
-                .execute(
-                    json!({"path":"sample.rs","old_string":"one","new_string":"two"}),
-                    &ctx,
-                )
-                .await
-                .unwrap();
-            let multi = MultiEditTool
-                .execute(
-                    json!({"path":"sample.rs","edits":[{"old_string":"two","new_string":"three"}]}),
-                    &ctx,
-                )
-                .await
-                .unwrap();
-            [written, edited, multi]
-        })
-        .await
-        .expect("committed mutations must not wait for document synchronization");
-        assert!(results[0].as_text().unwrap().starts_with("wrote "));
-        assert!(results[1]
-            .as_text()
-            .unwrap()
-            .starts_with("edited sample.rs"));
-        assert!(results[2]
-            .as_text()
-            .unwrap()
-            .starts_with("edited sample.rs"));
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "three");
-        assert!(ctx.files.fully_read(&file.to_string_lossy(), "three"));
-        assert!(client.document_snapshot(&file).is_none());
-        drop(lock);
-        client.sync_file(&file, "three").await.unwrap();
-        assert_eq!(client.document_snapshot(&file).unwrap().text, "three");
-    }
-
-    #[tokio::test]
     async fn deferred_edits_coalesce_without_crossing_explicit_sync_order() {
         let (client, server) = fixture_client();
         let directory = TestDir::new();
@@ -1003,71 +896,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reversed_commit_enqueue_order_syncs_current_disk() {
-        use crate::tools::filesystem::{prepare_batch, WriteRequest};
-
-        for drain_newer in [false, true] {
-            let (directory, client, server, ctx) = fixture_context();
-            let file = directory.join("a.rs");
-            let mut reader = BufReader::new(server);
-            client.sync_file(&file, "old").await.unwrap();
-            assert_eq!(
-                receive_frame(&mut reader).await["method"],
-                "textDocument/didOpen"
-            );
-
-            let earlier = prepare_batch(
-                &ctx,
-                vec![WriteRequest {
-                    path: PathBuf::from("a.rs"),
-                    resolved: file.clone(),
-                    expected: Some("old".into()),
-                    content: "first commit".into(),
-                }],
-            )
-            .await
-            .unwrap()
-            .commit()
-            .unwrap();
-            ctx.files.record_read(&file.to_string_lossy());
-            EditFileTool
-                .execute(
-                    json!({"path":"a.rs","old_string":"first commit","new_string":"second commit"}),
-                    &ctx,
-                )
-                .await
-                .unwrap();
-            if drain_newer {
-                client.sync_barrier().await.unwrap();
-                let changed = receive_frame(&mut reader).await;
-                assert_eq!(
-                    changed["params"]["contentChanges"][0]["text"],
-                    "second commit"
-                );
-            }
-
-            crate::tools::lsp::sync_after_edit(&ctx.lsp, &earlier[0]);
-            client.sync_barrier().await.unwrap();
-            let changed = receive_frame(&mut reader).await;
-            assert_eq!(changed["method"], "textDocument/didChange");
-            assert_eq!(
-                changed["params"]["contentChanges"][0]["text"],
-                "second commit"
-            );
-            assert_eq!(
-                changed["params"]["textDocument"]["version"],
-                if drain_newer { 3 } else { 2 }
-            );
-            let disk = std::fs::read_to_string(&file).unwrap();
-            assert_eq!(disk, "second commit");
-            assert_eq!(client.document_snapshot(&file).unwrap().text, disk);
-        }
-    }
-
-    #[tokio::test]
-    async fn workspace_symbols_waits_for_pending_changes_even_with_later_enqueues() {
-        let (directory, client, server, ctx) = fixture_context();
-        let file = directory.join("a.rs");
+    async fn requests_wait_for_pending_changes_even_with_later_enqueues() {
+        let (client, server) = fixture_client();
+        let directory = TestDir::new();
+        let file = directory.write("a.rs", "old");
+        directory.write("b.rs", "old");
         let mut reader = BufReader::new(server);
         client.sync_file(&file, "old").await.unwrap();
         assert_eq!(
@@ -1078,17 +911,9 @@ mod tests {
         client.defer_sync_file(&directory.join("b.rs"));
         tokio::task::yield_now().await;
         assert!(client.inner.pending_sync.lock().unwrap().queue.is_empty());
-        ctx.files.record_read(&file.to_string_lossy());
-        EditFileTool
-            .execute(
-                json!({"path":"a.rs","old_string":"old","new_string":"new"}),
-                &ctx,
-            )
-            .await
-            .unwrap();
-        let tool = crate::tools::lsp::LspTool::new(ctx.lsp.clone().unwrap());
-        let mut query =
-            Box::pin(tool.execute(json!({"operation":"workspace_symbols","query":"new"}), &ctx));
+        directory.write("a.rs", "new");
+        client.defer_sync_file(&file);
+        let mut query = Box::pin(client.request("workspace/symbol", json!({"query":"new"})));
         assert!(futures::poll!(&mut query).is_pending());
         client.defer_sync_file(&file);
         {
@@ -1118,7 +943,7 @@ mod tests {
             send_frame(reader.get_mut(), json!({"id":request["id"],"result":[]})).await;
         };
         let (result, ()) = tokio::join!(query, server);
-        assert_eq!(result.unwrap().as_text().unwrap(), "No matching symbols.");
+        assert_eq!(result.unwrap(), json!([]));
     }
 
     #[tokio::test]
@@ -1168,181 +993,6 @@ mod tests {
         drop(client);
         assert!(weak.upgrade().is_none());
         tokio::task::yield_now().await;
-    }
-
-    fn fixture_context() -> (TestDir, LspClient, tokio::io::DuplexStream, ToolContext) {
-        let dir = TestDir::new();
-        for file in ["a.rs", "b.rs", "c.rs"] {
-            dir.write(file, "old");
-        }
-        let (client, server) = fixture_client();
-        let manager = Arc::new(LspManager {
-            servers: vec![ServerSlot {
-                cfg: LspServerConfig {
-                    name: "fixture".into(),
-                    command: "unused-fixture".into(),
-                    args: vec![],
-                    extensions: vec!["rs".into()],
-                    root: ".".into(),
-                },
-                client: Mutex::new(Some(client.clone())),
-                health: Mutex::new(Health::Ready),
-            }],
-            repo_root: dir.path().to_path_buf(),
-            startup: Mutex::new(Vec::new()),
-        });
-        let ctx = ToolContext {
-            cwd: dir.to_string_lossy().into_owned(),
-            files: Arc::new(crate::tools::file_tracker::FileTracker::new()),
-            todos: Arc::new(crate::tools::todo::TodoStore::new()),
-            jobs: crate::tools::jobs::JobRegistry::new(),
-            user_asker: None,
-            lsp: Some(manager),
-            coord: None,
-            permissions: None,
-        };
-        (dir, client, server, ctx)
-    }
-
-    async fn rename_scenario(scenario: &'static str) {
-        let (directory, client, server, ctx) = fixture_context();
-        let root = directory.0.clone();
-        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let seen = requests.clone();
-        let task = tokio::spawn(async move {
-            let mut server = BufReader::new(server);
-            while let Ok(message) = read_frame(&mut server).await {
-                if message["method"] != "textDocument/rename" {
-                    continue;
-                }
-                let count = seen.fetch_add(1, Ordering::SeqCst) + 1;
-                let second = if scenario == "new_target" && count == 2 {
-                    "c.rs"
-                } else {
-                    "b.rs"
-                };
-                if scenario == "stale_disk" && count == 2 {
-                    std::fs::write(root.join("b.rs"), "concurrent user edit").unwrap();
-                }
-                let replacement = |end| json!({"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":end}},"newText":"new"});
-                let result = if scenario == "resource" {
-                    json!({"documentChanges":[{"kind":"delete","uri":path_to_uri(&root.join("b.rs"))}]})
-                } else {
-                    json!({"documentChanges":[
-                        {"textDocument":{"uri":path_to_uri(&root.join("a.rs")),"version":if scenario=="stale_version" {0} else {1}},"edits":[replacement(3)]},
-                        {"textDocument":{"uri":path_to_uri(&root.join(second)),"version":if count==1 || scenario=="new_target" {Value::Null} else {json!(1)}},"edits":[replacement(if scenario=="bad_range" {30} else {3})]}
-                    ]})
-                };
-                send_frame(
-                    server.get_mut(),
-                    json!({"id":message["id"],"result":result}),
-                )
-                .await;
-                if scenario == "closed_after_reply" && count == 2 {
-                    break;
-                }
-            }
-        });
-        let tool = RenameSymbolTool::new(ctx.lsp.clone().unwrap());
-        let outcome = tokio::time::timeout(
-            Duration::from_secs(2),
-            tool.execute(
-                json!({
-                    "filePath":"a.rs","line":1,"character":1,"newName":"new"
-                }),
-                &ctx,
-            ),
-        )
-        .await
-        .unwrap();
-        if matches!(scenario, "success" | "closed_after_reply") {
-            assert!(outcome
-                .unwrap()
-                .as_text()
-                .unwrap()
-                .contains("changed 2 file(s)"));
-            if scenario == "success" {
-                client
-                    .sync_file(&directory.join("barrier.rs"), "barrier")
-                    .await
-                    .unwrap();
-            }
-            for file in ["a.rs", "b.rs"] {
-                let path = directory.0.join(file);
-                assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
-                if scenario == "success" {
-                    assert_eq!(client.document_snapshot(&path).unwrap().text, "new");
-                }
-            }
-        } else {
-            assert!(outcome.is_err(), "{scenario} must not report success");
-            assert_eq!(
-                std::fs::read_to_string(directory.0.join("a.rs")).unwrap(),
-                "old"
-            );
-            assert_eq!(
-                std::fs::read_to_string(directory.0.join("b.rs")).unwrap(),
-                if scenario == "stale_disk" {
-                    "concurrent user edit"
-                } else {
-                    "old"
-                }
-            );
-        }
-        assert!(requests.load(Ordering::SeqCst) <= 2);
-        task.abort();
-        let _ = task.await;
-    }
-
-    #[tokio::test]
-    async fn unversioned_empty_diagnostics_never_claim_clean() {
-        let (_directory, _client, server, ctx) = fixture_context();
-        let task = tokio::spawn(async move {
-            let mut server = BufReader::new(server);
-            while let Ok(message) = read_frame(&mut server).await {
-                if message["method"] == "textDocument/didOpen" {
-                    send_frame(server.get_mut(), json!({
-                        "method":"textDocument/publishDiagnostics",
-                        "params":{"uri":message["params"]["textDocument"]["uri"],"diagnostics":[]}
-                    })).await;
-                }
-            }
-        });
-        let tool = crate::tools::lsp::LspTool::new(ctx.lsp.clone().unwrap());
-        let output = tokio::time::timeout(
-            Duration::from_secs(1),
-            tool.execute(json!({"operation":"diagnostics","filePath":"a.rs"}), &ctx),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(output.as_text().unwrap().contains("freshness unconfirmed"));
-        assert!(!output.as_text().unwrap().contains("No diagnostics"));
-        task.abort();
-        let _ = task.await;
-    }
-
-    #[tokio::test]
-    async fn unopened_targets_use_one_bounded_preparation_pass() {
-        rename_scenario("success").await;
-    }
-
-    #[tokio::test]
-    async fn committed_rename_reports_success_when_post_edit_sync_disconnects() {
-        rename_scenario("closed_after_reply").await;
-    }
-
-    #[tokio::test]
-    async fn stale_files_versions_ranges_and_new_targets_fail_before_writes() {
-        for scenario in [
-            "stale_disk",
-            "stale_version",
-            "bad_range",
-            "new_target",
-            "resource",
-        ] {
-            rename_scenario(scenario).await;
-        }
     }
 
     #[tokio::test]

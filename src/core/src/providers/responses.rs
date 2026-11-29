@@ -730,10 +730,7 @@ mod tests {
     mod requests {
         use super::*;
         use crate::auth::StaticKey;
-        use crate::core::store::{MemoryStore, SessionStore};
         use crate::test_support::http::{all_content_blocks, assert_workflow_tool, workflow_spec};
-        use crate::tools::memory::MemoryTool;
-        use crate::tools::registry::Tool;
 
         #[tokio::test]
         async fn workflow_request_preserves_details_without_root_combiners() {
@@ -820,45 +817,6 @@ mod tests {
                     };
                     assert_eq!(to_input_items(&message), expected, "{message:?}");
                 }
-            }
-        }
-
-        #[tokio::test]
-        async fn memory_request_keeps_action_specific_fields_optional() {
-            let store = MemoryStore::new();
-            let spec = MemoryTool {
-                repository: store.memory_repository().unwrap(),
-            }
-            .spec();
-            let provider = ResponsesProvider::with_auth(
-                "test".into(),
-                "http://127.0.0.1:1".into(),
-                Arc::new(StaticKey("test".into())),
-            );
-            let options = GenerateOptions {
-                tools: vec![spec.clone()],
-                ..Default::default()
-            };
-            let request = provider
-                .request(provider.build_body(&options))
-                .await
-                .unwrap()
-                .build()
-                .unwrap();
-            let body: Value =
-                serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
-            let tool = &body["tools"][0];
-            assert_eq!(tool["strict"], false);
-            assert_eq!(tool["name"], "memory");
-            assert_eq!(tool["parameters"], spec.input_schema);
-            assert!(tool["parameters"].get("required").is_none());
-            let validator = jsonschema::validator_for(&tool["parameters"]).unwrap();
-            for arguments in [
-                json!({"content":"Use scoped tests to avoid unrelated changes."}),
-                json!({"action":"list"}),
-                json!({"action":"forget","id":1}),
-            ] {
-                assert!(validator.is_valid(&arguments));
             }
         }
 
@@ -1033,20 +991,8 @@ mod tests {
         }
 
         async fn collect_tool_frames(frames: &[Value]) -> Vec<StreamEvent> {
-            use crate::agent::team::AgentRegistry;
-            use crate::tools::builtin::{ListDirTool, ReadFileTool};
-            use crate::tools::coordinate::ListAgentsTool;
-            use crate::tools::registry::Tool;
-
             let options = GenerateOptions {
-                tools: vec![
-                    ListAgentsTool {
-                        team: AgentRegistry::new(),
-                    }
-                    .spec(),
-                    ReadFileTool.spec(),
-                    ListDirTool.spec(),
-                ],
+                tools: path_tool_specs(),
                 ..Default::default()
             };
             let body = frames

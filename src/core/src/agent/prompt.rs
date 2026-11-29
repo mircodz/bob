@@ -272,7 +272,7 @@ fn project_context(cwd: &Path) -> Option<String> {
 
 fn read_nonempty(path: &Path) -> Option<String> {
     let resolved = path.canonicalize().ok()?;
-    let text = crate::tools::filesystem::read_regular_limited(&resolved, 64 * 1024).ok()?;
+    let text = crate::core::file_update::read_regular_limited(&resolved, 64 * 1024).ok()?;
     let text = text.trim();
     if text.is_empty() {
         None
@@ -314,10 +314,6 @@ mod tests {
                 if kind == ShellKind::Pwsh {
                     assert!(guidance.contains("$env:NAME"));
                     assert!(guidance.contains("& to invoke quoted executable paths"));
-                }
-                let profiles = crate::agent::profiles::with_builtins(&prompt, Default::default());
-                for profile in profiles.values() {
-                    assert!(profile.prompt.lines().any(|line| line == guidance));
                 }
             }
         }

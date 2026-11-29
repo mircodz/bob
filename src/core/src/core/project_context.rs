@@ -103,7 +103,7 @@ impl ProjectContext {
                     Ok(path) if path.starts_with(&scope) => path,
                     _ => continue,
                 };
-                let content = crate::tools::filesystem::read_regular_limited(&path, 64 * 1024)
+                let content = crate::core::file_update::read_regular_limited(&path, 64 * 1024)
                     .map_err(|error| {
                         io::Error::new(
                             io::ErrorKind::InvalidData,
