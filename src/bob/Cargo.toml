@@ -33,8 +33,8 @@ reqwest.workspace = true
 globset = "0.4"
 ignore = "0.4"
 futures.workspace = true
-ratatui = "0.28"
-crossterm = { version = "0.28", features = ["event-stream"] }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache", "underline-color"] }
+crossterm = { version = "0.29", features = ["event-stream"] }
 pulldown-cmark = "0.12"
 syntect = { version = "5", default-features = false, features = ["default-fancy"] }
 once_cell = "1"
@@ -47,7 +47,7 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-crossterm = { version = "0.28", features = ["use-dev-tty", "libc"] }
+crossterm = { version = "0.29", features = ["use-dev-tty", "libc"] }
 
 # Not on Linux: audio capture links ALSA's shared library, so bob would fail to
 # start on machines without it.

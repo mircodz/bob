@@ -472,6 +472,33 @@ fn resumed_conversation_shows_before_the_runtime_is_ready_and_keeps_the_draft() 
     assert_eq!(app.selected, Some(ThreadId("root".into())));
 }
 
+#[test]
+fn terminals_beyond_65535_cells_draw_without_panicking() {
+    // Zooming out on a large display reaches 500x150. ratatui 0.28 panicked past 65,535 cells and
+    // 0.29 drew the cells past 65,536 at wrapped positions, over the top of the screen.
+    for sidebar in [false, true] {
+        let mut app = App::new(80);
+        app.sidebar = sidebar;
+        app.draft_mut().insert("typed at a tiny font size");
+        app.reply(Reply::Preview(Box::new(Some((
+            ThreadId("root".into()),
+            view(
+                5,
+                vec![entry(
+                    5,
+                    EntryKind::Assistant,
+                    "still here after zooming out",
+                )],
+            ),
+        )))));
+        let buffer = render(&mut app, 500, 150);
+        assert_eq!(buffer.content.len(), 75_000);
+        let shown = screen(&buffer);
+        assert!(shown.contains("still here after zooming out"), "{shown}");
+        assert!(shown.contains("typed at a tiny font size"), "{shown}");
+    }
+}
+
 fn render(app: &mut App, width: u16, height: u16) -> Buffer {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal.draw(|frame| draw(frame, app)).unwrap();
