@@ -670,12 +670,12 @@ async fn reopened_join_holds_unknown_child_without_relaunch_or_false_success() {
     );
     assert_eq!(
         db.query_row(
-            "SELECT COUNT(*) FROM coordination WHERE kind='completion'",
+            "SELECT COUNT(*),MIN(s.state),MIN(s.thread) FROM coordination c JOIN submissions s ON s.id=c.submission WHERE c.kind='completion'",
             [],
-            |r| r.get::<_, usize>(0)
+            |r| Ok((r.get::<_, usize>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
         )
         .unwrap(),
-        0
+        (1, "retained".into(), root.thread.0.clone())
     );
 }
 
@@ -776,4 +776,167 @@ async fn explores_from_one_reply_run_concurrently_and_report_in_order() {
     assert!(reports[0].1.contains("first explorer report"));
     assert!(reports[1].1.contains("second explorer report"));
     collected.finish(answer("done"));
+}
+
+fn say_and_call(text: &str, name: &str, input: serde_json::Value) -> Completion {
+    Completion {
+        message: Message {
+            role: Role::Assistant,
+            content: vec![
+                ContentBlock::Text { text: text.into() },
+                ContentBlock::ToolUse {
+                    id: format!("call-{name}"),
+                    name: name.into(),
+                    input,
+                },
+            ],
+        },
+        stop_reason: StopReason::ToolUse,
+        usage: Default::default(),
+    }
+}
+
+async fn stop(handle: &Handle, thread: &ThreadId) {
+    handle
+        .command(Command::StopThread {
+            id: CommandId::new(),
+            thread: thread.clone(),
+        })
+        .await
+        .unwrap();
+    wait_view(handle, thread, |view| {
+        view.threads
+            .iter()
+            .any(|candidate| candidate.id == *thread && candidate.state == ThreadState::Cancelled)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn stopping_a_task_call_returns_what_its_agents_found() {
+    let (dir, store, root, models) = fixture();
+    drop(store);
+    let path = dir.0.join("lab.db");
+    let (handle, mut requests) = gated(models, &path).await;
+    begin(&handle, &root).await;
+    requests.next("root-owned-fixture").await.finish(tool_call(
+        "task",
+        json!({"tasks":[{"description":"worker","prompt":"stopped-task-fixture"}]}),
+    ));
+    requests
+        .next("stopped-task-fixture")
+        .await
+        .finish(say_and_call(
+            "parser.rs drops the last token",
+            "list_agents",
+            json!({}),
+        ));
+    let _held = requests.next("stopped-task-fixture").await;
+    stop(&handle, &root.thread).await;
+    handle.shutdown().await.unwrap();
+    let db = readonly_db(&path);
+    let (state, result): (String, String) = db
+        .query_row(
+            "SELECT state,result FROM operations WHERE name='task'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let result = crate::store::full_artifact(&db, &ArtifactId(result)).unwrap();
+    assert_eq!(state, "done");
+    assert!(result.contains(r#""status":"stopped""#), "{result}");
+    assert!(
+        result.contains("parser.rs drops the last token"),
+        "{result}"
+    );
+    assert!(!result.contains("Cancelled before execution"), "{result}");
+}
+
+#[tokio::test]
+async fn stopped_agent_progress_reaches_the_next_turn() {
+    let (dir, store, root, models) = fixture();
+    drop(store);
+    let path = dir.0.join("lab.db");
+    let (handle, mut requests) = gated(models, &path).await;
+    begin(&handle, &root).await;
+    requests
+        .next("root-owned-fixture")
+        .await
+        .finish(launch("helper", "stopped-helper-fixture"));
+    requests
+        .next("stopped-helper-fixture")
+        .await
+        .finish(say_and_call(
+            "halfway: the config loader reads env first",
+            "list_agents",
+            json!({}),
+        ));
+    requests
+        .next("root-owned-fixture")
+        .await
+        .finish(answer("waiting for the helper"));
+    let _held = requests.next("stopped-helper-fixture").await;
+    stop(&handle, &root.thread).await;
+    handle
+        .command(Command::Submit {
+            id: CommandId::new(),
+            thread: root.thread.clone(),
+            text: "what did the helper find".into(),
+        })
+        .await
+        .unwrap();
+    let next = requests.next("root-owned-fixture").await;
+    assert!(next.contains("halfway: the config loader reads env first"));
+    next.finish(answer("relayed"));
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn wait_agent_returns_the_report_once() {
+    let (dir, store, root, models) = fixture();
+    drop(store);
+    let path = dir.0.join("lab.db");
+    let (handle, mut requests) = gated(models, &path).await;
+    begin(&handle, &root).await;
+    requests
+        .next("root-owned-fixture")
+        .await
+        .finish(launch("helper", "waited-helper-fixture"));
+    let helper = requests.next("waited-helper-fixture").await;
+    let view = handle
+        .view(Some(root.thread.clone()), None, 100)
+        .await
+        .unwrap();
+    let child = view
+        .threads
+        .iter()
+        .find(|thread| thread.name == "helper")
+        .unwrap()
+        .id
+        .clone();
+    requests
+        .next("root-owned-fixture")
+        .await
+        .finish(tool_call("wait_agent", json!({"thread_id":child})));
+    helper.finish(answer("helper final report text"));
+    let collected = requests.next("root-owned-fixture").await;
+    assert!(collected.contains("helper final report text"));
+    collected.finish(answer("done"));
+    wait_view(&handle, &root.thread, |view| {
+        view.threads
+            .iter()
+            .all(|thread| thread.state == ThreadState::Completed)
+    })
+    .await;
+    handle.shutdown().await.unwrap();
+    let db = readonly_db(&path);
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM coordination WHERE kind='completion'",
+            [],
+            |r| r.get::<_, usize>(0)
+        )
+        .unwrap(),
+        0
+    );
 }

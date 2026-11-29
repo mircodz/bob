@@ -274,7 +274,7 @@ fn stop_finished_parent_stops_descendants_and_jobs_without_touching_sibling() {
                 |r| r.get::<_, String>(0)
             )
             .unwrap(),
-        "cancelled"
+        "retained"
     );
     for (job, expected) in [
         (&parent_job, "stopping"),

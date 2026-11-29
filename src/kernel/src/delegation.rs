@@ -173,6 +173,13 @@ pub(crate) fn settle(
     } else {
         state
     };
+    let progress;
+    let text = if state == "completed" {
+        text
+    } else {
+        progress = with_progress(tx, thread, text)?;
+        progress.as_str()
+    };
     let validation = if state == "completed" {
         schema
             .map(|schema| -> anyhow::Result<()> {
@@ -201,6 +208,66 @@ pub(crate) fn settle(
         params![thread, state, output],
     )?;
     Ok(())
+}
+/// Why a stopped or failed agent ended, followed by the last thing it said,
+/// so its parent keeps whatever it found.
+fn with_progress(db: &Connection, thread: &ThreadId, text: &str) -> anyhow::Result<String> {
+    let sources: Vec<String> = {
+        let mut stmt = db.prepare("SELECT COALESCE(model,result) FROM entries WHERE thread=?1 AND kind='assistant' AND COALESCE(model,result) IS NOT NULL ORDER BY seq DESC LIMIT 8")?;
+        let rows = stmt.query_map([thread], |r| r.get(0))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    for source in sources {
+        let progress = crate::visible_text::page(db, &ArtifactId(source), 0, 16 * 1024)?
+            .map(|page| page.text)
+            .unwrap_or_default();
+        if !progress.trim().is_empty() {
+            return Ok(format!(
+                "{text}\n\nLatest progress before it ended:\n{}",
+                progress.trim_end()
+            ));
+        }
+    }
+    Ok(text.to_owned())
+}
+/// The result a delegation call that is still waiting for its agents gets
+/// when its run stops: what those agents produced, never "nothing ran".
+pub(crate) fn result_on_stop(
+    db: &Connection,
+    operation: &OperationId,
+    name: &str,
+    input: &Value,
+) -> anyhow::Result<Option<String>> {
+    Ok(match name {
+        "task" | "explore" => {
+            let launched: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM task_groups WHERE operation=?1)",
+                [operation],
+                |r| r.get(0),
+            )?;
+            if launched {
+                Some(encode(&reports(db, operation)?.1)?)
+            } else {
+                None
+            }
+        }
+        "workflow" => db
+            .query_row(
+                "SELECT result FROM workflows WHERE operation=?1",
+                [operation],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+            .map(|id| full_artifact(db, &ArtifactId(id)))
+            .transpose()?,
+        "wait_agent" => input["thread_id"]
+            .as_str()
+            .map(|id| crate::lifecycle::report_text(db, &ThreadId(id.into())))
+            .transpose()?
+            .flatten(),
+        _ => None,
+    })
 }
 /// Renders an aggregate task or explore result as Markdown for people: each
 /// agent's report under its own heading, without the model-facing JSON envelope.
@@ -242,9 +309,11 @@ pub(crate) fn reports(db: &Connection, operation: &OperationId) -> anyhow::Resul
     let mut agents = Vec::new();
     let mut remaining = MAX_ARTIFACT / 8;
     let mut failed = false;
+    let mut stopped = false;
     for (thread, name, state, outcome) in rows {
         pending |= matches!(state.as_str(), "queued" | "running");
-        failed |= matches!(state.as_str(), "failed" | "cancelled" | "unknown");
+        failed |= matches!(state.as_str(), "failed" | "unknown");
+        stopped |= state == "cancelled";
         let output = if let Some(id) = &outcome {
             let size: usize =
                 db.query_row("SELECT length FROM artifacts WHERE id=?1", [id], |r| {
@@ -264,7 +333,7 @@ pub(crate) fn reports(db: &Connection, operation: &OperationId) -> anyhow::Resul
     }
     Ok((
         pending,
-        json!({"status":if pending {"running"}else if failed {"failed"}else{"success"},"agents":agents}),
+        json!({"status":if pending {"running"}else if failed {"failed"}else if stopped {"stopped"}else{"success"},"agents":agents}),
     ))
 }
 pub(crate) struct GroupRequest<'a> {

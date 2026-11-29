@@ -991,15 +991,30 @@ impl Actor {
                         .store
                         .db
                         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                    let pending: Vec<String> = {
-                        let mut stmt=tx.prepare("SELECT id FROM operations WHERE run=?1 AND kind='tool' AND state IN ('pending','ready','approval','waiting')")?;
-                        let rows = stmt.query_map([&run], |r| r.get(0))?;
+                    let pending: Vec<(String, String, String, String)> = {
+                        let mut stmt=tx.prepare("SELECT id,name,state,input FROM operations WHERE run=?1 AND kind='tool' AND state IN ('pending','ready','approval','waiting')")?;
+                        let rows = stmt.query_map([&run], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                        })?;
                         rows.collect::<Result<_, _>>()?
                     };
-                    for id in pending {
+                    for (id, name, state, input) in pending {
                         let id = OperationId(id);
-                        finish_tool_entry(&tx, &id, "Cancelled before execution.", true)?;
-                        tx.execute("UPDATE operations SET state='cancelled' WHERE id=?1", [id])?;
+                        let collected = if state == "waiting" {
+                            let input: Value = serde_json::from_str(&input)?;
+                            crate::delegation::result_on_stop(&tx, &id, &name, &input)?
+                        } else {
+                            None
+                        };
+                        if let Some(text) = collected {
+                            finish_delegation(&tx, &id, &name, &text)?;
+                        } else {
+                            finish_tool_entry(&tx, &id, "Cancelled before execution.", true)?;
+                            tx.execute(
+                                "UPDATE operations SET state='cancelled' WHERE id=?1",
+                                [id],
+                            )?;
+                        }
                     }
                     tx.execute("UPDATE decisions SET state='cancelled' WHERE operation IN (SELECT id FROM operations WHERE run=?1)",[&run])?;
                     tx.execute("UPDATE operations SET state='cancelled' WHERE run=?1 AND kind='model' AND state='waiting'", [&run])?;
@@ -1015,7 +1030,7 @@ impl Actor {
                         },
                         failure
                             .as_deref()
-                            .unwrap_or("Stopped; outputs and held input remain inspectable."),
+                            .unwrap_or("Stopped before finishing; its context is kept."),
                     )?;
                     tx.commit()?;
                 }
@@ -2088,11 +2103,8 @@ impl Actor {
                         state.as_deref(),
                         Some("completed" | "failed" | "cancelled" | "unknown")
                     ) {
-                        crate::lifecycle::publish(&tx, &target)?;
-                        Ok(Some(format!(
-                            "Agent {target} {}. Inspect its retained report with read_history; unknown or held work requires explicit recovery and was not resumed.",
-                            state.unwrap()
-                        )))
+                        tx.execute("UPDATE agents SET reported=1 WHERE thread=?1", [&target])?;
+                        crate::lifecycle::report_text(&tx, &target)
                     } else if crate::lifecycle::guidance(&tx, &op.run)? {
                         Ok(Some(format!("Agent {target} remains active. Wait yielded to accepted coordination; respond to guidance and wait again if needed.")))
                     } else {
@@ -2113,27 +2125,7 @@ impl Actor {
         }
         tx.execute_batch("RELEASE control_effect")?;
         match result {
-            Ok(Some(text)) => {
-                let failed = matches!(op.name.as_str(), "task" | "explore" | "workflow")
-                    && serde_json::from_str::<Value>(&text)
-                        .ok()
-                        .is_some_and(|value| value["status"] == "failed");
-                finish_tool_entry(&tx, &op.id, &text, failed)?;
-                if let Some(readable) = matches!(op.name.as_str(), "task" | "explore")
-                    .then(|| crate::delegation::readable_reports(&text))
-                    .flatten()
-                {
-                    let readable = artifact(&tx, &readable)?;
-                    tx.execute(
-                        "UPDATE operations SET display_result=?1 WHERE id=?2",
-                        params![readable, op.id],
-                    )?;
-                }
-                tx.execute(
-                    "UPDATE operations SET state=?2 WHERE id=?1",
-                    params![op.id, if failed { "failed" } else { "done" }],
-                )?;
-            }
+            Ok(Some(text)) => finish_delegation(&tx, &op.id, &op.name, &text)?,
             Ok(None)
                 if matches!(op.name.as_str(), "task" | "explore" | "workflow")
                     && crate::lifecycle::guidance(&tx, &op.run)? =>
@@ -2187,6 +2179,36 @@ fn fail_model_run(
     text: &str,
 ) -> anyhow::Result<()> {
     crate::lifecycle::fail(tx, run, text)
+}
+
+/// Records a control call's result; task and explore reports also get a
+/// readable copy for the transcript.
+fn finish_delegation(
+    tx: &rusqlite::Transaction<'_>,
+    id: &OperationId,
+    name: &str,
+    text: &str,
+) -> anyhow::Result<()> {
+    let failed = matches!(name, "task" | "explore" | "workflow")
+        && serde_json::from_str::<Value>(text)
+            .ok()
+            .is_some_and(|value| value["status"] == "failed");
+    finish_tool_entry(tx, id, text, failed)?;
+    if let Some(readable) = matches!(name, "task" | "explore")
+        .then(|| crate::delegation::readable_reports(text))
+        .flatten()
+    {
+        let readable = artifact(tx, &readable)?;
+        tx.execute(
+            "UPDATE operations SET display_result=?1 WHERE id=?2",
+            params![readable, id],
+        )?;
+    }
+    tx.execute(
+        "UPDATE operations SET state=?2 WHERE id=?1",
+        params![id, if failed { "failed" } else { "done" }],
+    )?;
+    Ok(())
 }
 
 /// Only storage errors halt the kernel; other failures stay with the turn or tool that hit them.

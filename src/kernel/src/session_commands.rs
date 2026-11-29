@@ -169,7 +169,7 @@ pub(crate) fn apply(
                 [&session],
             )?;
             tx.execute("UPDATE runs SET state='stopping' WHERE thread IN (SELECT id FROM threads WHERE session=?1) AND state IN ('active','interrupted')",[&session])?;
-            tx.execute("UPDATE submissions SET state='cancelled' WHERE thread IN (SELECT id FROM threads WHERE session=?1) AND state='queued'",[&session])?;
+            tx.execute("UPDATE submissions SET state='cancelled' WHERE thread IN (SELECT id FROM threads WHERE session=?1) AND state IN ('queued','retained')",[&session])?;
             tx.execute("UPDATE human_controls SET state='cancelled' WHERE operation IN (SELECT o.id FROM operations o JOIN threads t ON t.id=o.thread WHERE t.session=?1)",[&session])?;
             tx.execute(
                 "DELETE FROM todos WHERE thread IN (SELECT id FROM threads WHERE session=?1)",

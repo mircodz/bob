@@ -399,6 +399,16 @@ impl Executor for FakeExecutor {
     }
 }
 
+fn tool_result_contains(request: &RequestSpec, needle: &str) -> bool {
+    request
+        .messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .any(|block| {
+            matches!(block, ContentBlock::ToolResult { content, .. } if content.as_text().is_some_and(|text| text.contains(needle)))
+        })
+}
+
 fn launched_child(request: &RequestSpec) -> Result<&str> {
     let child = request
         .messages
@@ -795,9 +805,7 @@ async fn launch_agent_uses_worker_model_and_enforces_child_read_only() {
         .iter()
         .rfind(|r| r.model.id == "root-model")
         .unwrap();
-    assert!(root_final.messages.iter().any(
-        |m| m.text().contains("worker report") && m.text().contains("not a human instruction")
-    ));
+    assert!(tool_result_contains(root_final, "worker report"));
     assert!(settled
         .operations
         .iter()
@@ -1323,10 +1331,10 @@ async fn waiting_for_approval_blocked_child_does_not_repeat_durable_changes() {
         .iter()
         .rfind(|r| r.model.id == "root-model")
         .unwrap();
-    assert!(final_request
-        .messages
-        .iter()
-        .any(|m| m.text().contains("child report after approval")));
+    assert!(tool_result_contains(
+        final_request,
+        "child report after approval"
+    ));
     bounded(handle.shutdown()).await.unwrap();
 }
 

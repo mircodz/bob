@@ -48,18 +48,64 @@ pub(crate) fn queue_completion(
     }
     let parent =
         ThreadId(tx.query_row("SELECT thread FROM runs WHERE id=?1", [owner], |r| r.get(0))?);
-    let submission = CommandId::new();
-    submit(tx, &submission, &parent, "coordination", sender, text)?;
-    tx.execute("INSERT INTO coordination(id,source,destination,submission,kind,text) VALUES(?1,?2,?3,?1,'completion',?4)", params![submission,sender.unwrap_or(&parent),parent,text])?;
-    Ok(Some(submission))
+    deliver_report(tx, &parent, sender, text).map(Some)
 }
 
+/// Queues a report for the parent's live run, or retains it for the parent's
+/// next run when none is live.
+fn deliver_report(
+    tx: &Transaction<'_>,
+    parent: &ThreadId,
+    sender: Option<&ThreadId>,
+    text: &str,
+) -> anyhow::Result<CommandId> {
+    let submission = CommandId::new();
+    submit(tx, &submission, parent, "coordination", sender, text)?;
+    tx.execute("INSERT INTO coordination(id,source,destination,submission,kind,text) VALUES(?1,?2,?3,?1,'completion',?4)", params![submission,sender.unwrap_or(parent),parent,text])?;
+    Ok(submission)
+}
+
+/// A settled agent's state and the first page of its report.
+pub(crate) fn report_text(db: &Connection, thread: &ThreadId) -> anyhow::Result<Option<String>> {
+    let row: Option<(String, Option<String>)> = db
+        .query_row(
+            "SELECT state,outcome FROM agents WHERE thread=?1",
+            [thread],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((state, outcome)) = row else {
+        return Ok(None);
+    };
+    let output = outcome
+        .as_ref()
+        .map(|id| artifact_page(db, &ArtifactId(id.clone()), 0, 16 * 1024))
+        .transpose()?
+        .unwrap_or_else(|| "No retained output.".into());
+    Ok(Some(format!("Agent {thread} {state}: {output}\nRetained report: read_history with view=artifact, thread_id={thread}, artifact_id={}; use offset pages if needed.", outcome.as_deref().unwrap_or("none"))))
+}
+
+/// Whether a waiting call will collect this agent's report as its result:
+/// the task, explore or workflow call that launched it, or a `wait_agent`.
+fn collected_by_call(db: &Connection, thread: &ThreadId, role: &str) -> anyhow::Result<bool> {
+    let waited: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM operations o JOIN threads t ON t.parent_run=o.run WHERE t.id=?1 AND o.kind='tool' AND o.name='wait_agent' AND o.state IN ('pending','ready','approval','waiting') AND json_extract(o.input,'$.thread_id')=?1)", [thread], |r| r.get(0))?;
+    let launcher = match role {
+        "task" | "explore" => "SELECT EXISTS(SELECT 1 FROM agents a JOIN operations o ON o.id=a.operation WHERE a.thread=?1 AND (o.state IN ('pending','ready','approval','preparing','started','waiting') OR EXISTS(SELECT 1 FROM task_groups g WHERE g.operation=o.id AND g.state='running' AND g.job IS NOT NULL)))",
+        "workflow" => "SELECT EXISTS(SELECT 1 FROM agents a JOIN workflows w ON w.operation=a.operation WHERE a.thread=?1 AND w.result IS NULL)",
+        _ => return Ok(waited),
+    };
+    Ok(waited || db.query_row(launcher, [thread], |r| r.get(0))?)
+}
+
+/// Hands a settled agent's report to whoever launched it: the waiting call
+/// collects it, the parent's open run receives it, or the parent's next run
+/// does. Only a cleared conversation (a new context epoch) drops it.
 pub(crate) fn publish(tx: &Transaction<'_>, thread: &ThreadId) -> anyhow::Result<()> {
-    let row: Option<(String, String, Option<String>, bool, String)> = tx.query_row(
-        "SELECT t.parent_run,a.state,a.outcome,a.reported,a.role FROM agents a JOIN threads t ON t.id=a.thread WHERE a.thread=?1 AND a.outcome IS NOT NULL AND a.state NOT IN ('queued','running') AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.thread=a.thread AND r.state IN ('active','interrupted','stopping'))",
-        [thread], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
+    let row: Option<(String, String, bool, String)> = tx.query_row(
+        "SELECT t.parent_run,a.state,a.reported,a.role FROM agents a JOIN threads t ON t.id=a.thread WHERE a.thread=?1 AND a.outcome IS NOT NULL AND a.state NOT IN ('queued','running') AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.thread=a.thread AND r.state IN ('active','interrupted','stopping'))",
+        [thread], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
     ).optional()?;
-    let Some((owner, state, outcome, reported, role)) = row else {
+    let Some((owner, state, reported, role)) = row else {
         return Ok(());
     };
     if reported {
@@ -67,22 +113,23 @@ pub(crate) fn publish(tx: &Transaction<'_>, thread: &ThreadId) -> anyhow::Result
     }
     let owner = RunId(owner);
     tx.execute("UPDATE agents SET reported=1 WHERE thread=?1", [thread])?;
-    if matches!(role.as_str(), "task" | "explore" | "workflow") || !owner_open(tx, &owner)? {
+    if collected_by_call(tx, thread, &role)? {
         return Ok(());
     }
-    let parent = ThreadId(
-        tx.query_row("SELECT thread FROM runs WHERE id=?1", [&owner], |r| {
-            r.get(0)
-        })?,
-    );
-    let output = outcome
-        .as_ref()
-        .map(|id| artifact_page(tx, &ArtifactId(id.clone()), 0, 16 * 1024))
-        .transpose()?
-        .unwrap_or_else(|| "No retained output.".into());
-    let text = format!("Agent {thread} {state}: {output}\nRetained report: read_history with view=artifact, thread_id={thread}, artifact_id={}; use offset pages if needed.", outcome.as_deref().unwrap_or("none"));
-    let submission = queue_completion(tx, &owner, Some(thread), &text)?
-        .expect("owner checked in this transaction");
+    let (parent, current): (String, bool) = tx.query_row(
+        "SELECT r.thread,r.epoch=c.epoch FROM runs r JOIN contexts c ON c.thread=r.thread WHERE r.id=?1",
+        [&owner],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if !current {
+        return Ok(());
+    }
+    let parent = ThreadId(parent);
+    let text = report_text(tx, thread)?.expect("agent row checked in this transaction");
+    let submission = match queue_completion(tx, &owner, Some(thread), &text)? {
+        Some(submission) => submission,
+        None => deliver_report(tx, &parent, Some(thread), &text)?,
+    };
     entry(
         tx,
         thread,
@@ -117,6 +164,8 @@ pub(crate) fn stop_tree(
     for id in &threads {
         tx.execute("UPDATE threads SET held=1 WHERE id=?1", [id])?;
         tx.execute("UPDATE runs SET state='stopping' WHERE thread=?1 AND state IN ('active','interrupted')", [id])?;
+        // Reports and messages already sent to this thread wait for its next run.
+        tx.execute("UPDATE submissions SET state='retained',owner_run=NULL WHERE thread=?1 AND state='queued' AND source='coordination'", [id])?;
         tx.execute("UPDATE submissions SET state='cancelled' WHERE thread=?1 AND state='queued' AND source!='human'", [id])?;
         tx.execute("UPDATE jobs SET state='stopping' WHERE thread=?1 AND (kind!='shell' OR background=0 OR ?2=0) AND state IN ('queued','running')", params![id, preserve_root_shell && id == root])?;
         tx.execute("UPDATE human_controls SET state='cancelled' WHERE operation IN (SELECT id FROM operations WHERE thread=?1)", [id])?;

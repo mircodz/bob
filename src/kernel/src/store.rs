@@ -1409,6 +1409,11 @@ pub(crate) fn settle_run(
         "UPDATE submissions SET owner_run=NULL WHERE owner_run=?1 AND state='queued' AND source='human'",
         [run],
     )?;
+    // Reports and messages that arrive as a turn ends wait for the thread's next turn.
+    tx.execute(
+        "UPDATE submissions SET state='retained',owner_run=NULL WHERE owner_run=?1 AND state='queued' AND source='coordination'",
+        [run],
+    )?;
     tx.execute(
         "UPDATE submissions SET state='cancelled' WHERE owner_run=?1 AND state='queued' AND source!='human'",
         [run],
