@@ -441,13 +441,13 @@ async fn windows_long_unicode_paths_publish_and_load_scoped_instructions() {
         .await
         .unwrap();
     let bound: Bound = serde_json::from_value(prepared.specification.clone()).unwrap();
-    let Action::Edit { backup, .. } = bound.action else {
+    let Action::Edit { staged, backup, .. } = bound.action else {
         panic!()
     };
     let outcome = run(&tools, prepared).await;
     assert!(!outcome.is_error, "{}", outcome.text);
     assert_eq!(fs::read_to_string(path).unwrap(), "after λ");
-    assert_eq!(fs::read_to_string(backup).unwrap(), "before λ");
+    assert!(!staged.exists() && !backup.exists());
 }
 
 #[tokio::test]

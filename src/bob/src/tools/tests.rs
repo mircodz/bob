@@ -265,7 +265,7 @@ fn verified_replace_leaves_no_files_and_leftovers_move_out_of_the_workspace() {
     fs::write(&stage, "displaced").unwrap();
     let moved = relocate_leftovers(&target, [&stage, &backup], &home.0);
     assert_eq!(moved.len(), 1, "{moved:?}");
-    assert!(!stage.exists());
+    assert!(!stage.exists(), "{moved:?}");
     assert_eq!(
         fs::read_to_string(home.0.join(".bob/recovery/source.txt.token.staged")).unwrap(),
         "displaced"

@@ -475,8 +475,12 @@ pub(super) fn relocate_leftovers(
             name.trim_start_matches(".bob-")
         ));
         let moved = std::fs::create_dir_all(&directory)
-            .and_then(|_| std::fs::copy(leftover, &destination))
-            .and_then(|_| std::fs::File::open(&destination)?.sync_all())
+            .and_then(|_| {
+                // Flushing needs a writable handle on Windows.
+                let mut copy = std::fs::File::create(&destination)?;
+                std::io::copy(&mut std::fs::File::open(leftover)?, &mut copy)?;
+                copy.sync_all()
+            })
             .and_then(|_| std::fs::remove_file(leftover));
         notes.push(match moved {
             Ok(()) => format!("{} -> {}", leftover.display(), destination.display()),
