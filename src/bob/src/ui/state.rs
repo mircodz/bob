@@ -731,6 +731,8 @@ pub(super) struct App {
     pub loading_draft: Draft,
     pub status: String,
     pub startup_error: Option<String>,
+    /// Shown in the conversation once the session has loaded.
+    pub startup_notice: Option<String>,
     pub workspace: Option<PathBuf>,
     pub branch: Option<String>,
     pub services: Option<std::sync::Arc<bob::services::Services>>,
@@ -902,6 +904,7 @@ impl App {
             loading_draft: Draft::default(),
             status: "Initializing Copilot and kernel; you can type while loading.".into(),
             startup_error: None,
+            startup_notice: None,
             workspace: None,
             branch: None,
             services: None,
@@ -2867,6 +2870,11 @@ impl App {
                 let thread = session.thread.clone();
                 let sequence = view.sequence;
                 self.reply(Reply::Ready(Ok((application.handle, view, thread.clone()))));
+                if let Some(notice) = self.startup_notice.take() {
+                    if let Some(pane) = self.pane_mut() {
+                        pane.notify_current(notice);
+                    }
+                }
                 self.titles.accept(&session, (self.runtime_epoch, sequence));
                 self.titles.select(session.id.clone());
                 self.panes.entry(thread).or_default().session = Some(session);

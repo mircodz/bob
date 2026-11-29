@@ -134,9 +134,15 @@ async fn initialize(
 }
 
 pub(crate) async fn run(options: Options, terminal_titles: bool) -> Result<()> {
+    let crash_notice = crate::crash::directory().and_then(|directory| {
+        let notice = crate::crash::unseen_notice(&directory);
+        crate::crash::install(directory);
+        notice
+    });
     let mut guard = TerminalGuard::activate_with_titles(terminal_titles)?;
     let mut terminal = Terminal::new(output())?;
     let mut app = App::new(options.page_size);
+    app.startup_notice = crash_notice;
     app.configure(
         options.workspace.clone(),
         options.model.clone().unwrap_or_default(),

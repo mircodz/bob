@@ -1,6 +1,7 @@
 #[cfg(test)]
 use bob::adapters;
 mod cli;
+mod crash;
 mod ui;
 #[cfg(any(target_os = "macos", windows))]
 mod voice;
@@ -45,6 +46,8 @@ fn bounded(text: &str, max: usize) -> std::result::Result<usize, String> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    #[cfg(unix)]
+    raise_open_file_limit();
     let args = Args::parse();
     if let Some(command) = args.command {
         return cli::admin::run(command).await;
@@ -75,6 +78,26 @@ async fn main() -> Result<()> {
         !args.no_terminal_title,
     )
     .await
+}
+
+/// Parallel agents walk many directories at once, and macOS starts processes
+/// with a limit of 256 open files.
+#[cfg(unix)]
+fn raise_open_file_limit() {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: both calls only read or write the struct passed by reference.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 {
+            let target = limit.rlim_max.min(10_240);
+            if limit.rlim_cur < target {
+                limit.rlim_cur = target;
+                libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+            }
+        }
+    }
 }
 
 async fn inspect(args: &Args) -> Result<()> {
@@ -110,6 +133,22 @@ async fn inspect(args: &Args) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn open_file_limit_is_raised_as_far_as_the_hard_limit_allows() {
+        raise_open_file_limit();
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit only writes the struct passed by reference.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+            0
+        );
+        assert!(limit.rlim_cur >= limit.rlim_max.min(10_240));
+    }
 
     #[test]
     fn database_override_is_optional_and_inspection_is_bounded() {
