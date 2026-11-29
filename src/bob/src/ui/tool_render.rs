@@ -958,7 +958,14 @@ pub(super) fn tool_with_input_state(
     } else {
         if let Some(summary) = presentation
             .and_then(|p| p.summary.as_deref())
-            .filter(|summary| !summary.is_empty() && (tool.name != "read_file" || failed))
+            .filter(|summary| {
+                !summary.is_empty()
+                    && (failed
+                        || !matches!(
+                            tool.name.as_str(),
+                            "read_file" | "edit_file" | "multi_edit" | "write_file"
+                        ))
+            })
         {
             push_wrapped(
                 rows,

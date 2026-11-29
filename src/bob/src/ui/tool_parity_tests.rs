@@ -210,6 +210,32 @@ async fn real_file_mutations_render_unfenced_diffs_and_retain_original_notices()
 }
 
 #[test]
+fn successful_file_edits_show_the_diff_without_a_status_line() {
+    for name in ["edit_file", "multi_edit", "write_file"] {
+        let mut result = outcome("Edited source.rs (sha256 0)");
+        result.presentation = Some(ToolResultPresentation {
+            summary: Some("File edited".into()),
+            body_preview: Some("+1 -1\n@@ -1,1 +1,1 @@\n-old line\n+new line".into()),
+            exit_code: None,
+        });
+        let (call, output) = entries(name, json!({"path":"source.rs"}), &result);
+        let shown = text(&render(&call, &output, false));
+        assert!(shown.contains("source.rs"), "{name}: {shown}");
+        assert!(shown.contains("new line"), "{name}: {shown}");
+        assert!(!shown.contains("File edited"), "{name}: {shown}");
+    }
+    let mut failed = outcome("old_string was not found");
+    failed.is_error = true;
+    failed.presentation = Some(ToolResultPresentation {
+        summary: Some("Edit failed".into()),
+        body_preview: None,
+        exit_code: None,
+    });
+    let (call, output) = entries("edit_file", json!({"path":"source.rs"}), &failed);
+    assert!(text(&render(&call, &output, false)).contains("Edit failed"));
+}
+
+#[test]
 fn diff_safety_notices_survive_raw_and_fenced_rendering() {
     for source in [
         "+1 -1\n@@ -1,1 +1,1 @@\n-  old | value\n+  new | value\n\\ No newline at end of file\n... [diff preview truncated; exact contents retained in prepared action]\nDisplaced original retained at /safe/original",
