@@ -3001,6 +3001,7 @@ impl App {
                 }) {
                     pane.plan = None;
                 }
+                let settled = result.is_ok() && pane.question.is_none() && pane.plan.is_none();
                 match result {
                     Ok(receipt) => {
                         self.sequence_floor = self.sequence_floor.max(receipt.sequence);
@@ -3013,10 +3014,18 @@ impl App {
                         ));
                     }
                 }
-                if self.selected.as_ref() == Some(&thread)
-                    && matches!(self.focus, Focus::Question | Focus::Plan)
-                {
-                    self.focus = Focus::ControlInvalidated;
+                if self.selected.as_ref() == Some(&thread) {
+                    // A confirmed answer with nothing left to answer is not a changed prompt.
+                    if settled
+                        && matches!(
+                            self.focus,
+                            Focus::Question | Focus::Plan | Focus::ControlInvalidated
+                        )
+                    {
+                        self.focus = Focus::Composer;
+                    } else if matches!(self.focus, Focus::Question | Focus::Plan) {
+                        self.focus = Focus::ControlInvalidated;
+                    }
                 }
             }
             Reply::Workspace {
@@ -3794,6 +3803,140 @@ mod input_control_tests {
                 assert_eq!(app.sequence_floor, 1);
             }
         }
+    }
+
+    #[test]
+    fn confirmed_answer_returns_to_the_composer_without_prompt_changed() {
+        for plan in [false, true] {
+            for metadata_first in [false, true] {
+                for failed in [false, true] {
+                    let mut app = App::new(80);
+                    let thread = ThreadId("root".into());
+                    app.select(thread.clone());
+                    app.draft_mut().insert("unsent draft");
+                    let mut reply = metadata(&mut app, 1);
+                    if plan {
+                        let Reply::Metadata {
+                            result: Ok(metadata),
+                            ..
+                        } = &mut reply
+                        else {
+                            unreachable!()
+                        };
+                        metadata.controls.questions.clear();
+                        metadata.controls.plans.push(bob_kernel::PlanProposal {
+                            operation: OperationId("plan".into()),
+                            revision: 1,
+                            plan: "Proposed plan".into(),
+                        });
+                    }
+                    app.reply(reply);
+                    assert_eq!(app.focus, if plan { Focus::Plan } else { Focus::Question });
+                    // What `answer_control` does once the answer is sent.
+                    let operation = OperationId(if plan { "plan" } else { "question" }.into());
+                    let pane = app.pane_mut().unwrap();
+                    if let Some(prompt) = pane.plan.as_mut() {
+                        prompt.pending = true;
+                    }
+                    if let Some(prompt) = pane.question.as_mut() {
+                        prompt.pending = true;
+                    }
+                    pane.answered.insert((operation.clone(), 1));
+                    app.focus = Focus::ControlInvalidated;
+                    if metadata_first {
+                        let mut refresh = metadata(&mut app, 1);
+                        if plan {
+                            let Reply::Metadata {
+                                result: Ok(metadata),
+                                ..
+                            } = &mut refresh
+                            else {
+                                unreachable!()
+                            };
+                            metadata.controls.questions.clear();
+                        }
+                        app.reply(refresh);
+                        let pane = app.pane().unwrap();
+                        assert!(pane.question.is_none() && pane.plan.is_none());
+                    }
+                    app.reply(Reply::HumanDecision {
+                        thread: thread.clone(),
+                        operation,
+                        revision: 1,
+                        result: if failed {
+                            Err("storage unavailable".into())
+                        } else {
+                            Ok(Receipt {
+                                session: SessionId("session".into()),
+                                thread: thread.clone(),
+                                sequence: 1,
+                                detail: "Answer recorded".into(),
+                            })
+                        },
+                    });
+                    if failed {
+                        assert_eq!(app.focus, Focus::ControlInvalidated);
+                    } else {
+                        assert_eq!(app.focus, Focus::Composer);
+                        assert_eq!(
+                            crate::ui::control_render::prompt_height(&app, 80),
+                            0,
+                            "a confirmed answer must not leave a prompt banner"
+                        );
+                    }
+                    assert_eq!(app.draft_mut().text, "unsent draft");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn follow_up_question_after_an_answer_stays_unfocused_until_tab() {
+        let mut app = App::new(80);
+        let thread = ThreadId("root".into());
+        app.select(thread.clone());
+        let reply = metadata(&mut app, 1);
+        app.reply(reply);
+        let operation = OperationId("question".into());
+        let pane = app.pane_mut().unwrap();
+        pane.question.as_mut().unwrap().pending = true;
+        pane.answered.insert((operation.clone(), 1));
+        app.focus = Focus::ControlInvalidated;
+        let mut refresh = metadata(&mut app, 1);
+        let Reply::Metadata {
+            result: Ok(metadata),
+            ..
+        } = &mut refresh
+        else {
+            unreachable!()
+        };
+        metadata.controls.questions.push(HumanQuestion {
+            operation: OperationId("follow-up".into()),
+            revision: 1,
+            question: "And now?".into(),
+            detail: None,
+            options: vec!["A".into(), "B".into()],
+        });
+        app.reply(refresh);
+        app.reply(Reply::HumanDecision {
+            thread: thread.clone(),
+            operation,
+            revision: 1,
+            result: Ok(Receipt {
+                session: SessionId("session".into()),
+                thread,
+                sequence: 1,
+                detail: "Answer recorded".into(),
+            }),
+        });
+        let pane = app.pane().unwrap();
+        let follow_up = pane.question.as_ref().unwrap();
+        assert_eq!(
+            follow_up.question.operation,
+            OperationId("follow-up".into())
+        );
+        assert_eq!(follow_up.selected, None);
+        assert_eq!(app.focus, Focus::ControlInvalidated);
     }
 
     #[test]
