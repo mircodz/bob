@@ -168,11 +168,7 @@ pub(crate) fn settle(
         [thread],
         |r| r.get(0),
     )?;
-    let state = if uncertain || previous == "unknown" {
-        "unknown"
-    } else {
-        state
-    };
+    let state = if uncertain { "unknown" } else { state };
     let progress;
     let text = if state == "completed" {
         text

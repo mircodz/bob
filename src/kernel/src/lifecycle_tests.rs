@@ -629,7 +629,7 @@ async fn stop_before_start_wait_returns_cancelled_result() {
 }
 
 #[tokio::test]
-async fn reopened_join_holds_unknown_child_without_relaunch_or_false_success() {
+async fn reopening_holds_agents_until_resumed_and_stopping_keeps_their_reports() {
     let (dir, mut store, root, models) = fixture();
     let (run, child) = seed_child(&mut store, &root, &models);
     store.db.execute("INSERT INTO operations(id,run,thread,name,kind,input,state) VALUES(?1,?2,?3,'model','model','{}','waiting')", params![OperationId::new(),run,root.thread]).unwrap();
@@ -637,7 +637,7 @@ async fn reopened_join_holds_unknown_child_without_relaunch_or_false_success() {
     let path = dir.0.join("lab.db");
     let (handle, requests) = gated(models, &path).await;
     handle
-        .activate_session(root.session.clone(), vec![resume(&root.thread)])
+        .activate_session(root.session.clone(), vec![])
         .await
         .unwrap();
     wait_view(&handle, &root.thread, |view| {
@@ -939,4 +939,156 @@ async fn wait_agent_returns_the_report_once() {
         .unwrap(),
         0
     );
+}
+
+async fn reach_state(handle: &Handle, root: &ThreadId, name: &str, state: ThreadState) {
+    wait_view(handle, root, |view| {
+        view.threads
+            .iter()
+            .any(|thread| thread.name == name && thread.state == state)
+    })
+    .await;
+}
+
+async fn submit_text(handle: &Handle, thread: &ThreadId, text: &str) {
+    handle
+        .command(Command::Submit {
+            id: CommandId::new(),
+            thread: thread.clone(),
+            text: text.into(),
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn restart_then_message_continues_the_turn_and_its_agents() {
+    let (dir, store, root, models) = fixture();
+    drop(store);
+    let path = dir.0.join("lab.db");
+    let (handle, mut requests) = gated(models.clone(), &path).await;
+    begin(&handle, &root).await;
+    requests
+        .next("root-owned-fixture")
+        .await
+        .finish(launch("helper", "restarted-helper-fixture"));
+    let _lost = requests.next("restarted-helper-fixture").await;
+    requests
+        .next("root-owned-fixture")
+        .await
+        .finish(answer("waiting for the helper"));
+    wait_view(&handle, &root.thread, |view| {
+        view.threads.iter().any(|thread| {
+            thread.id == root.thread && thread.activity == Some(ThreadActivity::Agent)
+        })
+    })
+    .await;
+    handle.shutdown().await.unwrap();
+    drop(requests);
+    let (handle, mut requests) = gated(models, &path).await;
+    handle
+        .activate_session(root.session.clone(), vec![])
+        .await
+        .unwrap();
+    reach_state(&handle, &root.thread, "root", ThreadState::Interrupted).await;
+    assert!(requests.receive.is_empty());
+    submit_text(&handle, &root.thread, "continue please").await;
+    let root_request = requests.next("root-owned-fixture").await;
+    assert!(root_request.contains("continue please"));
+    root_request.finish(answer("still waiting"));
+    requests
+        .next("restarted-helper-fixture")
+        .await
+        .finish(answer("helper finished after the restart"));
+    let root_request = requests.next("root-owned-fixture").await;
+    assert!(root_request.contains("helper finished after the restart"));
+    root_request.finish(answer("done"));
+    wait_view(&handle, &root.thread, |view| {
+        view.threads
+            .iter()
+            .all(|thread| thread.state == ThreadState::Completed)
+    })
+    .await;
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn restart_then_resume_finishes_a_waiting_task_call() {
+    let (dir, store, root, models) = fixture();
+    drop(store);
+    let path = dir.0.join("lab.db");
+    let (handle, mut requests) = gated(models.clone(), &path).await;
+    begin(&handle, &root).await;
+    requests.next("root-owned-fixture").await.finish(tool_call(
+        "task",
+        json!({"tasks":[{"description":"worker","prompt":"restarted-task-fixture"}]}),
+    ));
+    let _lost = requests.next("restarted-task-fixture").await;
+    handle.shutdown().await.unwrap();
+    drop(requests);
+    let (handle, mut requests) = gated(models, &path).await;
+    handle
+        .activate_session(root.session.clone(), vec![resume(&root.thread)])
+        .await
+        .unwrap();
+    requests
+        .next("restarted-task-fixture")
+        .await
+        .finish(answer("worker report after the restart"));
+    let root_request = requests.next("root-owned-fixture").await;
+    assert!(root_request.contains("worker report after the restart"));
+    root_request.finish(answer("done"));
+    wait_view(&handle, &root.thread, |view| {
+        view.threads
+            .iter()
+            .all(|thread| thread.state == ThreadState::Completed)
+    })
+    .await;
+    handle.shutdown().await.unwrap();
+    let db = readonly_db(&path);
+    let (state, result): (String, String) = db
+        .query_row(
+            "SELECT state,result FROM operations WHERE name='task'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let result = crate::store::full_artifact(&db, &ArtifactId(result)).unwrap();
+    assert_eq!(state, "done");
+    assert!(result.contains(r#""status":"success""#), "{result}");
+}
+
+#[tokio::test]
+async fn failed_root_turn_keeps_its_agents_for_the_next_message() {
+    let (dir, store, root, models) = fixture();
+    drop(store);
+    let path = dir.0.join("lab.db");
+    let (handle, mut requests) = gated(models, &path).await;
+    begin(&handle, &root).await;
+    requests
+        .next("root-owned-fixture")
+        .await
+        .finish(launch("helper", "surviving-helper-fixture"));
+    let helper = requests.next("surviving-helper-fixture").await;
+    requests
+        .next("root-owned-fixture")
+        .await
+        .reply
+        .send(Err(anyhow::anyhow!("provider exploded")))
+        .unwrap();
+    reach_state(&handle, &root.thread, "root", ThreadState::Interrupted).await;
+    helper.finish(answer("helper survived the failed turn"));
+    reach_state(&handle, &root.thread, "helper", ThreadState::Completed).await;
+    submit_text(&handle, &root.thread, "try again").await;
+    let root_request = requests.next("root-owned-fixture").await;
+    assert!(root_request.contains("helper survived the failed turn"));
+    assert!(root_request.contains("try again"));
+    root_request.finish(answer("done"));
+    wait_view(&handle, &root.thread, |view| {
+        view.threads
+            .iter()
+            .all(|thread| thread.state == ThreadState::Completed)
+    })
+    .await;
+    handle.shutdown().await.unwrap();
 }

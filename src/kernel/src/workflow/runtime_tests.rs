@@ -632,7 +632,7 @@ fn conditional_preserves_total_execution_budget() {
 }
 
 #[test]
-fn reopen_keeps_committed_choice_and_never_replays_unknown_children() {
+fn reopen_keeps_committed_choice_and_finishes_without_replaying_children() {
     let (dir, mut store, root, models) = store::tests::fixture();
     let input = conditional_input(true);
     let (run, op) = operation(&store, &root, &input);
@@ -650,13 +650,20 @@ fn reopen_keeps_committed_choice_and_never_replays_unknown_children() {
     let claim =
         crate::SessionClaim::acquire(store.path.as_deref().unwrap(), root.session.clone()).unwrap();
     store.adopt_claim(claim, true).unwrap();
-    assert!(pending(&store, &op).is_empty());
+    let waiting = pending(&store, &op);
+    assert_eq!(waiting.len(), 1);
+    assert!(tick(&mut store, &root, &run, &op, &models, &input).is_none());
     assert_eq!(children(&store, &op), before);
     assert_eq!(node_result(&store, &op, "root/decision/!choice"), choice);
+    done(
+        &mut store,
+        &waiting[0],
+        "completed",
+        "finished after the reopen",
+    );
     let output = tick(&mut store, &root, &run, &op, &models, &input).unwrap();
-    assert_eq!(output["status"], "failed");
+    assert_eq!(output["status"], "success");
     assert_eq!(children(&store, &op), before);
-    assert_eq!(node_result(&store, &op, "root/decision/!choice"), choice);
     assert_eq!(
         tick(&mut store, &root, &run, &op, &models, &input),
         Some(output)

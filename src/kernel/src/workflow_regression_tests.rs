@@ -330,7 +330,7 @@ fn delegation_terminal_settlement_is_idempotent_for_duplicate_and_conflicting_re
 }
 
 #[test]
-fn delegation_settlement_preserves_unknown_without_an_existing_outcome() {
+fn delegation_settlement_reports_unknown_only_for_unknown_effects() {
     let (_dir, mut store, root, models) = store::tests::fixture();
     let (run, op, _) = operation(&store, &root, "launch_agent", json!({}));
     for unknown_operation in [false, true] {
@@ -365,7 +365,14 @@ fn delegation_settlement_preserves_unknown_without_an_existing_outcome() {
             "late successful worker",
         );
         let retained = agent_outcome(&store.db, &child.thread);
-        assert_eq!(retained.0, "unknown");
+        assert_eq!(
+            retained.0,
+            if unknown_operation {
+                "unknown"
+            } else {
+                "completed"
+            }
+        );
         assert_eq!(
             full_artifact(&store.db, &retained.1).unwrap(),
             "late successful worker"

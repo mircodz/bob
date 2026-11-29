@@ -5,7 +5,6 @@ use std::collections::VecDeque;
 struct ModelGate {
     spec: RequestSpec,
     reply: oneshot::Sender<Completion>,
-    cancelled: oneshot::Receiver<()>,
 }
 
 impl ModelGate {
@@ -69,18 +68,10 @@ impl Executor for RegressionExecutor {
     ) -> anyhow::Result<Completion> {
         self.generated.fetch_add(1, Ordering::SeqCst);
         let (reply, receive) = oneshot::channel();
-        let (cancelled, cancellation) = oneshot::channel();
-        self.requests
-            .send(ModelGate {
-                spec,
-                reply,
-                cancelled: cancellation,
-            })
-            .unwrap();
+        self.requests.send(ModelGate { spec, reply }).unwrap();
         tokio::select! {
             result = receive => Ok(result?),
             _ = crate::model::cancelled(&mut cancel) => {
-                let _ = cancelled.send(());
                 anyhow::bail!("fixture observed model cancellation")
             }
         }
@@ -355,7 +346,7 @@ async fn same_schedule_batch_stop_prevents_child_prepare_execute_and_model_start
 }
 
 #[tokio::test]
-async fn interrupted_foreground_outcome_drains_owned_child_and_next_message_continues() {
+async fn interrupted_foreground_outcome_keeps_owned_child_and_next_message_continues_the_turn() {
     let (dir, mut store, root, models) = fixture();
     allow_writes(&mut store, &root, &models);
     let snapshot = crate::sessions::session(&store.db, &root.session).unwrap();
@@ -420,35 +411,30 @@ async fn interrupted_foreground_outcome_drains_owned_child_and_next_message_cont
         })
         .unwrap();
 
-    tokio::time::timeout(Duration::from_secs(5), child_request.cancelled)
-        .await
-        .expect("owned child was not cancelled")
-        .unwrap();
-    let drained = wait_view(&handle, &root.thread, |view| {
+    let held = wait_view(&handle, &root.thread, |view| {
         operation_state(view, &operation) == Some(OperationState::Unknown)
             && thread_state(view, &root.thread) == ThreadState::Interrupted
-            && view
-                .threads
-                .iter()
-                .any(|t| t.name == "owned-child" && t.state == ThreadState::Cancelled)
     })
     .await;
-    assert!(child_request.reply.is_closed());
-    let child = drained
+    let child = held
         .threads
         .iter()
         .find(|t| t.name == "owned-child")
         .unwrap()
         .id
         .clone();
+    assert_eq!(thread_state(&held, &child), ThreadState::Active);
     healthy_request.finish(answer("unrelated work completed normally"));
     wait_view(&healthy_handle, &healthy.thread, |view| {
         thread_state(view, &healthy.thread) == ThreadState::Completed
     })
     .await;
-    // `/resume` alone still refuses an uncertain outcome; a new human message continues.
-    assert!(handle.command(resume(&root.thread)).await.is_err());
-    assert_eq!(executor.generated.load(Ordering::SeqCst), 4);
+    // The owned child keeps working while its parent waits for the user.
+    child_request.finish(answer("owned child report"));
+    wait_view(&handle, &root.thread, |view| {
+        thread_state(view, &child) == ThreadState::Completed
+    })
+    .await;
     let queued = human(&root.thread, "human-work-after-unknown");
     handle.command(queued.clone()).await.unwrap();
     let next = requests.next("interrupted-root-task").await;
@@ -458,19 +444,23 @@ async fn interrupted_foreground_outcome_drains_owned_child_and_next_message_cont
         1,
         "the model still sees the uncertain outcome"
     );
+    assert_eq!(next.occurrences("owned child report"), 1);
     next.finish(answer("new human work completed"));
     let settled = wait_view(&handle, &root.thread, |view| {
         thread_state(view, &root.thread) == ThreadState::Completed
-            && view
-                .threads
-                .iter()
-                .find(|t| t.id == root.thread)
-                .unwrap()
-                .run
-                .as_ref()
-                != Some(&root_run)
     })
     .await;
+    assert_eq!(
+        settled
+            .threads
+            .iter()
+            .find(|t| t.id == root.thread)
+            .unwrap()
+            .run
+            .as_ref(),
+        Some(&root_run),
+        "the message continues the interrupted turn"
+    );
     assert_eq!(
         operation_state(&settled, &operation),
         Some(OperationState::Resolved)
@@ -482,7 +472,7 @@ async fn interrupted_foreground_outcome_drains_owned_child_and_next_message_cont
                 r.get::<_, String>(0)
             })
             .unwrap(),
-            "cancelled"
+            "completed"
         );
         assert!(!db
             .query_row(
@@ -491,11 +481,9 @@ async fn interrupted_foreground_outcome_drains_owned_child_and_next_message_cont
                 |r| r.get::<_, bool>(0)
             )
             .unwrap());
-        assert_eq!(db.query_row("SELECT COUNT(*) FROM operations WHERE thread=?1 AND state IN ('started','preparing')", [&child], |r| r.get::<_, usize>(0)).unwrap(), 0);
     }
     assert_eq!(executor.prepared.lock().unwrap().len(), 1);
     assert_eq!(executor.executed.lock().unwrap().len(), 1);
-    assert_eq!(executor.generated.load(Ordering::SeqCst), 5);
     requests.assert_empty();
     assert!(tools.is_empty());
     healthy_handle.shutdown().await.unwrap();
@@ -515,15 +503,6 @@ async fn interrupted_foreground_outcome_drains_owned_child_and_next_message_cont
             .get::<_, usize>(0))
             .unwrap(),
         1
-    );
-    assert_eq!(
-        db.query_row(
-            "SELECT COUNT(*) FROM operations WHERE thread=?1 AND kind='tool'",
-            [&child],
-            |r| r.get::<_, usize>(0)
-        )
-        .unwrap(),
-        0
     );
 }
 
@@ -951,9 +930,9 @@ async fn continuing_after_a_restart_cancels_unstarted_calls_and_keeps_queued_wor
         requests.lock().unwrap().push(
             request
                 .messages
-                .last()
+                .iter()
                 .map(Message::text)
-                .unwrap_or_default(),
+                .collect::<Vec<_>>(),
         );
         Ok(answer("answered"))
     }));
@@ -974,15 +953,16 @@ async fn continuing_after_a_restart_cancels_unstarted_calls_and_keeps_queued_wor
         .await
         .unwrap();
     let view = wait_view(&handle, &root.thread, |view| {
-        completed(view, &root.thread) && seen.lock().unwrap().len() == 2
+        completed(view, &root.thread) && seen.lock().unwrap().len() == 1
     })
     .await;
     assert_eq!(
         operation_state(&view, &pending),
         Some(OperationState::Cancelled)
     );
+    let texts = seen.lock().unwrap()[0].clone();
     assert_eq!(
-        *seen.lock().unwrap(),
+        texts[texts.len() - 2..].to_vec(),
         vec!["typed while it was stuck".to_owned(), "continue".to_owned()]
     );
     assert!(executor.executed.lock().unwrap().is_empty());

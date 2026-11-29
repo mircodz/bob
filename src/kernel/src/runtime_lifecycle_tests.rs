@@ -864,7 +864,7 @@ async fn terminal_model_failures_require_explicit_new_root_instruction() {
 }
 
 #[tokio::test]
-async fn queued_child_of_completed_parent_remains_unknown_and_held_across_reopens() {
+async fn queued_child_of_completed_parent_stays_held_across_reopens_until_resumed() {
     let (dir, mut store, root, models) = fixture();
     let run = insert_run(&store, &root.thread);
     let input = json!({"background":true,"tasks":[{"description":"queued child","prompt":"must not autoexecute"}]});
@@ -944,7 +944,7 @@ async fn queued_child_of_completed_parent_remains_unknown_and_held_across_reopen
                 r.get::<_, String>(0)
             })
             .unwrap(),
-            "unknown"
+            "queued"
         );
         assert_eq!(
             db.query_row(
@@ -953,7 +953,7 @@ async fn queued_child_of_completed_parent_remains_unknown_and_held_across_reopen
                 |r| r.get::<_, String>(0)
             )
             .unwrap(),
-            "unknown"
+            "running"
         );
         assert_eq!(
             db.query_row("SELECT state FROM runs WHERE id=?1", [&run], |r| r
@@ -962,4 +962,16 @@ async fn queued_child_of_completed_parent_remains_unknown_and_held_across_reopen
             "completed"
         );
     }
+    let handle = Runtime::open_paused(&dir.0.join("lab.db"), executor.clone())
+        .await
+        .unwrap();
+    handle
+        .activate_session(root.session.clone(), vec![resume(&root.thread)])
+        .await
+        .unwrap();
+    wait_view(&handle, &child, |_| {
+        executor.generated.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    handle.shutdown().await.unwrap();
 }

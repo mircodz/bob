@@ -11,7 +11,7 @@ pub(crate) fn pending(db: &Connection, run: &RunId) -> anyhow::Result<bool> {
 }
 
 pub(crate) fn blocked(db: &Connection, run: &RunId) -> anyhow::Result<bool> {
-    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM threads t JOIN agents a ON a.thread=t.id WHERE t.parent_run=?1 AND NOT EXISTS(SELECT 1 FROM runs stopping WHERE stopping.thread=t.id AND stopping.state='stopping') AND (a.state='unknown' OR (t.held=1 AND (a.state IN ('queued','running') OR EXISTS(SELECT 1 FROM runs r WHERE r.thread=t.id AND r.state='interrupted'))))) OR EXISTS(SELECT 1 FROM jobs WHERE run=?1 AND kind IN ('task','workflow') AND state='unknown')", [run], |r| r.get(0))?)
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM threads t JOIN agents a ON a.thread=t.id WHERE t.parent_run=?1 AND NOT EXISTS(SELECT 1 FROM runs stopping WHERE stopping.thread=t.id AND stopping.state='stopping') AND ((a.state='unknown' AND a.reported=0) OR (t.held=1 AND (a.state IN ('queued','running') OR EXISTS(SELECT 1 FROM runs r WHERE r.thread=t.id AND r.state='interrupted'))))) OR EXISTS(SELECT 1 FROM jobs WHERE run=?1 AND kind IN ('task','workflow') AND state='unknown' AND delivered=0)", [run], |r| r.get(0))?)
 }
 
 pub(crate) fn hold_join(
@@ -24,7 +24,7 @@ pub(crate) fn hold_join(
         [run],
     )?;
     tx.execute("UPDATE threads SET held=1 WHERE id=?1", [thread])?;
-    entry(tx, thread, "recovery", "Owned agent work requires recovery. Inspect held or unknown descendants before explicitly resuming this join; no work was replayed.", EntryData::default())?;
+    entry(tx, thread, "recovery", "Waiting for interrupted agents. Send a message or /resume to continue them; nothing was replayed.", EntryData::default())?;
     change(tx, Some(thread), "join_held", &run.0)?;
     Ok(())
 }
@@ -186,20 +186,8 @@ pub(crate) fn stop_tree(
     Ok(())
 }
 
-pub(crate) fn stop_owned(tx: &Transaction<'_>, run: &RunId) -> anyhow::Result<()> {
-    tx.execute("UPDATE jobs SET state='stopping' WHERE run=?1 AND kind IN ('task','workflow') AND state IN ('queued','running')", [run])?;
-    let children: Vec<String> = {
-        let mut stmt = tx.prepare("SELECT id FROM threads WHERE parent_run=?1")?;
-        let rows = stmt.query_map([run], |r| r.get(0))?;
-        rows.collect::<Result<_, _>>()?
-    };
-    for child in children {
-        stop_tree(tx, &ThreadId(child), false)?;
-    }
-    Ok(())
-}
-
-/// A human message explicitly continues a held thread; uncertain tool results already warn the model.
+/// A human message continues an interrupted thread together with the agents
+/// it was waiting for; a held thread with no interrupted turn starts a new one.
 pub(crate) fn continue_for_input(tx: &Transaction<'_>, thread: &ThreadId) -> anyhow::Result<()> {
     let (held, active, interrupted): (bool, bool, Option<String>) = tx.query_row(
         "SELECT held,EXISTS(SELECT 1 FROM runs WHERE thread=?1 AND state='active'),(SELECT id FROM runs WHERE thread=?1 AND state='interrupted') FROM threads WHERE id=?1",
@@ -209,13 +197,12 @@ pub(crate) fn continue_for_input(tx: &Transaction<'_>, thread: &ThreadId) -> any
     if active {
         return Ok(());
     }
-    let unknown: Vec<String> = {
-        let mut stmt =
-            tx.prepare("SELECT id FROM operations WHERE thread=?1 AND state='unknown'")?;
-        let rows = stmt.query_map([thread], |r| r.get(0))?;
-        rows.collect::<Result<_, _>>()?
-    };
-    if !held && interrupted.is_none() && unknown.is_empty() {
+    let unknown: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM operations WHERE thread=?1 AND state='unknown')",
+        [thread],
+        |r| r.get(0),
+    )?;
+    if !held && interrupted.is_none() && !unknown {
         return Ok(());
     }
     // Stopping cancels queued steering; keep the user's words as ordinary queued input instead.
@@ -223,23 +210,96 @@ pub(crate) fn continue_for_input(tx: &Transaction<'_>, thread: &ThreadId) -> any
         "UPDATE submissions SET source='human' WHERE thread=?1 AND state='queued' AND source='steering'",
         [thread],
     )?;
-    for operation in unknown {
-        let operation = OperationId(operation);
-        tx.execute(
-            "UPDATE operations SET state='resolved' WHERE id=?1",
-            [&operation],
-        )?;
-        tx.execute(
-            "UPDATE jobs SET state='cancelled' WHERE operation=?1 AND state='unknown'",
-            [&operation],
-        )?;
-        crate::effect_claims::release_settled(tx, &operation)?;
-        change(tx, Some(thread), "operation_updated", &operation.0)?;
-    }
+    resume_tree(tx, thread)?;
     if let Some(run) = interrupted {
-        crate::delegation::stop_run(tx, &RunId(run))?;
+        let run = RunId(run);
+        skip_unstarted(tx, &run, thread)?;
+        tx.execute("UPDATE submissions SET owner_run=?2 WHERE thread=?1 AND state='queued' AND source='human' AND owner_run IS NULL", params![thread, run])?;
     }
-    tx.execute("UPDATE threads SET held=0 WHERE id=?1", [thread])?;
+    Ok(())
+}
+
+/// New human input is considered before the turn's remaining tool calls run.
+pub(crate) fn skip_unstarted(
+    tx: &Transaction<'_>,
+    run: &RunId,
+    thread: &ThreadId,
+) -> anyhow::Result<()> {
+    let unstarted: Vec<String> = {
+        let mut stmt = tx.prepare("SELECT id FROM operations WHERE run=?1 AND kind='tool' AND state IN ('pending','ready','approval') ORDER BY rowid")?;
+        let rows = stmt.query_map([run], |r| r.get(0))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    for pending in unstarted {
+        let pending = OperationId(pending);
+        finish_tool_entry(
+            tx,
+            &pending,
+            "Not executed; new human input needs consideration before further tool calls.",
+            true,
+        )?;
+        tx.execute(
+            "UPDATE decisions SET state='stale' WHERE operation=?1",
+            [&pending],
+        )?;
+        tx.execute(
+            "UPDATE operations SET state='cancelled',prepared=NULL WHERE id=?1",
+            [&pending],
+        )?;
+        change(tx, Some(thread), "operation_updated", &pending.0)?;
+    }
+    Ok(())
+}
+
+/// Continues a thread and every agent below it that still has work, where
+/// each one left off. Tool calls whose outcome is unknown are settled as such;
+/// their results already tell the model to check effects before repeating them.
+pub(crate) fn resume_tree(tx: &Transaction<'_>, root: &ThreadId) -> anyhow::Result<()> {
+    let threads: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "WITH RECURSIVE tree(id) AS (
+                SELECT ?1
+                UNION SELECT t.id FROM threads t JOIN runs r ON r.id=t.parent_run
+                JOIN tree ON tree.id=r.thread
+            ) SELECT id FROM tree WHERE id=?1
+                OR EXISTS(SELECT 1 FROM agents a WHERE a.thread=tree.id AND a.state IN ('queued','running','unknown') AND a.reported=0)
+                OR EXISTS(SELECT 1 FROM runs r WHERE r.thread=tree.id AND r.state='interrupted')",
+        )?;
+        let rows = stmt.query_map([root], |r| r.get(0))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    for thread in threads {
+        let thread = ThreadId(thread);
+        let unknown: Vec<String> = {
+            let mut stmt =
+                tx.prepare("SELECT id FROM operations WHERE thread=?1 AND state='unknown'")?;
+            let rows = stmt.query_map([&thread], |r| r.get(0))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        for operation in unknown {
+            let operation = OperationId(operation);
+            tx.execute(
+                "UPDATE operations SET state='resolved' WHERE id=?1",
+                [&operation],
+            )?;
+            tx.execute(
+                "UPDATE jobs SET state='cancelled' WHERE operation=?1 AND state='unknown'",
+                [&operation],
+            )?;
+            crate::effect_claims::release_settled(tx, &operation)?;
+            change(tx, Some(&thread), "operation_updated", &operation.0)?;
+        }
+        // A blocked compaction never prevents resuming; the next step re-arms it.
+        tx.execute("UPDATE compactions SET state=json_set(state,'$.run','') WHERE thread=?1 AND json_extract(state,'$.phase')='blocked'", [&thread])?;
+        tx.execute(
+            "UPDATE runs SET state='active',retry_at=0 WHERE thread=?1 AND state='interrupted'",
+            [&thread],
+        )?;
+        tx.execute("UPDATE agents SET state='running' WHERE thread=?1 AND state='unknown' AND reported=0 AND EXISTS(SELECT 1 FROM runs WHERE thread=?1 AND state='active')", [&thread])?;
+        tx.execute("UPDATE jobs SET state='running' WHERE thread=?1 AND kind IN ('task','workflow') AND state='unknown' AND delivered=0", [&thread])?;
+        tx.execute("UPDATE threads SET held=0 WHERE id=?1", [&thread])?;
+        change(tx, Some(&thread), "thread_resumed", &thread.0)?;
+    }
     Ok(())
 }
 
@@ -251,6 +311,16 @@ pub(crate) fn fail(tx: &Transaction<'_>, run: &RunId, text: &str) -> anyhow::Res
         [&thread],
         |r| r.get(0),
     )?;
+    // A root turn that fails while its agents work pauses instead of discarding
+    // them; the next message or /resume continues the turn and its agents.
+    if root && pending(tx, run)? {
+        tx.execute(
+            "UPDATE runs SET state='interrupted',retry_at=0 WHERE id=?1 AND state='active'",
+            [run],
+        )?;
+        change(tx, Some(&thread), "run_interrupted", &run.0)?;
+        return Ok(());
+    }
     stop_tree(tx, &thread, root)?;
     tx.execute(
         "UPDATE runs SET failure=?2,retry_at=0 WHERE id=?1 AND state='stopping'",

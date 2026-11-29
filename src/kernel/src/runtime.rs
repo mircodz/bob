@@ -872,8 +872,10 @@ impl Actor {
             "selected session is not owned"
         );
         if all {
+            // Agent groups and background turns resume after a restart; only
+            // shell processes end with this process.
             self.store.db.execute(
-                "UPDATE jobs SET state='stopping' WHERE state IN ('queued','running') AND session=?1",
+                "UPDATE jobs SET state='stopping' WHERE state IN ('queued','running') AND session=?1 AND kind='shell'",
                 [self.selected_session.as_ref()],
             )?;
         }
@@ -1782,7 +1784,6 @@ impl Actor {
                         tx.execute("UPDATE runs SET state='interrupted' WHERE id=?1", [&run])?;
                     }
                     tx.execute("UPDATE threads SET held=1 WHERE id=?1", [&thread])?;
-                    crate::lifecycle::stop_owned(&tx, &run)?;
                 }
             }
             Ok(Output::Model(completion)) if name == "compact" => {
@@ -1993,7 +1994,6 @@ impl Actor {
                             tx.execute("UPDATE runs SET state='interrupted' WHERE id=?1", [&run])?;
                         }
                         tx.execute("UPDATE threads SET held=1 WHERE id=?1", [&thread])?;
-                        crate::lifecycle::stop_owned(&tx, &run)?;
                     }
                 }
             }

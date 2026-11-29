@@ -331,9 +331,11 @@ pub(crate) fn recover(tx: &Transaction<'_>, session: &SessionId) -> anyhow::Resu
     for operation in background {
         hold_background_unknown(tx, &OperationId(operation))?;
     }
+    // Task and workflow groups are kernel bookkeeping over agents that resume
+    // with their thread; only a shell's effects can be unknown.
     let jobs: Vec<(String, String)> = {
         let mut stmt = tx
-            .prepare("SELECT id,thread FROM jobs WHERE session=?1 AND state IN ('running','stopping','queued')")?;
+            .prepare("SELECT id,thread FROM jobs WHERE session=?1 AND kind='shell' AND state IN ('running','stopping','queued')")?;
         let rows = stmt.query_map([session], |r| Ok((r.get(0)?, r.get(1)?)))?;
         rows.collect::<Result<_, _>>()?
     };
@@ -426,29 +428,7 @@ pub(crate) fn promote_for_input(
             "UPDATE operations SET state='done' WHERE id=?1",
             [&operation],
         )?;
-        let unstarted: Vec<String> = {
-            let mut stmt = tx.prepare("SELECT id FROM operations WHERE run=?1 AND kind='tool' AND state IN ('pending','ready','approval') ORDER BY rowid")?;
-            let rows = stmt.query_map([&run], |r| r.get(0))?;
-            rows.collect::<Result<_, _>>()?
-        };
-        for pending in unstarted {
-            let pending = OperationId(pending);
-            finish_tool_entry(
-                tx,
-                &pending,
-                "Not executed; new human input needs consideration before further tool calls.",
-                true,
-            )?;
-            tx.execute(
-                "UPDATE decisions SET state='stale' WHERE operation=?1",
-                [&pending],
-            )?;
-            tx.execute(
-                "UPDATE operations SET state='cancelled',prepared=NULL WHERE id=?1",
-                [&pending],
-            )?;
-            change(tx, Some(thread), "operation_updated", &pending.0)?;
-        }
+        crate::lifecycle::skip_unstarted(tx, &RunId(run.clone()), thread)?;
         entry(tx, thread, "notice", &format!("Shell continues in background as job {id}; original timeout unchanged. Stop with /jobs stop {id}."), EntryData::default())?;
         change(tx, Some(thread), "job_started", &id)?;
     }
@@ -479,9 +459,8 @@ fn hold_background_unknown(tx: &Transaction<'_>, operation: &OperationId) -> any
         };
         for run in runs {
             tx.execute("UPDATE runs SET state='interrupted' WHERE id=?1", [&run])?;
-            crate::lifecycle::stop_owned(tx, &RunId(run))?;
         }
-        entry(tx, &ThreadId(thread), "recovery", &format!("Background shell {operation} has an unknown outcome. Inspect its job output and effects, resolve the original operation, then explicitly resume; it was not replayed."), EntryData::default())?;
+        entry(tx, &ThreadId(thread), "recovery", &format!("Background shell {operation} has an unknown outcome. Inspect its job output and effects before repeating it; send a message or /resume to continue. It was not replayed."), EntryData::default())?;
     }
     Ok(())
 }

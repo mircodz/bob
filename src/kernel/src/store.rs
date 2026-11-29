@@ -523,10 +523,6 @@ impl Store {
             }
             tx.execute("UPDATE threads SET held=1 WHERE session=?1 AND (id IN (SELECT thread FROM runs WHERE state IN ('active','stopping')) OR parent_run IN (SELECT id FROM runs WHERE state IN ('active','stopping','interrupted')) OR id IN (SELECT thread FROM agents WHERE state IN ('queued','running','unknown')))", [session])?;
             tx.execute(
-            "UPDATE agents SET state='unknown' WHERE state IN ('queued','running') AND thread IN (SELECT id FROM threads WHERE session=?1)",
-            [session],
-        )?;
-            tx.execute(
             "UPDATE runs SET state='interrupted' WHERE state='active' AND thread IN (SELECT id FROM threads WHERE session=?1)",
             [session],
         )?;
@@ -656,23 +652,7 @@ impl Store {
                     |r| r.get(0),
                 )?;
                 ensure!(!stopping, "wait for cancellation to settle before resuming");
-                let unresolved: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM operations WHERE thread=?1 AND state='unknown'",
-                    [thread],
-                    |r| r.get(0),
-                )?;
-                ensure!(
-                    unresolved == 0,
-                    "inspect and resolve unknown operations before resuming"
-                );
-                // A blocked compaction never prevents resuming; the next step re-arms it.
-                tx.execute("UPDATE compactions SET state=json_set(state,'$.run','') WHERE thread=?1 AND json_extract(state,'$.phase')='blocked'",[thread])?;
-                tx.execute(
-                    "UPDATE runs SET state='active' WHERE thread=?1 AND state='interrupted'",
-                    [thread],
-                )?;
-                tx.execute("UPDATE threads SET held=0 WHERE id=?1", [thread])?;
-                tx.execute("UPDATE agents SET state='running' WHERE thread=?1 AND state='unknown' AND EXISTS(SELECT 1 FROM runs WHERE thread=?1 AND state='active')", [thread])?;
+                crate::lifecycle::resume_tree(&tx, thread)?;
                 (session, thread.clone(), "resume accepted".into())
             }
             Command::Decide {

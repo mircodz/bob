@@ -443,7 +443,6 @@ fn only_current_running_authorized_foreground_bash_is_promoted() {
         "UPDATE operations SET name='edit_file'",
         "UPDATE threads SET held=1",
         "UPDATE runs SET state='stopping'",
-        "UPDATE runs SET state='interrupted'",
         "UPDATE runs SET state='completed'",
         "UPDATE jobs SET state='stopping'",
         "UPDATE jobs SET state='completed'",
@@ -686,7 +685,7 @@ fn completion_order_produces_normal_result_or_handoff_never_both() {
 }
 
 #[test]
-fn reopen_requires_unknown_resolution_without_duplicate_result_or_replay() {
+fn reopen_resumes_past_unknown_outcome_without_duplicate_result_or_replay() {
     for promoted in [false, true] {
         let (dir, mut actor, root, tool, executor) = setup();
         started(&mut actor, &tool);
@@ -765,25 +764,24 @@ fn reopen_requires_unknown_resolution_without_duplicate_result_or_replay() {
                 0
             );
         }
-        assert!(actor
-            .accept_command(&Command::Resume {
-                id: CommandId::new(),
-                thread: root.thread.clone()
-            })
-            .is_err());
-        actor
-            .accept_command(&Command::ResolveUnknown {
-                id: CommandId::new(),
-                operation: tool.invocation.operation_id.clone(),
-                evidence: "inspected effects".into(),
-            })
-            .unwrap();
         actor
             .accept_command(&Command::Resume {
                 id: CommandId::new(),
                 thread: root.thread.clone(),
             })
             .unwrap();
+        assert_eq!(
+            actor
+                .store
+                .db
+                .query_row(
+                    "SELECT state FROM operations WHERE id=?1",
+                    [&tool.invocation.operation_id],
+                    |r| r.get::<_, String>(0)
+                )
+                .unwrap(),
+            "resolved"
+        );
         assert_eq!(result_count(&actor, &tool.invocation.operation_id), 1);
         assert!(actor
             .next_operation(&tool.invocation.run_id)

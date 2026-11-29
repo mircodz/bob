@@ -640,7 +640,7 @@ fn workflow_loop_persists_each_iteration_and_condition_result() {
 }
 
 #[test]
-fn workflow_restart_retains_children_without_relaunch() {
+fn workflow_restart_keeps_children_and_finishes_without_relaunch() {
     let (dir, mut store, root, models) = store::tests::fixture();
     let input = json!({"shape":"fan_out","items":["a","b"],"map_prompt":"read {item}"});
     let (run, op, _) = operation(&store, &root, "workflow", input.clone());
@@ -651,14 +651,18 @@ fn workflow_restart_retains_children_without_relaunch() {
     let claim =
         crate::SessionClaim::acquire(store.path.as_deref().unwrap(), root.session.clone()).unwrap();
     store.adopt_claim(claim, true).unwrap();
-    let output = workflow_tick(&mut store, &root, &run, &op, &models, &input).unwrap();
-    assert_eq!(output["status"], "failed");
-    assert!(output["error"].as_str().unwrap().contains("unknown"));
+    assert!(workflow_tick(&mut store, &root, &run, &op, &models, &input).is_none());
     assert_eq!(children(&store, &op), ids);
     assert_eq!(
         jobs::list(&store.db, &root.session).unwrap()[0].state,
-        JobState::Unknown
+        JobState::Running
     );
+    for child in &ids {
+        child_done(&mut store, child, "completed", "read after the restart");
+    }
+    let output = workflow_tick(&mut store, &root, &run, &op, &models, &input).unwrap();
+    assert_eq!(output["status"], "success");
+    assert_eq!(children(&store, &op), ids);
 }
 
 #[test]
