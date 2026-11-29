@@ -498,7 +498,46 @@ fn push_wrapped_counted(
     None
 }
 
-fn diff(source: &str, file_path: Option<&str>) -> Option<Vec<Line<'static>>> {
+/// One line of an edit's diff. Lines are highlighted only when shown, because a
+/// collapsed edit shows a few lines of a diff that can run much longer.
+enum DiffLine<'a> {
+    Header(&'a str),
+    Row(std::borrow::Cow<'a, str>, &'a str),
+    Dim(&'a str),
+}
+
+impl DiffLine<'_> {
+    fn render(self) -> Line<'static> {
+        match self {
+            DiffLine::Header(text) => diffview::diff_header(text),
+            DiffLine::Row(row, language) => diffview::render_row(&row, language),
+            DiffLine::Dim(text) => {
+                Line::styled(text.to_owned(), Style::default().fg(Palette::DIM()))
+            }
+        }
+    }
+}
+
+/// Renders diff lines as they are taken; counting the rest renders none of them.
+struct DiffLines<'a>(std::vec::IntoIter<DiffLine<'a>>);
+
+impl Iterator for DiffLines<'_> {
+    type Item = Line<'static>;
+
+    fn next(&mut self) -> Option<Line<'static>> {
+        self.0.next().map(DiffLine::render)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+
+    fn count(self) -> usize {
+        self.0.count()
+    }
+}
+
+fn diff<'a>(source: &'a str, file_path: Option<&'a str>) -> Option<DiffLines<'a>> {
     if let Some(path) = file_path {
         let source_lines: Vec<_> = source.trim_end_matches('\n').split('\n').collect();
         let start = source_lines.windows(2).position(|pair| {
@@ -516,42 +555,36 @@ fn diff(source: &str, file_path: Option<&str>) -> Option<Vec<Line<'static>>> {
                 .unwrap_or("");
             let mut lines: Vec<_> = source_lines[..=start]
                 .iter()
-                .map(|line| diffview::diff_header(line))
+                .map(|line| DiffLine::Header(line))
                 .collect();
             for raw in &source_lines[start + 1..] {
                 if raw.starts_with(['+', '-', ' ']) {
                     // Adapt bare unified rows to the shared numbered format without
                     // letting indentation or source pipes become a line-number gutter.
                     let row = format!("{} | {}", &raw[..1], &raw[1..]);
-                    lines.extend(diffview::render_diff(&row, language));
+                    lines.push(DiffLine::Row(row.into(), language));
                 } else {
-                    lines.push(Line::styled(
-                        (*raw).to_owned(),
-                        Style::default().fg(Palette::DIM()),
-                    ));
+                    lines.push(DiffLine::Dim(raw));
                 }
             }
-            return Some(lines);
+            return Some(DiffLines(lines.into_iter()));
         }
     }
     let (header, rest) = source.split_once("```diff")?;
     let (language, rest) = rest.split_once('\n')?;
     let (body, trailing) = rest.split_once("```").unwrap_or((rest, ""));
+    let language = language.trim();
     let mut lines = Vec::new();
     if !header.trim().is_empty() {
-        lines.extend(header.trim().lines().map(diffview::diff_header));
+        lines.extend(header.trim().lines().map(DiffLine::Header));
     }
-    lines.extend(diffview::render_diff(
-        body.trim_end_matches('\n'),
-        language.trim(),
-    ));
     lines.extend(
-        trailing
-            .trim_matches('\n')
-            .lines()
-            .map(|line| Line::styled(line.to_owned(), Style::default().fg(Palette::DIM()))),
+        body.trim_end_matches('\n')
+            .split('\n')
+            .map(|row| DiffLine::Row(row.into(), language)),
     );
-    Some(lines)
+    lines.extend(trailing.trim_matches('\n').lines().map(DiffLine::Dim));
+    Some(DiffLines(lines.into_iter()))
 }
 
 pub(super) enum BashInputState<'a> {

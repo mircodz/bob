@@ -537,6 +537,8 @@ pub(super) struct Pane {
     pub receipt: Option<(String, std::time::Instant)>,
     #[cfg(test)]
     pub render_builds: usize,
+    #[cfg(test)]
+    pub block_layouts: std::cell::Cell<usize>,
     pub newer: VecDeque<Option<i64>>,
     pub generation: u64,
     pub viewport: Viewport,
@@ -620,6 +622,10 @@ impl Pane {
         self.notices
             .iter()
             .filter(|notice| self.notice_visible(notice))
+    }
+    /// Whether every older page of the conversation has been loaded.
+    pub fn backfilled(&self) -> bool {
+        self.history.older_exhausted
     }
     pub fn notice_visible(&self, notice: &Notice) -> bool {
         self.view.as_ref().is_some_and(|view| {

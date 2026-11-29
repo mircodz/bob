@@ -180,9 +180,20 @@ pub(crate) async fn run(options: Options, terminal_titles: bool) -> Result<()> {
             if tick.period() != period {
                 tick = housekeeping(period);
             }
-            let event = next_event_or_draw(
-                &mut events, &mut jobs, &mut tick, &mut app.live_receiver, held.or(scheduler.deadline()),
-            ).await;
+            let prefetch = app.pane().is_some_and(render::prefetching);
+            let event = tokio::select! {
+                biased;
+                event = next_event_or_draw(
+                    &mut events, &mut jobs, &mut tick, &mut app.live_receiver, held.or(scheduler.deadline()),
+                ) => Some(event),
+                () = std::future::ready(()), if prefetch => None,
+            };
+            let Some(event) = event else {
+                if let Some(pane) = app.pane_mut() {
+                    render::prefetch(pane, PREFETCH_SLICE);
+                }
+                continue;
+            };
             let mut urgency = None;
             let mut input = false;
             match event {
@@ -362,6 +373,8 @@ async fn next_event_or_draw(
 
 /// Every event is followed by a refresh, so this timer only retries failed reads.
 const HOUSEKEEPING: Duration = Duration::from_secs(1);
+/// Idle transcript layout runs in slices this long, so input waits at most one slice.
+const PREFETCH_SLICE: Duration = Duration::from_millis(4);
 /// Dictation reports progress only when polled.
 const VOICE_POLL: Duration = Duration::from_millis(80);
 

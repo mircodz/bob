@@ -17,6 +17,7 @@ pub(super) struct RenderCache {
     pub rows: Vec<Row>,
     pub more_above: bool,
     pub more_below: bool,
+    layouts: Layouts,
 }
 impl RenderCache {
     /// Whether the screen needs transcript this window left out: the anchor
@@ -116,6 +117,7 @@ pub(super) fn content_key(view: &View) -> u64 {
     hash.finish()
 }
 
+#[derive(Clone)]
 pub(super) struct Row {
     pub anchor: Anchor,
     pub line: Line<'static>,
@@ -499,6 +501,8 @@ fn offset(groups: Vec<Vec<usize>>, start: usize) -> impl Iterator<Item = Vec<usi
 
 /// Rows of one piece of the transcript.
 pub(super) fn layout(pane: &Pane, root: bool, spec: &Spec, width: u16) -> Vec<Row> {
+    #[cfg(test)]
+    pane.block_layouts.set(pane.block_layouts.get() + 1);
     let Some(view) = &pane.view else {
         return Vec::new();
     };
@@ -542,46 +546,152 @@ pub(super) fn layout(pane: &Pane, root: bool, spec: &Spec, width: u16) -> Vec<Ro
 /// conversation: at least `above` rows before the piece holding sequence
 /// `around` and `below` rows from it on, or `above + below` rows ending at the
 /// last piece when following. Also returns whether pieces were left out above
-/// and below.
+/// and below. Pieces already in `layouts` are not laid out again.
 fn window(
     pane: &Pane,
-    root: bool,
-    width: u16,
     around: Option<i64>,
     above: usize,
     below: usize,
+    layouts: &mut Layouts,
 ) -> (Vec<Row>, bool, bool) {
     if pane.view.is_none() {
-        return (transcript(pane, root, width), false, false);
+        return (transcript(pane, layouts.root, layouts.width), false, false);
     }
-    let specs = specs(pane, root);
+    let Layouts {
+        specs,
+        blocks,
+        root,
+        width,
+        ..
+    } = layouts;
+    let mut laid = |index: usize| {
+        blocks
+            .entry(index)
+            .or_insert_with(|| layout(pane, *root, &specs[index].0, *width))
+            .len()
+    };
     let start = around.map_or(specs.len(), |sequence| {
         specs
             .partition_point(|(_, first)| *first <= sequence)
             .saturating_sub(1)
     });
-    let mut after = Vec::new();
+    let mut after = 0;
     let mut end = start;
-    while end < specs.len() && after.len() < below {
-        after.extend(layout(pane, root, &specs[end].0, width));
+    while end < specs.len() && after < below {
+        after += laid(end);
         end += 1;
     }
-    let wanted = above + below.saturating_sub(after.len());
+    let wanted = above + below.saturating_sub(after);
     let mut first = start;
-    let mut chunks = Vec::new();
-    let mut count = 0;
-    while first > 0 && count < wanted {
+    let mut before = 0;
+    while first > 0 && before < wanted {
         first -= 1;
-        let chunk = layout(pane, root, &specs[first].0, width);
-        count += chunk.len();
-        chunks.push(chunk);
+        before += laid(first);
     }
-    let mut rows = Vec::with_capacity(count + after.len());
-    for chunk in chunks.into_iter().rev() {
-        rows.extend(chunk);
+    let span = end - first;
+    blocks.retain(|&index, _| index + span * 2 >= first && index < end + span * 2);
+    let mut rows = Vec::with_capacity(before + after);
+    for index in first..end {
+        rows.extend(blocks[&index].iter().cloned());
     }
-    rows.extend(after);
-    (rows, first > 0, end < specs.len())
+    layouts.window = first..end;
+    layouts.ahead = true;
+    (rows, first > 0, end < layouts.specs.len())
+}
+
+/// The pieces of the transcript and the rows of those laid out so far. They stay
+/// valid as long as the render cache key, so a window that moves lays out only
+/// the pieces new to it.
+pub(super) struct Layouts {
+    specs: Vec<(Spec, i64)>,
+    blocks: HashMap<usize, Vec<Row>>,
+    root: bool,
+    width: u16,
+    /// The pieces in the window, and whether pieces beyond it remain to be laid
+    /// out while idle.
+    window: std::ops::Range<usize>,
+    ahead: bool,
+}
+
+impl Layouts {
+    fn new(pane: &Pane, root: bool, width: u16) -> Self {
+        Self {
+            specs: specs(pane, root),
+            blocks: HashMap::new(),
+            root,
+            width,
+            window: 0..0,
+            ahead: false,
+        }
+    }
+}
+
+/// Whether the transcript has pieces near its window that are not laid out yet.
+/// Waits for the history backfill, since every page it adds starts the layout
+/// over.
+pub(super) fn prefetching(pane: &Pane) -> bool {
+    pane.backfilled()
+        && pane
+            .rendered
+            .as_ref()
+            .is_some_and(|cache| cache.layouts.ahead)
+}
+
+/// Lays out pieces beyond the window for at most about `budget`, so scrolling
+/// into them only stitches rows already laid out; the slowest part is
+/// highlighting code the first time it is shown. Pieces above go first, since
+/// scrolling back through the conversation is the common case.
+pub(super) fn prefetch(pane: &mut Pane, budget: Duration) {
+    let Some(mut cache) = pane.rendered.take() else {
+        return;
+    };
+    let layouts = &mut cache.layouts;
+    if pane.content_key.is_none() || cache.key != cache_key(pane, layouts.root, layouts.width) {
+        // The pane changed since the last frame, which lays it out again.
+        layouts.ahead = false;
+        pane.rendered = Some(cache);
+        return;
+    }
+    let started = std::time::Instant::now();
+    let reach = pane.viewport.height.max(8) * 4;
+    let mut more = false;
+    'sides: for down in [false, true] {
+        let mut index = if down {
+            layouts.window.end
+        } else {
+            layouts.window.start
+        };
+        let mut rows = 0;
+        while rows < reach
+            && (if down {
+                index < layouts.specs.len()
+            } else {
+                index > 0
+            })
+        {
+            if !down {
+                index -= 1;
+            }
+            rows += match layouts.blocks.get(&index) {
+                Some(block) => block.len(),
+                None if started.elapsed() >= budget => {
+                    more = true;
+                    break 'sides;
+                }
+                None => {
+                    let block = layout(pane, layouts.root, &layouts.specs[index].0, layouts.width);
+                    let count = block.len();
+                    layouts.blocks.insert(index, block);
+                    count
+                }
+            };
+            if down {
+                index += 1;
+            }
+        }
+    }
+    layouts.ahead = more;
+    pane.rendered = Some(cache);
 }
 
 fn tool_rows(pane: &Pane, entry: &Entry, result: Option<&Entry>, width: u16) -> Vec<Row> {
@@ -1274,6 +1384,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
         let height = transcript_area.height as usize;
         let margin = height.max(8) * 2;
         let mut cache = pane.rendered.take().filter(|cache| cache.key == key);
+        let mut layouts = None;
         let mut builds = 0u32;
         let top = loop {
             let current = match cache.take() {
@@ -1287,13 +1398,15 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
                         .as_ref()
                         .and_then(|anchor| anchor.identity.sequence());
                     let pending = pane.viewport.pending_scroll;
+                    let mut layouts = layouts
+                        .take()
+                        .unwrap_or_else(|| Layouts::new(pane, root, transcript_area.width));
                     let (rows, more_above, more_below) = window(
                         pane,
-                        root,
-                        transcript_area.width,
                         around,
                         margin * scale + pending.min(0).unsigned_abs(),
                         (height + margin) * scale + pending.max(0).unsigned_abs(),
+                        &mut layouts,
                     );
                     pane.viewport.rows = rows.iter().map(|row| row.anchor.clone()).collect();
                     #[cfg(test)]
@@ -1305,6 +1418,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
                         rows,
                         more_above,
                         more_below,
+                        layouts,
                     }
                 }
             };
@@ -1332,6 +1446,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
             }
             let top = pane.viewport.position(height);
             if builds < 8 && current.outside(&pane.viewport, top, height, margin) {
+                layouts = Some(current.layouts);
                 continue;
             }
             cache = Some(current);

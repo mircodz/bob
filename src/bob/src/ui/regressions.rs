@@ -1488,6 +1488,65 @@ fn long_conversation_lays_out_a_window_and_scrolls_end_to_end() {
 }
 
 #[test]
+fn idle_layout_ahead_of_the_window_leaves_scrolling_nothing_to_lay_out() {
+    let entries: Vec<Entry> = (1..=2000)
+        .map(|i| {
+            let kind = if i % 2 == 0 {
+                EntryKind::Assistant
+            } else {
+                EntryKind::Submission
+            };
+            entry(i, kind, &format!("message {i}: {}", "word ".repeat(30)))
+        })
+        .collect();
+    // A resumed preview has its whole history, so layout ahead may start.
+    let loaded = |entries: Vec<Entry>| {
+        let mut app = App::new(80);
+        app.reply(Reply::Preview(Box::new(Some((
+            ThreadId("root".into()),
+            view(1, entries),
+        )))));
+        app
+    };
+    let mut app = loaded(entries.clone());
+    let (width, height) = (100, 30);
+    let settle = |app: &mut App| {
+        for _ in 0..1000 {
+            if !render::prefetching(app.pane().unwrap()) {
+                return;
+            }
+            render::prefetch(app.pane_mut().unwrap(), Duration::from_millis(4));
+        }
+        panic!("idle layout never finished");
+    };
+    render(&mut app, width, height);
+    let builds = app.pane().unwrap().render_builds;
+    for _ in 0..12 {
+        settle(&mut app);
+        let laid = app.pane().unwrap().block_layouts.get();
+        app.pane_mut().unwrap().scroll(-(height as isize / 2));
+        let warm = screen(&render(&mut app, width, height));
+        assert_eq!(app.pane().unwrap().block_layouts.get(), laid);
+        let mut cold = loaded(entries.clone());
+        render(&mut cold, width, height);
+        cold.pane_mut().unwrap().viewport.anchor = app.pane().unwrap().viewport.anchor.clone();
+        assert_eq!(screen(&render(&mut cold, width, height)), warm);
+    }
+    assert!(app.pane().unwrap().render_builds > builds + 1);
+
+    let mut app = loaded(entries.clone());
+    render(&mut app, width, height);
+    assert!(render::prefetching(app.pane().unwrap()));
+    let pane = app.pane_mut().unwrap();
+    let shorter = view(2, entries[..10].to_vec());
+    pane.content_key = Some(render::content_key(&shorter));
+    pane.view = Some(shorter);
+    render::prefetch(pane, Duration::from_secs(1));
+    assert!(!render::prefetching(app.pane().unwrap()));
+    assert!(screen(&render(&mut app, width, height)).contains("message 10:"));
+}
+
+#[test]
 fn scrolling_follows_bottom_but_reading_anchor_survives_resize_and_switch() {
     let entries = (1..=60)
         .map(|i| {

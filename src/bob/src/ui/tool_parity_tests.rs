@@ -229,6 +229,22 @@ fn diff_safety_notices_survive_raw_and_fenced_rendering() {
     }
 }
 
+#[test]
+fn collapsed_long_diff_counts_hidden_lines_without_showing_them() {
+    let rows: String = (1..=50)
+        .map(|line| format!("+let line{line} = {line};\n"))
+        .collect();
+    let source = format!("+50 -0\n@@ -0,0 +1,50 @@\n{rows}");
+    let (call, result) = entries("edit_file", json!({"path":"source.rs"}), &outcome(&source));
+    let shown = text(&render(&call, &result, false));
+    assert!(shown.contains("let line4 = 4;"), "{shown}");
+    assert!(!shown.contains("let line5 = 5;"), "{shown}");
+    assert!(
+        shown.contains("... 46 more lines (click to expand)"),
+        "{shown}"
+    );
+}
+
 #[tokio::test]
 async fn real_successful_standalone_exploration_stays_compact_until_expanded() {
     let workspace = Workspace::new();

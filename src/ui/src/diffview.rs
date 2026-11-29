@@ -8,7 +8,8 @@ pub fn render_diff(body: &str, lang: &str) -> Vec<Line<'static>> {
     body.split('\n').map(|raw| render_row(raw, lang)).collect()
 }
 
-fn render_row(raw: &str, lang: &str) -> Line<'static> {
+/// One row of [`render_diff`].
+pub fn render_row(raw: &str, lang: &str) -> Line<'static> {
     let (sign, num, content) = parse_row(raw);
 
     if content == "..." && sign == ' ' {
