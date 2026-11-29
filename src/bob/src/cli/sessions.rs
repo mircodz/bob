@@ -272,11 +272,10 @@ async fn run_picker(
     mut lists: [SessionList; 2],
     terminal_titles: bool,
 ) -> Result<Option<SessionId>> {
-    use ratatui::backend::CrosstermBackend;
     use ratatui::Terminal;
 
     let mut restore = crate::ui::TerminalGuard::activate_with_titles(terminal_titles)?;
-    let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
+    let mut terminal = Terminal::new(crate::ui::output())?;
     restore.set_title(terminal.backend_mut(), "Bob · Resume session");
     let mut events = restore.events();
     let mut state = PickerState::default();
@@ -301,7 +300,7 @@ async fn run_picker(
             });
             loading = Some(scope);
         }
-        terminal.draw(|frame| {
+        crate::ui::present(&mut terminal, |frame| {
             render::draw_picker(frame, &lists, &filtered, &mut state, workspace, loading)
         })?;
         tokio::select! {

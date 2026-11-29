@@ -1,4 +1,4 @@
-use super::visual::{Scheduler, Urgency, STREAM_FRAME};
+use super::visual::{Scheduler, Urgency, INPUT_FRAME, STREAM_FRAME};
 use super::*;
 use bob_kernel::{LiveAttempt, LiveSnapshot, ModelActivity, RunId, SessionId};
 use ratatui::{backend::TestBackend, layout::Rect};
@@ -124,6 +124,51 @@ fn immediate_input_or_error_bypasses_pending_stream_frame() {
     assert_eq!(scheduler.deadline(), None);
     scheduler.invalidate(input, Urgency::Stream);
     assert_eq!(scheduler.deadline(), Some(input + STREAM_FRAME));
+}
+
+#[test]
+fn queued_input_holds_a_frame_for_at_most_one_input_frame() {
+    let start = Instant::now();
+    let mut scheduler = Scheduler::new(start, None);
+    assert_eq!(scheduler.hold_until(), None);
+    scheduler.invalidate(start, Urgency::Immediate);
+    for millis in [1, 5, 15] {
+        scheduler.invalidate(start + Duration::from_millis(millis), Urgency::Immediate);
+        assert_eq!(scheduler.hold_until(), Some(start + INPUT_FRAME));
+    }
+    scheduler.drawn(start + INPUT_FRAME, None);
+    assert_eq!(scheduler.hold_until(), None);
+}
+
+#[test]
+fn a_frame_is_one_synchronized_update() {
+    #[derive(Clone, Default)]
+    struct Output(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+    impl io::Write for Output {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let output = Output::default();
+    let viewport = ratatui::Viewport::Fixed(Rect::new(0, 0, 8, 1));
+    let mut terminal = Terminal::with_options(
+        ratatui::backend::CrosstermBackend::new(output.clone()),
+        ratatui::TerminalOptions { viewport },
+    )
+    .unwrap();
+    present(&mut terminal, |frame| {
+        frame.render_widget(Paragraph::new("bob"), frame.area())
+    })
+    .unwrap();
+    let written = String::from_utf8(output.0.borrow().clone()).unwrap();
+    let begin = written.find("\x1b[?2026h").unwrap();
+    let text = written.find("bob").unwrap();
+    let end = written.find("\x1b[?2026l").unwrap();
+    assert!(begin < text && text < end, "{written:?}");
 }
 
 #[test]

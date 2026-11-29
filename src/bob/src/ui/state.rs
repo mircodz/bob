@@ -869,6 +869,14 @@ impl App {
         false
     }
 
+    /// Dictation reports progress only when polled, so it needs frequent polls while busy.
+    pub fn voice_busy(&self) -> bool {
+        matches!(
+            self.voice_state,
+            VoiceState::Loading | VoiceState::Listening | VoiceState::Transcribing
+        )
+    }
+
     pub fn new(page_size: usize) -> Self {
         Self {
             titles: title::SessionTitles::default(),
@@ -1437,10 +1445,6 @@ impl App {
                 .map_err(|error| format!("{error:#}"));
             Reply::ApprovalOptions { key, result }
         });
-    }
-    pub fn backfilling(&self) -> bool {
-        self.pane()
-            .is_some_and(|pane| pane.history_query().is_some())
     }
     pub fn refresh(&mut self, jobs: &mut JoinSet<Reply>) {
         self.refresh_inline(jobs);

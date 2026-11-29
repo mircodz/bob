@@ -12,8 +12,10 @@ use crossterm::{
         EnableBracketedPaste, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent,
         KeyEventKind, KeyModifiers,
     },
-    execute,
-    terminal::{enable_raw_mode, EnterAlternateScreen},
+    execute, queue,
+    terminal::{
+        enable_raw_mode, BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen,
+    },
 };
 use futures::{Stream, StreamExt};
 #[cfg(test)]
@@ -133,7 +135,7 @@ async fn initialize(
 
 pub(crate) async fn run(options: Options, terminal_titles: bool) -> Result<()> {
     let mut guard = TerminalGuard::activate_with_titles(terminal_titles)?;
-    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    let mut terminal = Terminal::new(output())?;
     let mut app = App::new(options.page_size);
     app.configure(
         options.workspace.clone(),
@@ -141,7 +143,7 @@ pub(crate) async fn run(options: Options, terminal_titles: bool) -> Result<()> {
     );
     let mut jobs = JoinSet::new();
     guard.set_title(terminal.backend_mut(), &app.terminal_title());
-    terminal.draw(|frame| draw(frame, &mut app))?;
+    present(&mut terminal, |frame| draw(frame, &mut app))?;
     app.refresh_inline(&mut jobs);
     let preview = options.clone();
     jobs.spawn(async move {
@@ -163,10 +165,10 @@ pub(crate) async fn run(options: Options, terminal_titles: bool) -> Result<()> {
         events: EventStream::new(),
         guard: &guard,
     };
-    let mut tick = tokio::time::interval(Duration::from_millis(80));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut tick = housekeeping(HOUSEKEEPING);
     let now = tokio::time::Instant::now();
     let mut scheduler = visual::Scheduler::new(now, app.animation_deadline(now));
+    let mut held = None;
     let kitty = notify::is_kitty();
     let mut focused = true;
     let mut notified = 0u64;
@@ -174,13 +176,19 @@ pub(crate) async fn run(options: Options, terminal_titles: bool) -> Result<()> {
     let result: Result<()> = async {
         loop {
             guard.record_mode()?;
+            let period = if app.voice_busy() { VOICE_POLL } else { HOUSEKEEPING };
+            if tick.period() != period {
+                tick = housekeeping(period);
+            }
             let event = next_event_or_draw(
-                &mut events, &mut jobs, &mut tick, &mut app.live_receiver, scheduler.deadline(),
+                &mut events, &mut jobs, &mut tick, &mut app.live_receiver, held.or(scheduler.deadline()),
             ).await;
             let mut urgency = None;
+            let mut input = false;
             match event {
                 Some(NextEvent::Input(event)) => {
                     let Some(event) = event else { break; };
+                    input = true;
                     match event? {
                         Event::Key(key) if key.kind != KeyEventKind::Release => {
                             if app.key(key, &mut jobs) { break; }
@@ -204,19 +212,22 @@ pub(crate) async fn run(options: Options, terminal_titles: bool) -> Result<()> {
                         Event::FocusLost => focused = false,
                         _ => {}
                     }
+                    if urgency.is_some() {
+                        app.refresh(&mut jobs);
+                    }
                 }
                 Some(NextEvent::Reply(reply)) => {
                     match reply {
                         Some(Ok(reply)) => {
                             let reply_urgency = visual::reply_urgency(&reply);
-                            let page = visual::history_page(&reply);
+                            let failed = visual::failed(&reply);
                             if app.reply_visual(*reply) {
                                 urgency = Some(reply_urgency);
                             }
-                            if page && app.backfilling() {
-                                app.refresh(&mut jobs);
-                            } else {
+                            if failed {
                                 app.refresh_inline(&mut jobs);
+                            } else if app.refresh_visual(&mut jobs) {
+                                urgency = Some(visual::Urgency::Immediate);
                             }
                         }
                         Some(Err(error)) => {
@@ -268,18 +279,26 @@ pub(crate) async fn run(options: Options, terminal_titles: bool) -> Result<()> {
             if let Some(urgency) = urgency {
                 scheduler.invalidate(now, urgency);
             }
+            held = None;
             if scheduler.due(now) {
-                guard.set_title(terminal.backend_mut(), &app.terminal_title());
-                let frame_started = tokio::time::Instant::now();
-                let inline_revision = app.pane().map(|pane| pane.inline.revision());
-                terminal.draw(|frame| draw(frame, &mut app))?;
-                app.refresh_inline(&mut jobs);
-                let now = tokio::time::Instant::now();
-                scheduler.drawn(now, app.animation_deadline(frame_started));
-                if inline_revision != app.pane().map(|pane| pane.inline.revision())
-                    || app.pane().is_some_and(|pane| pane.live_segments.pending())
-                {
-                    scheduler.invalidate(now, visual::Urgency::Stream);
+                let hold = scheduler
+                    .hold_until()
+                    .filter(|until| input && now < *until && input_pending());
+                if hold.is_some() {
+                    held = hold;
+                } else {
+                    guard.set_title(terminal.backend_mut(), &app.terminal_title());
+                    let frame_started = tokio::time::Instant::now();
+                    let inline_revision = app.pane().map(|pane| pane.inline.revision());
+                    present(&mut terminal, |frame| draw(frame, &mut app))?;
+                    app.refresh_inline(&mut jobs);
+                    let now = tokio::time::Instant::now();
+                    scheduler.drawn(now, app.animation_deadline(frame_started));
+                    if inline_revision != app.pane().map(|pane| pane.inline.revision())
+                        || app.pane().is_some_and(|pane| pane.live_segments.pending())
+                    {
+                        scheduler.invalidate(now, visual::Urgency::Stream);
+                    }
                 }
             }
         }
@@ -339,6 +358,38 @@ async fn next_event_or_draw(
         event = next_event(events, jobs, tick, receiver) => Some(event),
         _ = visual::wait(deadline) => None,
     }
+}
+
+/// Every event is followed by a refresh, so this timer only retries failed reads.
+const HOUSEKEEPING: Duration = Duration::from_secs(1);
+/// Dictation reports progress only when polled.
+const VOICE_POLL: Duration = Duration::from_millis(80);
+
+fn housekeeping(period: Duration) -> tokio::time::Interval {
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tick
+}
+
+/// Whether more terminal input is already queued, so the next frame can include it.
+fn input_pending() -> bool {
+    crossterm::event::poll(Duration::ZERO).unwrap_or(false)
+}
+
+/// Terminal output that reaches the terminal once per frame instead of once per kilobyte; on
+/// Windows every unbuffered write is a separate console call.
+pub(crate) fn output() -> CrosstermBackend<io::BufWriter<io::Stdout>> {
+    CrosstermBackend::new(io::BufWriter::with_capacity(1 << 20, io::stdout()))
+}
+
+/// Draws one frame as a synchronized update, so the terminal shows it all at once.
+pub(crate) fn present<W: io::Write>(
+    terminal: &mut Terminal<CrosstermBackend<W>>,
+    render: impl FnOnce(&mut Frame),
+) -> io::Result<()> {
+    queue!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
+    terminal.draw(render)?;
+    execute!(terminal.backend_mut(), EndSynchronizedUpdate)
 }
 
 fn clipped(text: &str, limit: usize) -> String {

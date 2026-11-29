@@ -8,6 +8,9 @@ use std::{
 use tokio::time::Instant;
 
 pub(super) const STREAM_FRAME: Duration = Duration::from_millis(33);
+/// How long a due frame may wait while more input is already queued, so a burst of keys or
+/// resize events is drawn once instead of once per event.
+pub(super) const INPUT_FRAME: Duration = Duration::from_millis(16);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Urgency {
@@ -61,6 +64,11 @@ impl Scheduler {
         self.deadline().is_some_and(|deadline| deadline <= now)
     }
 
+    /// The latest moment a pending change may stay undrawn while input keeps arriving.
+    pub fn hold_until(&self) -> Option<Instant> {
+        self.dirty.map(|dirty| dirty + INPUT_FRAME)
+    }
+
     pub fn drawn(&mut self, now: Instant, animation: Option<Instant>) {
         self.last_draw = now;
         self.dirty = None;
@@ -87,10 +95,15 @@ pub(super) fn refresh_reply(reply: &Reply) -> bool {
     }
 }
 
-pub(super) fn history_page(reply: &Reply) -> bool {
+/// Replies whose failure leaves a read to retry. Refreshing right after them would retry in a
+/// tight loop, so their retry waits for the housekeeping timer.
+pub(super) fn failed(reply: &Reply) -> bool {
     match reply {
-        Reply::View { .. } => true,
-        Reply::Runtime { reply, .. } => history_page(reply),
+        Reply::View { result, .. } => result.is_err(),
+        Reply::Metadata { result, .. } => result.is_err(),
+        Reply::ApprovalOptions { result, .. } => result.is_err(),
+        Reply::Inline(reply) => reply.is_error(),
+        Reply::Runtime { reply, .. } => failed(reply),
         _ => false,
     }
 }
