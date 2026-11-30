@@ -2171,7 +2171,7 @@ impl Actor {
                 } else {
                     crate::delegation::yield_group(&tx, &op.id)?
                 };
-                finish_tool_entry(&tx, &op.id, &json!({"status":"running","job_id":job,"message":"Collection yielded to accepted coordination. Respond to guidance; this run still owns the work and will collect its completion. Use job_output for retained aggregate results."}).to_string(), false)?;
+                finish_tool_entry(&tx, &op.id, &json!({"status":"running","job_id":job,"message":"Collection yielded to accepted coordination. Respond to guidance first. This run still owns the work: each report arrives in your context on its own when it is ready, so do not poll job_status or job_output; read_agent reads or waits for one agent."}).to_string(), false)?;
                 tx.execute("UPDATE operations SET state='done' WHERE id=?1", [&op.id])?;
             }
             Ok(None) if op.state == "waiting" => {
