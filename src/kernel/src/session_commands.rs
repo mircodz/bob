@@ -110,6 +110,7 @@ pub(crate) fn apply(
                 |r| r.get(0),
             )?;
             crate::lifecycle::stop_tree(tx, thread, root)?;
+            crate::lifecycle::mark_user_stop(tx, thread)?;
             Ok((
                 session,
                 thread.clone(),

@@ -67,6 +67,16 @@ fn deliver_report(
 
 /// A settled agent's state and the first page of its report.
 pub(crate) fn report_text(db: &Connection, thread: &ThreadId) -> anyhow::Result<Option<String>> {
+    report_page(db, thread, 0)
+}
+
+/// A settled agent's state and the page of its report starting at `offset`,
+/// with the offset of the next page when the report continues.
+pub(crate) fn report_page(
+    db: &Connection,
+    thread: &ThreadId,
+    offset: usize,
+) -> anyhow::Result<Option<String>> {
     let row: Option<(String, Option<String>)> = db
         .query_row(
             "SELECT state,outcome FROM agents WHERE thread=?1",
@@ -77,18 +87,84 @@ pub(crate) fn report_text(db: &Connection, thread: &ThreadId) -> anyhow::Result<
     let Some((state, outcome)) = row else {
         return Ok(None);
     };
-    let output = outcome
-        .as_ref()
-        .map(|id| artifact_page(db, &ArtifactId(id.clone()), 0, 16 * 1024))
-        .transpose()?
-        .unwrap_or_else(|| "No retained output.".into());
-    Ok(Some(format!("Agent {thread} {state}: {output}\nRetained report: read_history with view=artifact, thread_id={thread}, artifact_id={}; use offset pages if needed.", outcome.as_deref().unwrap_or("none"))))
+    let Some(outcome) = outcome.map(ArtifactId) else {
+        return Ok(Some(format!("Agent {thread} {state}: No retained output.")));
+    };
+    let length: usize = db.query_row(
+        "SELECT length FROM artifacts WHERE id=?1",
+        [&outcome],
+        |r| r.get(0),
+    )?;
+    let offset = offset.min(length);
+    let page = artifact_page(db, &outcome, offset, 16 * 1024)?;
+    let end = offset + page.len();
+    let rest = if end < length {
+        format!("\n[The report continues: read_agent with agent={thread} and offset={end} returns the next page of {length} bytes in total.]")
+    } else {
+        String::new()
+    };
+    Ok(Some(format!("Agent {thread} {state}: {page}{rest}")))
+}
+
+/// Continues a stopped, finished or interrupted child with a new message
+/// already submitted to it. Its next report returns to `run`, the turn that
+/// resumed it, instead of the turn that originally launched it.
+pub(crate) fn resume_agent(
+    tx: &Transaction<'_>,
+    child: &ThreadId,
+    run: &RunId,
+    message: &CommandId,
+) -> anyhow::Result<()> {
+    resume_tree(tx, child)?;
+    tx.execute(
+        "UPDATE threads SET parent_run=?2 WHERE id=?1",
+        params![child, run],
+    )?;
+    let live: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runs WHERE thread=?1 AND state IN ('active','interrupted','stopping'))",
+        [child],
+        |r| r.get(0),
+    )?;
+    if !live {
+        tx.execute(
+            "UPDATE agents SET state='queued',reported=0 WHERE thread=?1",
+            [child],
+        )?;
+        tx.execute(
+            "UPDATE submissions SET state='queued',owner_run=NULL WHERE id=?1 AND state='retained'",
+            [message],
+        )?;
+    }
+    Ok(())
+}
+
+/// Records that the user stopped this agent, so its parent cannot message it
+/// back to work; only the user resumes it.
+pub(crate) fn mark_user_stop(tx: &Transaction<'_>, thread: &ThreadId) -> anyhow::Result<()> {
+    let child: bool = tx.query_row(
+        "SELECT parent_run IS NOT NULL FROM threads WHERE id=?1",
+        [thread],
+        |r| r.get(0),
+    )?;
+    if child {
+        tx.execute("INSERT INTO coordination(id,source,destination,kind,text) VALUES(?1,?2,?2,'user_stop','Stopped by the user')", params![CommandId::new(), thread])?;
+    }
+    Ok(())
+}
+
+pub(crate) fn stopped_by_user(db: &Connection, thread: &ThreadId) -> anyhow::Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM coordination WHERE destination=?1 AND kind='user_stop')",
+        [thread],
+        |r| r.get(0),
+    )?)
 }
 
 /// Whether a waiting call will collect this agent's report as its result:
-/// the task, explore or workflow call that launched it, or a `wait_agent`.
+/// the task, explore or workflow call that launched it, or a `read_agent` or
+/// `wait_agent` of its owner.
 fn collected_by_call(db: &Connection, thread: &ThreadId, role: &str) -> anyhow::Result<bool> {
-    let waited: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM operations o JOIN threads t ON t.parent_run=o.run WHERE t.id=?1 AND o.kind='tool' AND o.name='wait_agent' AND o.state IN ('pending','ready','approval','waiting') AND json_extract(o.input,'$.thread_id')=?1)", [thread], |r| r.get(0))?;
+    let waited: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM operations o JOIN threads t ON t.parent_run=o.run WHERE t.id=?1 AND o.kind='tool' AND o.state IN ('pending','ready','approval','waiting') AND ((o.name='wait_agent' AND json_extract(o.input,'$.thread_id')=?1) OR (o.name='read_agent' AND json_extract(o.input,'$.agent') IN (t.id,t.name))))", [thread], |r| r.get(0))?;
     let launcher = match role {
         "task" | "explore" => "SELECT EXISTS(SELECT 1 FROM agents a JOIN operations o ON o.id=a.operation WHERE a.thread=?1 AND (o.state IN ('pending','ready','approval','preparing','started','waiting') OR EXISTS(SELECT 1 FROM task_groups g WHERE g.operation=o.id AND g.state='running' AND g.job IS NOT NULL)))",
         "workflow" => "SELECT EXISTS(SELECT 1 FROM agents a JOIN workflows w ON w.operation=a.operation WHERE a.thread=?1 AND w.result IS NULL)",
@@ -255,6 +331,10 @@ pub(crate) fn skip_unstarted(
 /// each one left off. Tool calls whose outcome is unknown are settled as such;
 /// their results already tell the model to check effects before repeating them.
 pub(crate) fn resume_tree(tx: &Transaction<'_>, root: &ThreadId) -> anyhow::Result<()> {
+    tx.execute(
+        "DELETE FROM coordination WHERE destination=?1 AND kind='user_stop'",
+        [root],
+    )?;
     let threads: Vec<String> = {
         let mut stmt = tx.prepare(
             "WITH RECURSIVE tree(id) AS (

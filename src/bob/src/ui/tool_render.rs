@@ -65,6 +65,7 @@ pub(super) fn display(name: &str, input: &Value) -> (String, String) {
         "stop_agent" => ("Stop agent", arg(input, "name")),
         "list_agents" => ("Agents", ""),
         "wait_agent" => ("Wait for agent", arg(input, "thread_id")),
+        "read_agent" => ("Read agent", arg(input, "agent")),
         "wait_message" => ("Wait for reply", arg(input, "from")),
         "memory" => {
             let name = if arg(input, "scope") == "global" {

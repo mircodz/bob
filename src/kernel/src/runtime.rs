@@ -460,6 +460,8 @@ struct Actor {
     validators: HashMap<String, jsonschema::Validator>,
     workers: HashMap<OperationId, Worker>,
     waiting: HashMap<OperationId, (Instant, bool)>,
+    /// When each waiting `read_agent` or `wait_message` call gives up.
+    deadlines: HashMap<OperationId, Instant>,
     options: RuntimeOptions,
     title_worker: Option<title_runtime::TitleWorker>,
     title_tx: mpsc::Sender<title_runtime::TitleFinished>,
@@ -585,6 +587,7 @@ impl Actor {
             validators,
             workers: HashMap::new(),
             waiting: HashMap::new(),
+            deadlines: HashMap::new(),
             options: RuntimeOptions::default(),
             title_worker: None,
             title_tx,
@@ -1002,6 +1005,7 @@ impl Actor {
                     };
                     for (id, name, state, input) in pending {
                         let id = OperationId(id);
+                        self.deadlines.remove(&id);
                         let collected = if state == "waiting" {
                             let input: Value = serde_json::from_str(&input)?;
                             crate::delegation::result_on_stop(&tx, &id, &name, &input)?
@@ -1022,6 +1026,18 @@ impl Actor {
                     tx.execute("UPDATE operations SET state='cancelled' WHERE run=?1 AND kind='model' AND state='waiting'", [&run])?;
                     let failure: Option<String> =
                         tx.query_row("SELECT failure FROM runs WHERE id=?1", [&run], |r| r.get(0))?;
+                    let child: bool = tx.query_row(
+                        "SELECT parent_run IS NOT NULL FROM threads WHERE id=?1",
+                        [&thread],
+                        |r| r.get(0),
+                    )?;
+                    let stopped = if !child {
+                        "Stopped before finishing; its context is kept."
+                    } else if crate::lifecycle::stopped_by_user(&tx, &thread)? {
+                        "Stopped by the user before finishing; its context is kept. Only the user can resume it."
+                    } else {
+                        "Stopped before finishing; its context is kept. A message from its parent resumes it."
+                    };
                     settle_run(
                         &tx,
                         &run,
@@ -1030,9 +1046,7 @@ impl Actor {
                         } else {
                             "cancelled"
                         },
-                        failure
-                            .as_deref()
-                            .unwrap_or("Stopped before finishing; its context is kept."),
+                        failure.as_deref().unwrap_or(stopped),
                     )?;
                     tx.commit()?;
                 }
@@ -1189,6 +1203,7 @@ impl Actor {
                 | "search_conversation"
                 | "read_conversation"
                 | "wait_agent"
+                | "read_agent"
                 | "wait_message"
                 | "ask_user"
                 | "enter_plan"
@@ -2012,6 +2027,16 @@ impl Actor {
         if op.state == "waiting" && matches!(op.name.as_str(), "ask_user" | "exit_plan") {
             return Ok(());
         }
+        let expired = matches!(op.name.as_str(), "read_agent" | "wait_message") && {
+            let timeout = op.input["timeout"]
+                .as_u64()
+                .unwrap_or(crate::coordination::WAIT_TIMEOUT);
+            let deadline = *self
+                .deadlines
+                .entry(op.id.clone())
+                .or_insert_with(|| Instant::now() + Duration::from_secs(timeout));
+            Instant::now() >= deadline
+        };
         let tx = self
             .store
             .db
@@ -2045,7 +2070,10 @@ impl Actor {
                         .map(Some)
                 }
                 "wait_message" => {
-                    crate::coordination::wait(&tx, &op.id, &op.run, &op.thread, &op.input)
+                    crate::coordination::wait(&tx, &op.id, &op.run, &op.thread, &op.input, expired)
+                }
+                "read_agent" => {
+                    crate::coordination::read(&tx, &op.run, &op.thread, &op.input, expired)
                 }
                 "read_history" => crate::history::execute(&tx, &op.thread, &op.input).map(Some),
                 "search_conversation" | "read_conversation" => crate::conversations::execute(
@@ -2081,7 +2109,7 @@ impl Actor {
                             schema: None,
                         },
                     )?;
-                    Ok(Some(format!("Started agent {child}. Completion reports are durable; inspect and message it by thread ID.")))
+                    Ok(Some(format!("Started agent {child}. Its report arrives automatically when it finishes; read_agent reads it or waits for it, and send_message steers it.")))
                 }
                 "wait_agent" => {
                     let target = ThreadId(op.input["thread_id"].as_str().unwrap().into());
@@ -2124,6 +2152,9 @@ impl Actor {
             tx.execute_batch("ROLLBACK TO control_effect")?;
         }
         tx.execute_batch("RELEASE control_effect")?;
+        if !matches!(result, Ok(None)) {
+            self.deadlines.remove(&op.id);
+        }
         match result {
             Ok(Some(text)) => finish_delegation(&tx, &op.id, &op.name, &text)?,
             Ok(None)

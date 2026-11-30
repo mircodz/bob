@@ -168,12 +168,52 @@ fn list_and_send_share_queued_active_joining_approval_and_terminal_eligibility()
     let (_dir, mut store, receipt, _) = fixture();
     let root = receipt.thread;
     let root_run = run(&store.db, &root, "active");
-    for (name, run_state, op_kind, op_state, held, expected) in [
-        ("queued", None, "tool", "done", false, true),
-        ("active", Some("active"), "tool", "done", false, true),
-        ("joining", Some("active"), "model", "waiting", false, true),
-        ("approval", Some("active"), "tool", "approval", false, true),
-        ("waiting", Some("active"), "tool", "waiting", false, true),
+    let peer = child(&store.db, &root, &root_run, "peer", "collaborator");
+    let peer_run = run(&store.db, &peer, "active");
+    // (name, run state, operation kind, operation state, held, parent can
+    // message, parent's message resumes it, peer can message)
+    for (name, run_state, op_kind, op_state, held, expected, resumes, peer_expected) in [
+        ("queued", None, "tool", "done", false, true, false, true),
+        (
+            "active",
+            Some("active"),
+            "tool",
+            "done",
+            false,
+            true,
+            false,
+            true,
+        ),
+        (
+            "joining",
+            Some("active"),
+            "model",
+            "waiting",
+            false,
+            true,
+            false,
+            true,
+        ),
+        (
+            "approval",
+            Some("active"),
+            "tool",
+            "approval",
+            false,
+            true,
+            false,
+            true,
+        ),
+        (
+            "waiting",
+            Some("active"),
+            "tool",
+            "waiting",
+            false,
+            true,
+            false,
+            true,
+        ),
         (
             "interrupted",
             Some("interrupted"),
@@ -181,17 +221,66 @@ fn list_and_send_share_queued_active_joining_approval_and_terminal_eligibility()
             "done",
             false,
             true,
+            false,
+            true,
         ),
-        ("held", Some("active"), "tool", "done", true, false),
-        ("completed", Some("completed"), "tool", "done", false, false),
-        ("failed", Some("failed"), "tool", "done", false, false),
-        ("cancelled", Some("cancelled"), "tool", "done", false, false),
-        ("stopping", Some("stopping"), "tool", "done", false, false),
+        (
+            "held",
+            Some("active"),
+            "tool",
+            "done",
+            true,
+            true,
+            true,
+            false,
+        ),
+        (
+            "completed",
+            Some("completed"),
+            "tool",
+            "done",
+            false,
+            true,
+            true,
+            false,
+        ),
+        (
+            "failed",
+            Some("failed"),
+            "tool",
+            "done",
+            false,
+            true,
+            true,
+            false,
+        ),
+        (
+            "cancelled",
+            Some("cancelled"),
+            "tool",
+            "done",
+            false,
+            true,
+            true,
+            false,
+        ),
+        (
+            "stopping",
+            Some("stopping"),
+            "tool",
+            "done",
+            false,
+            false,
+            false,
+            false,
+        ),
         (
             "recovery",
             Some("interrupted"),
             "tool",
             "unknown",
+            true,
+            true,
             true,
             false,
         ),
@@ -225,6 +314,14 @@ fn list_and_send_share_queued_active_joining_approval_and_terminal_eligibility()
         let before = item(&store.db, &root, &target);
         assert_eq!(before["state"], name);
         assert_eq!(before["can_message"], expected, "{name}");
+        assert_eq!(before["message_resumes"], resumes, "{name}");
+        let from_peer = item(&store.db, &peer, &target);
+        assert_eq!(from_peer["can_message"], peer_expected, "{name}");
+        assert_eq!(
+            send(&mut store, &peer, &peer_run, &target).is_ok(),
+            peer_expected,
+            "{name}"
+        );
         assert_eq!(
             send(&mut store, &root, &root_run, &target).is_ok(),
             expected,

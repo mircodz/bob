@@ -24,7 +24,7 @@ pub(crate) fn allowed(role: &str, name: &str) -> bool {
         || matches!(role, "task" | "explore" | "workflow")
             && matches!(
                 name,
-                "task" | "explore" | "spawn_agent" | "launch_agent" | "workflow"
+                "task" | "explore" | "spawn_agent" | "launch_agent" | "workflow" | "read_agent"
             )
         || role == "explore"
             && matches!(
@@ -208,6 +208,17 @@ pub(crate) fn settle(
 /// Why a stopped or failed agent ended, followed by the last thing it said,
 /// so its parent keeps whatever it found.
 fn with_progress(db: &Connection, thread: &ThreadId, text: &str) -> anyhow::Result<String> {
+    Ok(match latest_progress(db, thread)? {
+        Some(progress) => format!("{text}\n\nLatest progress before it ended:\n{progress}"),
+        None => text.to_owned(),
+    })
+}
+
+/// The last thing an agent said in its transcript, if anything.
+pub(crate) fn latest_progress(
+    db: &Connection,
+    thread: &ThreadId,
+) -> anyhow::Result<Option<String>> {
     let sources: Vec<String> = {
         let mut stmt = db.prepare("SELECT COALESCE(model,result) FROM entries WHERE thread=?1 AND kind='assistant' AND COALESCE(model,result) IS NOT NULL ORDER BY seq DESC LIMIT 8")?;
         let rows = stmt.query_map([thread], |r| r.get(0))?;
@@ -218,13 +229,10 @@ fn with_progress(db: &Connection, thread: &ThreadId, text: &str) -> anyhow::Resu
             .map(|page| page.text)
             .unwrap_or_default();
         if !progress.trim().is_empty() {
-            return Ok(format!(
-                "{text}\n\nLatest progress before it ended:\n{}",
-                progress.trim_end()
-            ));
+            return Ok(Some(progress.trim_end().to_owned()));
         }
     }
-    Ok(text.to_owned())
+    Ok(None)
 }
 /// The result a delegation call that is still waiting for its agents gets
 /// when its run stops: what those agents produced, never "nothing ran".
@@ -262,6 +270,20 @@ pub(crate) fn result_on_stop(
             .map(|id| crate::lifecycle::report_text(db, &ThreadId(id.into())))
             .transpose()?
             .flatten(),
+        "read_agent" => {
+            let thread: String = db.query_row(
+                "SELECT thread FROM operations WHERE id=?1",
+                [operation],
+                |r| r.get(0),
+            )?;
+            let session = thread_session(db, &ThreadId(thread))?;
+            input["agent"]
+                .as_str()
+                .and_then(|agent| crate::coordination::resolve(db, &session, agent).ok())
+                .map(|target| crate::lifecycle::report_text(db, &target))
+                .transpose()?
+                .flatten()
+        }
         _ => None,
     })
 }
@@ -325,7 +347,7 @@ pub(crate) fn reports(db: &Connection, operation: &OperationId) -> anyhow::Resul
             None
         };
         let omitted = outcome.is_some() && output.is_none();
-        agents.push(json!({"thread_id":thread,"name":name,"status":state,"output":output,"result_artifact":outcome,"output_omitted":omitted,"note":if omitted {Some("Aggregate output budget exceeded; use read_history with view=artifact, thread_id and artifact_id=result_artifact to retrieve retained output.")}else{None}}));
+        agents.push(json!({"thread_id":thread,"name":name,"status":state,"output":output,"result_artifact":outcome,"output_omitted":omitted,"note":if omitted {Some("Aggregate output budget exceeded; read_agent with agent=thread_id returns this agent's full report in pages.")}else{None}}));
     }
     Ok((
         pending,
@@ -507,7 +529,7 @@ pub(crate) fn advance_groups(tx: &Transaction<'_>, session: &SessionId) -> anyho
                 let owner =
                     RunId(tx.query_row("SELECT run FROM jobs WHERE id=?1", [&job], |r| r.get(0))?);
                 let summary = artifact_page(tx, &output, 0, 16 * 1024)?;
-                crate::lifecycle::queue_completion(tx, &owner, None, &format!("Task job {job} {state}: {summary}\nUse job_output with id={job} for the complete aggregate; individual omitted reports are available through read_history."))?;
+                crate::lifecycle::queue_completion(tx, &owner, None, &format!("Task job {job} {state}: {summary}\nUse job_output with id={job} for the complete aggregate; read_agent returns each agent's full report."))?;
             }
             change(tx, Some(&thread), "task_settled", &job)?;
         }
@@ -520,6 +542,6 @@ pub(crate) fn tools() -> Vec<ToolDescriptor> {
     [
         ("task","Run independent tasks with atomic admission, no delegation, and all sibling outcomes retained.",json!({"tasks":{"type":"array","minItems":1,"maxItems":32,"items":task},"background":{"type":"boolean"},"read_only":{"type":"boolean"},"model":{"type":"string"}}),vec!["tasks"]),
         ("explore","Investigate a self-contained repository question with same-model read-only tools; cannot execute shell, edit, or delegate.",json!({"query":text,"description":text}),vec!["query"]),
-        ("spawn_agent","Launch a named collaborator. It receives a fresh task context and reports durably.",json!({"name":{"type":"string","minLength":1,"maxLength":80},"task":text,"description":text,"subagent_type":{"type":"string","enum":["general-purpose","reviewer"]},"model":{"type":"string"},"read_only":{"type":"boolean"}}),vec!["name","task"]),
+        ("spawn_agent","Launch a named collaborator in the background. It receives a fresh task context. Its report arrives automatically when it finishes; read_agent reads it or waits for it, send_message steers it or resumes it after it stops, and stop_agent stops it.",json!({"name":{"type":"string","minLength":1,"maxLength":80},"task":text,"description":text,"subagent_type":{"type":"string","enum":["general-purpose","reviewer"]},"model":{"type":"string"},"read_only":{"type":"boolean"}}),vec!["name","task"]),
     ].into_iter().map(|(name,description,properties,required)|ToolDescriptor{spec:bob_types::ToolSpec{name:name.into(),description:description.into(),input_schema:json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})},effect:EffectClass::Read}).collect()
 }

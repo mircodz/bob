@@ -313,6 +313,7 @@ pub(crate) fn internal_capabilities(name: &str) -> Option<ToolCapabilities> {
             | "send_message"
             | "wait_message"
             | "wait_agent"
+            | "read_agent"
             | "task"
             | "explore"
             | "spawn_agent"

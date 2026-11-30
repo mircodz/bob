@@ -5,6 +5,9 @@ use std::collections::VecDeque;
 #[path = "reply_wait_tests.rs"]
 mod reply_wait_tests;
 
+#[path = "agent_tools_tests.rs"]
+mod agent_tools_tests;
+
 #[derive(Debug)]
 struct Request {
     spec: RequestSpec,

@@ -32,6 +32,11 @@ impl Actor {
             .tools
             .values()
             .filter(|tool| {
+                // Superseded by spawn_agent and read_agent; still registered so
+                // calls recorded by older sessions keep working.
+                if matches!(tool.spec.name.as_str(), "launch_agent" | "wait_agent") {
+                    return false;
+                }
                 if !crate::delegation::allowed(&role, &tool.spec.name) {
                     return false;
                 }

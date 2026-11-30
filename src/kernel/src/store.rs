@@ -80,7 +80,11 @@ impl ActivityRecord {
             return Ok(ThreadActivity::Approval);
         }
         if self.state == OperationState::Waiting
-            && (self.kind == "model" || matches!(self.name.as_str(), "wait_agent" | "wait_message"))
+            && (self.kind == "model"
+                || matches!(
+                    self.name.as_str(),
+                    "wait_agent" | "read_agent" | "wait_message"
+                ))
         {
             return Ok(ThreadActivity::Agent);
         }
@@ -638,6 +642,7 @@ impl Store {
                 let thread = ThreadId(thread);
                 let session = thread_session(&tx, &thread)?;
                 crate::delegation::stop_run(&tx, run)?;
+                crate::lifecycle::mark_user_stop(&tx, &thread)?;
                 (
                     session,
                     thread,

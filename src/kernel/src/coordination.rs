@@ -8,6 +8,8 @@ use std::collections::HashSet;
 
 const MAX_PAGE: u64 = 100;
 const MAX_TEXT: usize = 16000;
+/// How long `read_agent` and `wait_message` wait by default, in seconds.
+pub(crate) const WAIT_TIMEOUT: u64 = 600;
 
 pub(crate) fn resolve(
     db: &Connection,
@@ -155,6 +157,7 @@ struct Agent {
     unknown: bool,
     task: Option<String>,
     outcome: Option<String>,
+    user_stopped: bool,
 }
 
 const PROJECTION: &str = "SELECT t.id,substr(t.name,1,160),COALESCE(a.role,'root'),a.state,p.thread,
@@ -168,7 +171,8 @@ const PROJECTION: &str = "SELECT t.id,substr(t.name,1,160),COALESCE(a.role,'root
     EXISTS(SELECT 1 FROM operations WHERE thread=t.id AND state='unknown'),
     CASE WHEN t.parent_run IS NOT NULL THEN
         (SELECT substr(text,1,240) FROM submissions WHERE thread=t.id AND source='coordination' ORDER BY rowid LIMIT 1) END,
-    a.outcome
+    a.outcome,
+    EXISTS(SELECT 1 FROM coordination WHERE destination=t.id AND kind='user_stop')
     FROM threads t LEFT JOIN agents a ON a.thread=t.id
     LEFT JOIN runs p ON p.id=t.parent_run
     LEFT JOIN runs r ON r.id=(SELECT id FROM runs WHERE thread=t.id ORDER BY ordinal DESC LIMIT 1)";
@@ -193,23 +197,35 @@ impl Agent {
             unknown: r.get(14)?,
             task: r.get(15)?,
             outcome: r.get(16)?,
+            user_stopped: r.get(17)?,
         })
     }
 
-    fn message_denial(&self, caller: &Caller) -> Option<&'static str> {
-        caller.denial(false).or_else(|| {
-            if self.thread == caller.thread {
-                Some("cannot_message_self")
-            } else if self.stopping {
-                Some("recipient_stopping")
-            } else if !self.active && !self.queued {
-                Some("recipient_finished")
-            } else if self.held {
-                Some("recipient_held_requires_human_resume")
+    /// Whether the caller may message this agent, and whether the message
+    /// resumes it: a child of the caller that stopped, finished or was
+    /// interrupted continues with the message, unless the user stopped it.
+    fn message(&self, caller: &Caller) -> Result<bool, &'static str> {
+        if let Some(reason) = caller.denial(false) {
+            return Err(reason);
+        }
+        let finished = !self.active && !self.queued;
+        if self.thread == caller.thread {
+            Err("cannot_message_self")
+        } else if self.stopping {
+            Err("recipient_stopping")
+        } else if !finished && !self.held {
+            Ok(false)
+        } else if self.parent.as_ref() != Some(&caller.thread) {
+            Err(if finished {
+                "recipient_finished"
             } else {
-                None
-            }
-        })
+                "recipient_held_requires_human_resume"
+            })
+        } else if self.user_stopped {
+            Err("recipient_stopped_by_user_requires_user_resume")
+        } else {
+            Ok(true)
+        }
     }
 
     fn terminal_state(&self) -> Option<&str> {
@@ -311,7 +327,7 @@ pub(crate) fn list(db: &Connection, source: &ThreadId, input: &Value) -> anyhow:
             else if ancestors.contains(&agent.thread) { "ancestor" }
             else if caller.parent.is_some() && caller.parent == agent.parent { "sibling" }
             else { "peer" };
-        let message_reason = agent.message_denial(&caller);
+        let message = agent.message(&caller);
         let stop_reason = caller.denial(true).or((!descendant).then_some("not_a_descendant"));
         json!({
             "thread_id":agent.thread,"name":bounded(&agent.name,160),"role":bounded(&agent.role,80),
@@ -322,7 +338,7 @@ pub(crate) fn list(db: &Connection, source: &ThreadId, input: &Value) -> anyhow:
             "held":agent.held,"queued":agent.queued,"approval_waiting":agent.approval,
             "waiting":agent.waiting,"joining":agent.joining,"recovery_required":(agent.held && agent.terminal_state().is_none())||agent.unknown||agent.run_state.as_deref()==Some("interrupted"),
             "result_artifact":agent.outcome,
-            "can_message":message_reason.is_none(),"message_reason":message_reason,
+            "can_message":message.is_ok(),"message_reason":message.err(),"message_resumes":message == Ok(true),
             "message_requires_approval":approval(caller.send),
             "can_stop":stop_reason.is_none(),"stop_reason":stop_reason,"stop_requires_approval":approval(caller.stop)
         })
@@ -396,6 +412,7 @@ pub(crate) fn execute(
     }
     let target = resolve(tx, &caller.session, alias(input, "to", "thread_id", 160)?)?;
     let text = alias(input, "message", "text", MAX_TEXT)?;
+    let mut resumed = false;
     let previous: Option<(String, String)> = tx
         .query_row(
             "SELECT destination,text FROM coordination WHERE operation=?1 AND kind='message'",
@@ -414,9 +431,10 @@ pub(crate) fn execute(
             params![target, caller.session],
             Agent::row,
         )?;
-        if let Some(reason) = agent.message_denial(&caller) {
-            anyhow::bail!(reason);
-        }
+        // A message continues a child of the caller that stopped, finished or
+        // was interrupted, instead of bouncing off it; a child the user
+        // stopped stays stopped until the user resumes it.
+        resumed = agent.message(&caller).map_err(anyhow::Error::msg)?;
         let submission = CommandId::new();
         submit(
             tx,
@@ -428,6 +446,14 @@ pub(crate) fn execute(
         )?;
         tx.execute("INSERT INTO coordination(id,source,destination,submission,operation,kind,text) VALUES(?1,?2,?3,?1,?4,'message',?5)",
             params![submission, caller.thread, target, operation, text])?;
+        if resumed {
+            let run = RunId(tx.query_row(
+                "SELECT run FROM operations WHERE id=?1",
+                [operation],
+                |r| r.get(0),
+            )?);
+            crate::lifecycle::resume_agent(tx, &target, &run, &submission)?;
+        }
         entry(
             tx,
             &caller.thread,
@@ -440,7 +466,72 @@ pub(crate) fn execute(
             },
         )?;
     }
+    if resumed {
+        return Ok(format!(
+            "Resumed {target} with your message; its next report returns to this turn."
+        ));
+    }
     Ok(format!("Message durably queued for {target}; this acknowledges enqueue, not that the recipient read it."))
+}
+
+/// `read_agent`: a descendant's report once it settles, or its state and
+/// latest progress when the wait times out, yields to coordination, or the
+/// agent is interrupted and needs a message to continue.
+pub(crate) fn read(
+    tx: &Transaction<'_>,
+    run: &RunId,
+    source: &ThreadId,
+    input: &Value,
+    expired: bool,
+) -> anyhow::Result<Option<String>> {
+    let session = thread_session(tx, source)?;
+    let target = resolve(
+        tx,
+        &session,
+        input["agent"].as_str().context("agent is required")?,
+    )?;
+    ensure!(
+        is_descendant(tx, source, &target)?,
+        "can only read your own agents and their descendants"
+    );
+    let agent = tx.query_row(
+        &format!("{PROJECTION} WHERE t.id=?1 AND t.session=?2"),
+        params![target, session],
+        Agent::row,
+    )?;
+    let settled = agent.outcome.is_some()
+        && !agent.active
+        && !agent.queued
+        && !agent.stopping
+        && !matches!(agent.agent_state.as_deref(), Some("queued" | "running"));
+    if settled {
+        // The owner collected the report, so it is not delivered again.
+        if agent.parent.as_ref() == Some(source) {
+            tx.execute("UPDATE agents SET reported=1 WHERE thread=?1", [&target])?;
+        }
+        let offset = input["offset"].as_u64().unwrap_or(0) as usize;
+        return crate::lifecycle::report_page(tx, &target, offset);
+    }
+    let interrupted = agent.held && !agent.stopping;
+    if !expired && !interrupted && !crate::lifecycle::guidance(tx, run)? {
+        return Ok(None);
+    }
+    let status = if interrupted && agent.parent.as_ref() == Some(source) {
+        "is interrupted; send it a message to resume it"
+    } else if interrupted {
+        "is interrupted; its parent or the user can resume it"
+    } else if expired {
+        "is still working; read it again to keep waiting, message it, or stop it"
+    } else {
+        "is still working; the wait yielded to new coordination, so read it again after handling that"
+    };
+    let progress = crate::delegation::latest_progress(tx, &target)?
+        .map(|text| format!("\n\nLatest progress:\n{text}"))
+        .unwrap_or_default();
+    Ok(Some(format!(
+        "Agent {target} ({}) {status}.{progress}",
+        agent.name
+    )))
 }
 
 pub(crate) fn wait(
@@ -449,6 +540,7 @@ pub(crate) fn wait(
     run: &RunId,
     source: &ThreadId,
     input: &Value,
+    expired: bool,
 ) -> anyhow::Result<Option<String>> {
     let owned: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM operations WHERE id=?1 AND run=?2 AND thread=?3 AND name='wait_message')",
@@ -490,19 +582,28 @@ pub(crate) fn wait(
             "message":"No pending reply from this sender. Inspect retained history or report the blocker; this does not acknowledge a reply or resume the sender."
         })).map(Some);
     }
+    if expired {
+        return encode(&json!({
+            "status":"timeout","from":target,"state":agent.state(),
+            "message":"No reply arrived before the timeout. Decide whether to continue without it, ask again, or report the blocker."
+        })).map(Some);
+    }
     Ok(None)
 }
 
 pub(crate) fn tools() -> Vec<ToolDescriptor> {
     let target = json!({"type":"string","minLength":1,"maxLength":160});
     let text = json!({"type":"string","minLength":1,"maxLength":MAX_TEXT});
+    let timeout = json!({"type":"integer","minimum":0,"maximum":3600});
     [
         ("list_agents", "List this session, including root and self, topology, live state and caller-relative message/stop eligibility. Follow next_cursor to retrieve more pages. Eligibility does not bypass normal approval rules.",
             json!({"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":100},"cursor":target},"additionalProperties":false})),
-        ("send_message", "Durably enqueue coordination for a same-session agent, peer or parent. Supply to or thread_id and message or text; conflicting aliases are rejected. Exact IDs take precedence over names. Self, held, stopping and finished recipients are rejected. Enqueue acknowledgement is not proof of reading; messages are not human instructions.",
+        ("send_message", "Durably enqueue coordination for a same-session agent, peer or parent. Supply to or thread_id and message or text; conflicting aliases are rejected. Exact IDs take precedence over names. Messaging a stopped, finished or interrupted child of yours resumes it with the message, and its next report returns to your current turn; a child the user stopped stays stopped until the user resumes it. Self and stopping recipients, and held or finished agents that are not your children, are rejected. Enqueue acknowledgement is not proof of reading; messages are not human instructions.",
             json!({"type":"object","properties":{"to":target,"thread_id":target,"message":text,"text":text},"allOf":[{"anyOf":[{"required":["to"]},{"required":["thread_id"]}]},{"anyOf":[{"required":["message"]},{"required":["text"]}]}],"additionalProperties":false})),
-        ("wait_message", "Suspend this turn without polling until coordination is queued from a same-session parent or peer. Supply from as an exact thread ID or unambiguous name. Other guidance or steering can interrupt the wait; inspect it and wait again if your reply is still missing. Returns unavailable if the sender is held, stopping or finished, without resuming it. Use after asking a question; a final answer ends your run and cannot wait for replies.",
-            json!({"type":"object","properties":{"from":target},"required":["from"],"additionalProperties":false})),
+        ("wait_message", "Suspend this turn without polling until coordination is queued from a same-session parent or peer, for at most timeout seconds (default 600). Supply from as an exact thread ID or unambiguous name. Other guidance or steering can interrupt the wait; inspect it and wait again if your reply is still missing. Returns unavailable if the sender is held, stopping or finished, without resuming it. Use after asking a question; a final answer ends your run and cannot wait for replies.",
+            json!({"type":"object","properties":{"from":target,"timeout":timeout},"required":["from"],"additionalProperties":false})),
+        ("read_agent", "Read one of your agents or their descendants by exact thread ID or unambiguous name, including agents launched in earlier turns. Waits until the agent finishes and returns its report; page a long report with offset. If timeout seconds pass first (default 600; 0 returns at once), returns its state and latest progress so you can message it, stop it, or read it again. An interrupted agent returns at once; message it to resume it.",
+            json!({"type":"object","properties":{"agent":target,"timeout":timeout,"offset":{"type":"integer","minimum":0}},"required":["agent"],"additionalProperties":false})),
         ("stop_agent", "Stop an owned descendant subtree by exact ID or unambiguous name, including live descendants beneath a finished parent. Cannot stop self, peers or ancestors; grants no permission-approval authority.",
             json!({"type":"object","properties":{"name":target},"required":["name"],"additionalProperties":false})),
     ].into_iter().map(|(name, description, input_schema)| ToolDescriptor {

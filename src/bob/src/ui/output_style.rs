@@ -23,7 +23,9 @@ pub(super) fn kind(tool: &str, input: &Value, page: &str) -> Kind {
     let path = input["path"].as_str().unwrap_or("");
     match tool {
         "read_file" => Kind::Code(extension(path)),
-        "explore" | "task" | "web_fetch" | "spawn_agent" | "launch_agent" => Kind::Markdown,
+        "explore" | "task" | "web_fetch" | "spawn_agent" | "launch_agent" | "read_agent" => {
+            Kind::Markdown
+        }
         "bash" if page.contains("\ndiff --git ") || page.starts_with("diff --git ") => {
             Kind::Code("diff".into())
         }

@@ -348,6 +348,7 @@ fn reserved_tool_name(name: &str) -> bool {
             | "stop_agent"
             | "launch_agent"
             | "wait_agent"
+            | "read_agent"
             | "wait_message"
     )
 }
@@ -696,6 +697,7 @@ done
             "stop_agent",
             "launch_agent",
             "wait_agent",
+            "read_agent",
             "wait_message",
             "read_history",
             "search_conversation",

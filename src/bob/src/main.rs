@@ -208,7 +208,7 @@ mod tests {
                 profile: Profile { model: model.clone(), instructions: "Follow the bounded fixture task exactly. Do not explore unrelated files.".into(), read_only: false, max_requests: 16, reasoning: ReasoningEffort::Low },
                 policy: Policy::default(),
             }).await?;
-            handle.command(Command::Submit { id: CommandId::new(), thread: receipt.thread.clone(), text: format!("Complete these steps in order: launch exactly one read-only child using model {worker}, named reader, to read answer.txt and report its content. Wait for that child using wait_agent. Then personally read answer.txt (your child's read does not grant you edit evidence), use edit_file with path answer.txt, old_string before and new_string after. Run exactly the shell command `echo bob-check`, without extra commands. Finally answer bob-complete. Do not use shell for file operations or touch any other file.") }).await?;
+            handle.command(Command::Submit { id: CommandId::new(), thread: receipt.thread.clone(), text: format!("Complete these steps in order: launch exactly one read-only child using model {worker}, named reader, to read answer.txt and report its content. Wait for its report using read_agent. Then personally read answer.txt (your child's read does not grant you edit evidence), use edit_file with path answer.txt, old_string before and new_string after. Run exactly the shell command `echo bob-check`, without extra commands. Finally answer bob-complete. Do not use shell for file operations or touch any other file.") }).await?;
             loop {
                 let view = handle.view(Some(receipt.thread.clone()), None, 100).await?;
                 anyhow::ensure!(view.error.is_none(), "kernel halted: {:?}", view.error);
