@@ -227,15 +227,14 @@ pub(crate) fn thread_details(
     db: &Connection,
     session: &SessionId,
 ) -> anyhow::Result<Vec<ThreadDetails>> {
-    let mut stmt=db.prepare("WITH RECURSIVE family(id,depth) AS (SELECT id,0 FROM threads WHERE session=?1 AND parent_run IS NULL UNION ALL SELECT t.id,f.depth+1 FROM threads t JOIN runs r ON r.id=t.parent_run JOIN family f ON f.id=r.thread WHERE t.session=?1) SELECT t.id,t.rowid,f.depth,COALESCE((SELECT substr(s.text,1,2048) FROM submissions s WHERE s.thread=t.id ORDER BY s.rowid LIMIT 1),''),o.id FROM threads t JOIN family f ON f.id=t.id LEFT JOIN agents a ON a.thread=t.id LEFT JOIN operations o ON o.id=a.operation AND o.name='workflow' ORDER BY t.rowid DESC LIMIT 1000")?;
+    let mut stmt=db.prepare("WITH RECURSIVE family(id,depth) AS (SELECT id,0 FROM threads WHERE session=?1 AND parent_run IS NULL UNION ALL SELECT t.id,f.depth+1 FROM threads t JOIN runs r ON r.id=t.parent_run JOIN family f ON f.id=r.thread WHERE t.session=?1) SELECT t.id,t.rowid,f.depth,o.id FROM threads t JOIN family f ON f.id=t.id LEFT JOIN agents a ON a.thread=t.id LEFT JOIN operations o ON o.id=a.operation AND o.name='workflow' ORDER BY t.rowid DESC LIMIT 1000")?;
     let details = stmt
         .query_map([session], |r| {
             Ok(ThreadDetails {
                 thread: ThreadId(r.get(0)?),
                 launch_sequence: r.get(1)?,
                 depth: r.get(2)?,
-                task: r.get(3)?,
-                workflow_operation: r.get::<_, Option<String>>(4)?.map(OperationId),
+                workflow_operation: r.get::<_, Option<String>>(3)?.map(OperationId),
             })
         })?
         .collect::<Result<_, _>>()?;

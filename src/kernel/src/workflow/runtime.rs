@@ -26,6 +26,16 @@ enum Progress {
     Pending,
     Settled(Outcome),
 }
+/// Names a workflow agent after the step id or branch name that ends its node
+/// path, such as "discover", cut to the agents sidebar's title length.
+fn step_name(path: &str) -> String {
+    path.rsplit('/')
+        .next()
+        .unwrap_or(path)
+        .chars()
+        .take(delegation::TITLE_CHARS)
+        .collect()
+}
 impl Outcome {
     fn success(output: Value) -> Self {
         Self {
@@ -431,7 +441,7 @@ impl Runner<'_, '_> {
                     Ok(prompt) => prompt,
                     Err(error) => return self.save(path, Outcome::failed(Value::Null, error)),
                 };
-                self.agent(path, &prompt, agent.schema.as_ref())?
+                self.agent(path, &step_name(path), &prompt, agent.schema.as_ref())?
             }
             Op::FanOut(fan) => {
                 let over = match fan.over.as_str() {
@@ -451,6 +461,7 @@ impl Runner<'_, '_> {
                     return self.save(path, Outcome::failed(Value::Null, error));
                 }
                 let repeat = fan.repeat.unwrap_or(1);
+                let step = step_name(path);
                 let mut prompts = Vec::new();
                 for item in items {
                     match dsl::interpolate(&fan.prompt, scope, Some(item)) {
@@ -464,8 +475,14 @@ impl Runner<'_, '_> {
                 for (i, prompt) in prompts.into_iter().enumerate() {
                     let mut row = Vec::new();
                     for replica in 0..repeat {
+                        let name = if repeat == 1 {
+                            format!("{step} {}", i + 1)
+                        } else {
+                            format!("{step} {} #{}", i + 1, replica + 1)
+                        };
                         match self.leaf(
                             &format!("{path}/{i}/{replica}"),
+                            &name,
                             &prompt,
                             fan.schema.as_ref(),
                         )? {
@@ -636,17 +653,29 @@ impl Runner<'_, '_> {
             })),
         }
     }
-    fn leaf(&self, path: &str, prompt: &str, schema: Option<&Value>) -> anyhow::Result<Progress> {
+    fn leaf(
+        &self,
+        path: &str,
+        name: &str,
+        prompt: &str,
+        schema: Option<&Value>,
+    ) -> anyhow::Result<Progress> {
         if let Some(outcome) = self.cached(path)? {
             return Ok(Progress::Settled(outcome));
         }
         self.tx.execute("INSERT OR IGNORE INTO workflow_nodes(operation,path,state,specification) VALUES(?1,?2,'pending',?3)",params![self.operation,path,encode(&json!({"prompt":prompt,"schema":schema}))?])?;
-        match self.agent(path, prompt, schema)? {
+        match self.agent(path, name, prompt, schema)? {
             Progress::Pending => Ok(Progress::Pending),
             Progress::Settled(outcome) => self.save(path, outcome),
         }
     }
-    fn agent(&self, path: &str, prompt: &str, schema: Option<&Value>) -> anyhow::Result<Progress> {
+    fn agent(
+        &self,
+        path: &str,
+        name: &str,
+        prompt: &str,
+        schema: Option<&Value>,
+    ) -> anyhow::Result<Progress> {
         let child: Option<String> = self.tx.query_row(
             "SELECT child FROM workflow_nodes WHERE operation=?1 AND path=?2",
             params![self.operation, path],
@@ -714,7 +743,7 @@ impl Runner<'_, '_> {
             &self.profile,
             self.models,
             Child {
-                name: &format!("workflow-{}", count + 1),
+                name,
                 prompt,
                 role: "workflow",
                 subagent_type: None,
@@ -752,7 +781,12 @@ impl Runner<'_, '_> {
         let mut failed = false;
         for (i, item) in params.items.iter().enumerate() {
             let prompt = params.map_prompt.replace("{item}", item);
-            match self.leaf(&format!("map/{i}"), &prompt, params.map_schema.as_ref())? {
+            match self.leaf(
+                &format!("map/{i}"),
+                &format!("map {}", i + 1),
+                &prompt,
+                params.map_schema.as_ref(),
+            )? {
                 Progress::Pending => {
                     pending = true;
                 }
@@ -783,7 +817,7 @@ impl Runner<'_, '_> {
                 encode(&results)?
             );
             self.tx.execute("INSERT OR IGNORE INTO workflow_dependencies(operation,node,dependency) VALUES(?1,'reduce','map')",[self.operation])?;
-            match self.leaf("reduce", &prompt, params.reduce_schema.as_ref())? {
+            match self.leaf("reduce", "reduce", &prompt, params.reduce_schema.as_ref())? {
                 Progress::Pending => return Ok(Progress::Pending),
                 Progress::Settled(outcome) => {
                     output["reduced"] = outcome.output;
@@ -801,7 +835,12 @@ impl Runner<'_, '_> {
         for round in 0..params.max_rounds.unwrap_or(5) {
             let schema = json!({"type":"object","required":["findings"],"properties":{"findings":{"type":"array","items":{"type":"string"}}}});
             let prompt=format!("{}\n\nAlready found (do NOT repeat):\n{}\nReport findings as an array of strings; empty if nothing new.",params.find_prompt.as_deref().unwrap_or("Find new items"),encode(&seen)?);
-            match self.leaf(&format!("find/pass{round}"), &prompt, Some(&schema))? {
+            match self.leaf(
+                &format!("find/pass{round}"),
+                &format!("find {}", round + 1),
+                &prompt,
+                Some(&schema),
+            )? {
                 Progress::Pending => return Ok(Progress::Pending),
                 Progress::Settled(outcome) => {
                     if let Some(error) = outcome.error {

@@ -680,15 +680,10 @@ pub(super) fn tool_with_input_state(
     let shell = tool.name == "bash";
     let mut command_clipped = false;
     if launched {
-        let label = ["description", "task", "name"]
-            .into_iter()
-            .map(|key| arg(input, key))
-            .find(|value| !value.trim().is_empty())
-            .unwrap_or("");
         header.push(Span::styled(
             format!(
                 " {}",
-                preview(label, content_width.saturating_sub(17).min(72))
+                preview(arg(input, "name"), content_width.saturating_sub(17).min(72))
             ),
             text(),
         ));

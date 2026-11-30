@@ -281,19 +281,19 @@ fn sidebar_groups_exact_members_once_and_keeps_unpaged_and_completed_agents() {
     let mut app = app();
     app.sidebar = true;
     let mut unpaged = thread("unpaged");
+    unpaged.name = "Still visible".into();
     unpaged.parent_run = app.threads[1].parent_run.clone();
+    app.threads[1].name = "Grouped worker".into();
     app.threads.push(unpaged);
     app.thread_details = vec![
         ThreadDetails {
             thread: ThreadId("worker".into()),
-            task: "Grouped worker".into(),
             depth: 1,
             launch_sequence: 1,
             workflow_operation: Some(OperationId("workflow".into())),
         },
         ThreadDetails {
             thread: ThreadId("unpaged".into()),
-            task: "Still visible".into(),
             depth: 1,
             launch_sequence: 2,
             workflow_operation: Some(OperationId("not-on-page".into())),

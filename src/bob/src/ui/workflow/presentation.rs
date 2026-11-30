@@ -788,9 +788,7 @@ pub(super) fn sidebar_items(app: &App) -> Vec<SidebarItem> {
             label: if thread.parent_thread.is_none() {
                 "main".into()
             } else {
-                details
-                    .filter(|details| !details.task.trim().is_empty())
-                    .map_or_else(|| thread.name.clone(), |details| details.task.clone())
+                thread.name.clone()
             },
             depth: details
                 .map_or(usize::from(thread.parent_thread.is_some()), |details| {

@@ -325,7 +325,7 @@ fn spawn_remains_static_and_stop_wait_and_errors_remain_readable() {
     let launch = entry("spawn_agent", "Started agent thread-reader. Completion reports are durable; inspect and message it by thread ID.");
     let rendered = rows(&launch, false, 100);
     assert_eq!(rendered.len(), 2);
-    assert!(screen(&rendered).contains("Started agent: Inspect Unicode"));
+    assert!(screen(&rendered).contains("Started agent: reader"));
     assert!(rendered[0]
         .line
         .spans

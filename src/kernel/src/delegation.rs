@@ -390,9 +390,7 @@ pub(crate) fn launch_group(
     }
     let background = name == "task" && input["background"].as_bool().unwrap_or(false);
     let tasks = if name == "explore" {
-        vec![
-            json!({"description":input["description"].as_str().unwrap_or("explore"),"prompt":input["query"]}),
-        ]
+        vec![json!({"description":input["description"],"prompt":input["query"]})]
     } else {
         input["tasks"].as_array().context("tasks required")?.clone()
     };
@@ -536,12 +534,17 @@ pub(crate) fn advance_groups(tx: &Transaction<'_>, session: &SessionId) -> anyho
     }
     Ok(())
 }
+/// The longest agent title the launch tools accept, in characters. Titles are
+/// the agents sidebar labels, so they must fit its rows without truncation.
+pub(crate) const TITLE_CHARS: usize = 40;
+
 pub(crate) fn tools() -> Vec<ToolDescriptor> {
     let text = json!({"type":"string","minLength":1,"maxLength":16000});
-    let task = json!({"type":"object","properties":{"description":text,"prompt":text,"subagent_type":{"type":"string","enum":["general-purpose","reviewer"]},"model":{"type":"string"}},"required":["description","prompt"],"additionalProperties":false});
+    let title = |purpose: &str| json!({"type":"string","minLength":1,"maxLength":TITLE_CHARS,"description":format!("A 3-5 word title shown in the agents sidebar, like \"Trace auth flow\" or \"Review parser tests\". {purpose}")});
+    let task = json!({"type":"object","properties":{"description":title("The instructions go in prompt."),"prompt":text,"subagent_type":{"type":"string","enum":["general-purpose","reviewer"]},"model":{"type":"string"}},"required":["description","prompt"],"additionalProperties":false});
     [
         ("task","Run independent tasks with atomic admission, no delegation, and all sibling outcomes retained.",json!({"tasks":{"type":"array","minItems":1,"maxItems":32,"items":task},"background":{"type":"boolean"},"read_only":{"type":"boolean"},"model":{"type":"string"}}),vec!["tasks"]),
-        ("explore","Investigate a self-contained repository question with same-model read-only tools; cannot execute shell, edit, or delegate.",json!({"query":text,"description":text}),vec!["query"]),
-        ("spawn_agent","Launch a named collaborator in the background. It receives a fresh task context. Its report arrives automatically when it finishes; read_agent reads it or waits for it, send_message steers it or resumes it after it stops, and stop_agent stops it.",json!({"name":{"type":"string","minLength":1,"maxLength":80},"task":text,"description":text,"subagent_type":{"type":"string","enum":["general-purpose","reviewer"]},"model":{"type":"string"},"read_only":{"type":"boolean"}}),vec!["name","task"]),
+        ("explore","Investigate a self-contained repository question with same-model read-only tools; cannot execute shell, edit, or delegate.",json!({"query":text,"description":title("The question goes in query.")}),vec!["query","description"]),
+        ("spawn_agent","Launch a named collaborator in the background. It receives a fresh task context. Its report arrives automatically when it finishes; read_agent reads it or waits for it, send_message steers it or resumes it after it stops, and stop_agent stops it.",json!({"name":title("It also addresses the agent in send_message, read_agent and stop_agent; the instructions go in task."),"task":text,"subagent_type":{"type":"string","enum":["general-purpose","reviewer"]},"model":{"type":"string"},"read_only":{"type":"boolean"}}),vec!["name","task"]),
     ].into_iter().map(|(name,description,properties,required)|ToolDescriptor{spec:bob_types::ToolSpec{name:name.into(),description:description.into(),input_schema:json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})},effect:EffectClass::Read}).collect()
 }

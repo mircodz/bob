@@ -1161,8 +1161,12 @@ impl Actor {
         let Some(_descriptor) = self.tools.get(&op.name) else {
             return self.fail_tool(&op, "Unknown tool; nothing executed.");
         };
-        if let Err(error) = self.validators[&op.name].validate(&op.input) {
-            return self.fail_tool(&op, &format!("Invalid tool input: {error}"));
+        // A waiting call was validated when it first ran; checking it again
+        // against a newer schema would fail work that is already under way.
+        if op.state != "waiting" {
+            if let Err(error) = self.validators[&op.name].validate(&op.input) {
+                return self.fail_tool(&op, &format!("Invalid tool input: {error}"));
+            }
         }
         let(profile,workspace):(String,String)=self.store.db.query_row("SELECT t.profile,s.workspace FROM threads t JOIN sessions s ON s.id=t.session WHERE t.id=?1",[&op.thread],|r|Ok((r.get(0)?,r.get(1)?)))?;
         let profile: Profile = decode(profile)?;
@@ -2377,6 +2381,81 @@ mod tests {
                 .unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn launch_tools_require_a_short_sidebar_title() {
+        let schemas: HashMap<String, jsonschema::Validator> = crate::delegation::tools()
+            .into_iter()
+            .map(|tool| {
+                let schema = jsonschema::validator_for(&tool.spec.input_schema).unwrap();
+                (tool.spec.name, schema)
+            })
+            .collect();
+        let title = "t".repeat(crate::delegation::TITLE_CHARS);
+        let long = "界".repeat(crate::delegation::TITLE_CHARS + 1);
+        for (tool, input, valid) in [
+            (
+                "task",
+                json!({"tasks":[{"description":title,"prompt":"p"}]}),
+                true,
+            ),
+            (
+                "task",
+                json!({"tasks":[{"description":long,"prompt":"p"}]}),
+                false,
+            ),
+            ("explore", json!({"description":title,"query":"q"}), true),
+            ("explore", json!({"description":long,"query":"q"}), false),
+            ("explore", json!({"query":"q"}), false),
+            ("spawn_agent", json!({"name":title,"task":"t"}), true),
+            ("spawn_agent", json!({"name":long,"task":"t"}), false),
+            (
+                "spawn_agent",
+                json!({"name":"n","task":"t","description":"unused"}),
+                false,
+            ),
+        ] {
+            assert_eq!(schemas[tool].is_valid(&input), valid, "{tool} {input}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_collecting_call_is_not_rechecked_against_a_newer_schema() {
+        let (_dir, store, receipt, models) = fixture();
+        let mut actor = Actor::new_owned(store, Arc::new(NoDispatch(models))).unwrap();
+        let run = start_run(&actor, &receipt.thread);
+        let (done, _) = mpsc::channel(64);
+        // Accepted before titles were capped, while its agent still works.
+        let description = "Map the TUI loop and everything that scales with history";
+        let input = json!({"tasks":[{"description":description,"prompt":"inspect only"}]});
+        let mut states = Vec::new();
+        for state in ["waiting", "pending"] {
+            let id = OperationId::new();
+            actor.store.db.execute("INSERT INTO operations(id,run,thread,name,kind,call_id,input,state) VALUES(?1,?2,?3,'task','tool',?1,?4,?5)", params![id, run, receipt.thread, encode(&input).unwrap(), state]).unwrap();
+            let op = Op {
+                id: id.clone(),
+                run: run.clone(),
+                thread: receipt.thread.clone(),
+                name: "task".into(),
+                kind: "tool".into(),
+                input: input.clone(),
+                state: state.into(),
+                prepared: None,
+                revision: 0,
+            };
+            actor.dispatch_tool(op, &done).unwrap();
+            states.push(
+                actor
+                    .store
+                    .db
+                    .query_row("SELECT state FROM operations WHERE id=?1", [&id], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .unwrap(),
+            );
+        }
+        assert_eq!(states, ["waiting", "failed"]);
     }
 
     #[tokio::test]

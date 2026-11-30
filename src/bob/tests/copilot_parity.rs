@@ -411,7 +411,7 @@ async fn check_work(
         check_models(handle, &child, expected).await?;
         if matches!(
             thread.name.as_str(),
-            "parity-reader" | "parity-sibling" | "workflow-1"
+            "parity-reader" | "parity-sibling" | "read"
         ) {
             let mut reads = 0;
             for operation in child.operations.iter().filter(|op| op.name == "read_file") {
@@ -424,7 +424,7 @@ async fn check_work(
             }
             ensure!(reads > 0, "child skipped its real file read");
         }
-        if thread.name == "workflow-2" {
+        if thread.name == "double" {
             ensure!(
                 child
                     .entries

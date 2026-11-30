@@ -234,6 +234,42 @@ fn conditional_only_preflights_selected_dynamic_inputs_even_inside_parallel() {
 }
 
 #[test]
+fn agents_are_named_after_their_steps_for_the_sidebar() {
+    let (_dir, mut store, root, models) = store::tests::fixture();
+    let long = format!("a{}", "b".repeat(60));
+    let mut input = json!({"steps":[{"id":"review","parallel":{"branches":{
+        "correctness":{"agent":{"prompt":"Check"}},
+        "edit":{"fan_out":{"over":["x","y"],"prompt":"Edit {item}"}},
+        "twice":{"fan_out":{"over":["z"],"prompt":"Review {item}","repeat":2}}
+    }}}]});
+    input["steps"][0]["parallel"]["branches"][long.as_str()] = json!({"agent":{"prompt":"Long"}});
+    let (run, op) = operation(&store, &root, &input);
+    assert!(tick(&mut store, &root, &run, &op, &models, &input).is_none());
+    let mut names: Vec<String> = children(&store, &op)
+        .iter()
+        .map(|(_, thread)| {
+            store
+                .db
+                .query_row("SELECT name FROM threads WHERE id=?1", [thread], |r| {
+                    r.get(0)
+                })
+                .unwrap()
+        })
+        .collect();
+    names.sort();
+    let mut expected = vec![
+        "correctness".to_string(),
+        "edit 1".into(),
+        "edit 2".into(),
+        "twice 1 #1".into(),
+        "twice 1 #2".into(),
+        long[..delegation::TITLE_CHARS].into(),
+    ];
+    expected.sort();
+    assert_eq!(names, expected);
+}
+
+#[test]
 fn committed_choice_is_not_reevaluated_while_children_wait() {
     let (_dir, mut store, root, models) = store::tests::fixture();
     let input = conditional_input(true);

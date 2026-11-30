@@ -696,28 +696,26 @@ fn sidebar_is_fifty_two_columns_without_stealing_composer_focus() {
 }
 
 #[test]
-fn sidebar_cells_match_production_roster_padding_and_task_labels() {
+fn sidebar_cells_match_production_roster_padding_and_agent_names() {
     for (width, height) in SIZES.into_iter().chain([(40, 20), (72, 24), (100, 6)]) {
         let mut app = app(vec![]);
         app.sidebar = true;
-        let mut child = thread("internal-agent-name");
+        let task = "Check shell quoting and Unicode 界 paths without changing files";
+        let mut child = thread(task);
         child.parent_thread = Some(ThreadId("root".into()));
         child.state = ThreadState::Active;
-        let mut finished = thread("finished");
+        let mut finished = thread("Review complete");
         finished.parent_thread = Some(child.id.clone());
         finished.state = ThreadState::Completed;
-        let task = "Check shell quoting and Unicode 界 paths without changing files";
         app.thread_details = vec![
             bob_kernel::ThreadDetails {
                 thread: child.id.clone(),
-                task: task.into(),
                 depth: 1,
                 launch_sequence: 1,
                 workflow_operation: None,
             },
             bob_kernel::ThreadDetails {
                 thread: finished.id.clone(),
-                task: "Review complete".into(),
                 depth: 2,
                 launch_sequence: 2,
                 workflow_operation: None,
@@ -796,7 +794,6 @@ fn sidebar_retains_the_production_scroll_window_when_selection_moves_up() {
         child.state = ThreadState::Active;
         app.thread_details.push(bob_kernel::ThreadDetails {
             thread: child.id.clone(),
-            task: format!("Task {index}"),
             depth: 1,
             launch_sequence: index,
             workflow_operation: None,

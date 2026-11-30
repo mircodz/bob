@@ -207,7 +207,6 @@ pub enum TodoStatus {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ThreadDetails {
     pub thread: ThreadId,
-    pub task: String,
     pub depth: usize,
     pub launch_sequence: i64,
     pub workflow_operation: Option<OperationId>,

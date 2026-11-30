@@ -2021,14 +2021,11 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
                 },
                 |details| details.depth,
             );
-            let label = details
-                .filter(|details| !details.task.trim().is_empty())
-                .map_or(thread.name.as_str(), |details| details.task.as_str());
             let line = bob_ui::sidebar::row(
                 if thread.parent_thread.is_none() {
                     "main"
                 } else {
-                    label
+                    &thread.name
                 },
                 depth,
                 color,
