@@ -950,8 +950,14 @@ pub(in crate::ui) fn draw_sidebar(
         }
     }
     lines.push(Line::default());
+    let toggle = match selected.map(|index| &rows[index].action) {
+        Some(Action::Open(Route::Conversation(thread))) if app.focus == Focus::Sidebar => {
+            format!(" · {}", app.toggle_hint(thread))
+        }
+        _ => String::new(),
+    };
     lines.push(Line::styled(
-        "  ↑↓ select · PgUp/PgDn scroll · Enter open · ⌃t close",
+        format!("  ↑↓ select · Enter open{toggle} · ⌃t close"),
         bg.fg(Palette::FAINT()),
     ));
     frame.render_widget(Paragraph::new(lines), inset(area, 1));
@@ -994,8 +1000,14 @@ impl App {
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('x' | 'X'))
         {
-            if let Some(Action::Open(Route::Workflow { operation, .. })) = action {
-                self.workflow_action(Action::Stop(operation), jobs);
+            match action {
+                Some(Action::Open(Route::Workflow { operation, .. })) => {
+                    self.workflow_action(Action::Stop(operation), jobs);
+                }
+                Some(Action::Open(Route::Conversation(thread))) => {
+                    self.toggle_agent(&thread, jobs);
+                }
+                _ => {}
             }
             return true;
         }

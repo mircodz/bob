@@ -332,7 +332,7 @@ fn spawn_remains_static_and_stop_wait_and_errors_remain_readable() {
         .iter()
         .any(|span| span.content.contains("Started agent:")
             && span.style.add_modifier.contains(Modifier::BOLD)));
-    assert!(matches!(rendered[0].hit, HitAction::Entry(1)));
+    assert!(matches!(&rendered[0].hit, HitAction::Thread(id) if id.0 == "thread-reader"));
     for (name, source) in [
         ("stop_agent", "Stop requested for thread-reader."),
         (

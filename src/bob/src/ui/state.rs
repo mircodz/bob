@@ -2045,11 +2045,41 @@ impl App {
         });
     }
     fn stop(&mut self, jobs: &mut JoinSet<Reply>) {
-        let Some(summary) = self
+        if let Some(thread) = self.selected.clone() {
+            self.stop_thread(&thread, jobs);
+        }
+    }
+    /// Ctrl+X: stops an agent while it works, and resumes it once it has
+    /// stopped, failed or been interrupted.
+    pub(in crate::ui) fn toggle_agent(&mut self, thread: &ThreadId, jobs: &mut JoinSet<Reply>) {
+        let resume = self
             .threads
             .iter()
-            .find(|t| Some(&t.id) == self.selected.as_ref())
-        else {
+            .find(|t| &t.id == thread)
+            .and_then(super::resume_command);
+        match (resume, self.handle.clone()) {
+            (Some(command), Some(handle)) => {
+                let thread = thread.clone();
+                spawn_reply(jobs, self.runtime_epoch, async move {
+                    Reply::Control {
+                        thread,
+                        result: handle.command(command).await.map_err(|e| format!("{e:#}")),
+                    }
+                });
+            }
+            (Some(_), None) => {}
+            (None, _) => self.stop_thread(thread, jobs),
+        }
+    }
+    /// Whether Ctrl+X stops or resumes this thread right now, for key hints.
+    pub(in crate::ui) fn toggle_hint(&self, thread: &ThreadId) -> &'static str {
+        match self.threads.iter().find(|t| &t.id == thread) {
+            Some(summary) if super::resume_command(summary).is_some() => "^X resume",
+            _ => "^X stop",
+        }
+    }
+    fn stop_thread(&mut self, thread: &ThreadId, jobs: &mut JoinSet<Reply>) {
+        let Some(summary) = self.threads.iter().find(|t| &t.id == thread) else {
             return;
         };
         let cancellable = self.threads.iter().any(|thread| {
@@ -2217,7 +2247,9 @@ impl App {
             return false;
         }
         if control && matches!(key.code, KeyCode::Char('x' | 'X')) {
-            self.stop(jobs);
+            if let Some(thread) = self.selected.clone() {
+                self.toggle_agent(&thread, jobs);
+            }
             return false;
         }
         if control && matches!(key.code, KeyCode::Char('l' | 'L')) {
@@ -2619,7 +2651,11 @@ impl App {
                 }
                 Some(HitAction::Thread(id)) => {
                     self.select(id);
-                    self.focus = Focus::Sidebar;
+                    self.focus = if self.sidebar {
+                        Focus::Sidebar
+                    } else {
+                        Focus::Composer
+                    };
                 }
                 Some(HitAction::Question) => {
                     self.invalidate_control_focus();

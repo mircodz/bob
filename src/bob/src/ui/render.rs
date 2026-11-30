@@ -2050,8 +2050,12 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
         }
         app.sidebar_scroll = start;
         lines.push(Line::default());
+        let toggle = app
+            .selected
+            .as_ref()
+            .map_or("^X stop", |thread| app.toggle_hint(thread));
         lines.push(Line::styled(
-            "  ↑↓ select · ^X stop · esc main · ⌃t close",
+            format!("  ↑↓ select · {toggle} · esc main · ⌃t close"),
             bg.fg(Palette::FAINT()),
         ));
         frame.render_widget(Paragraph::new(lines).style(bg), inset(sidebar, 1));

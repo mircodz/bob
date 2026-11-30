@@ -103,11 +103,87 @@ fn explicit_stop_targets_the_selected_thread_and_joining_is_not_terminal() {
     assert!(!super::super::style::terminal_thread(&summary.state));
     assert_eq!(
         super::super::style::thread_color(&summary.state),
-        Palette::RUNNING()
+        Palette::ACCENT()
     );
     let mut terminal = summary;
     terminal.state = ThreadState::Completed;
     assert!(
         matches!(route("/stop", &terminal, None).unwrap(), Action::Command(Command::StopThread { thread, .. }) if thread == terminal.id)
     );
+}
+
+#[test]
+fn resume_continues_held_turns_and_gives_stopped_agents_a_new_turn() {
+    let mut agent = ThreadSummary {
+        id: ThreadId("agent".into()),
+        session: bob_kernel::SessionId("session".into()),
+        parent_run: Some(bob_kernel::RunId("parent-run".into())),
+        parent_thread: Some(ThreadId("parent".into())),
+        needs_approval: false,
+        activity: None,
+        name: "Agent".into(),
+        model: "fixture".into(),
+        state: ThreadState::Held,
+        run: None,
+    };
+    for state in [ThreadState::Held, ThreadState::Interrupted] {
+        agent.state = state;
+        assert!(matches!(
+            route("/resume", &agent, None).unwrap(),
+            Action::Command(Command::Resume { thread, .. }) if thread == agent.id
+        ));
+    }
+    for state in [ThreadState::Cancelled, ThreadState::Failed] {
+        agent.state = state;
+        assert!(matches!(
+            route("/resume", &agent, None).unwrap(),
+            Action::Command(Command::Submit { thread, text, .. })
+                if thread == agent.id && text == "Continue where you stopped."
+        ));
+    }
+    let mut main = agent.clone();
+    main.parent_thread = None;
+    main.parent_run = None;
+    main.state = ThreadState::Cancelled;
+    assert!(matches!(
+        route("/resume", &main, None).unwrap(),
+        Action::Command(Command::Resume { .. })
+    ));
+}
+
+#[tokio::test]
+async fn ctrl_x_resumes_an_agent_the_user_stopped() {
+    let workspace = Workspace::new();
+    let (handle, thread, _) = start(&workspace, false, true).await;
+    let view = until(&handle, &thread, |view| {
+        view.threads
+            .iter()
+            .any(|item| item.id == thread && item.state == ThreadState::Active)
+    })
+    .await;
+    let mut app = App::new(80);
+    app.reply(Reply::Ready(Ok((handle.clone(), view, thread.clone()))));
+    let mut jobs = JoinSet::new();
+    let stopped = app
+        .threads
+        .iter_mut()
+        .find(|item| item.id == thread)
+        .unwrap();
+    stopped.state = ThreadState::Cancelled;
+    stopped.parent_thread = Some(ThreadId("parent".into()));
+    assert_eq!(app.toggle_hint(&thread), "^X resume");
+    assert!(!app.key(
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+        &mut jobs
+    ));
+    assert_eq!(jobs.len(), 1);
+    collect(&mut app, &mut jobs).await;
+    let view = until(&handle, &thread, |view| {
+        view.entries
+            .iter()
+            .any(|entry| entry.text.contains("Continue where you stopped."))
+    })
+    .await;
+    assert!(view.error.is_none());
+    handle.shutdown().await.unwrap();
 }

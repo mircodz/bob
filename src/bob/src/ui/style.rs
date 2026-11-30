@@ -44,7 +44,8 @@ pub(super) fn thread_color(state: &ThreadState) -> Color {
     match state {
         ThreadState::Completed => Palette::OK(),
         ThreadState::Failed => Palette::ERROR(),
-        ThreadState::Active => Palette::RUNNING(),
+        // A working agent and one that is stuck or stopping must not look alike.
+        ThreadState::Active => Palette::ACCENT(),
         ThreadState::Held | ThreadState::Stopping | ThreadState::Interrupted => Palette::WARN(),
         ThreadState::Idle | ThreadState::Cancelled => Palette::FAINT(),
     }
@@ -525,6 +526,10 @@ mod tests {
         assert_eq!(state_color(&OperationState::Unknown), Palette::WARN());
         assert_eq!(thread_color(&ThreadState::Completed), Palette::OK());
         assert_eq!(thread_color(&ThreadState::Failed), Palette::ERROR());
+        assert_ne!(
+            thread_color(&ThreadState::Active),
+            thread_color(&ThreadState::Held)
+        );
         for state in [
             ThreadState::Completed,
             ThreadState::Failed,

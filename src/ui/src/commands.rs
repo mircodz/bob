@@ -18,6 +18,14 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/theme", "switch color theme (dark/light/terminal)"),
     ("/voice", "switch the voice dictation model"),
     ("/jobs", "list background jobs"),
+    (
+        "/stop",
+        "stop the agent you are viewing (or main) and its agents",
+    ),
+    (
+        "/resume",
+        "continue the agent you are viewing after a stop or crash",
+    ),
     ("/memory", "show saved memories (repo + global)"),
     ("/init", "generate an AGENTS.md describing this project"),
     ("/mcp", "list configured MCP servers"),

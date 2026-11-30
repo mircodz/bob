@@ -85,6 +85,27 @@ mod workflow;
 use render::draw;
 use state::*;
 
+/// What resuming a thread means: continuing a held or interrupted turn where
+/// it left off, or giving a stopped or failed agent a new turn with its context
+/// intact. Running and finished threads have nothing to resume.
+fn resume_command(thread: &ThreadSummary) -> Option<Command> {
+    let id = CommandId::new();
+    match thread.state {
+        ThreadState::Held | ThreadState::Interrupted => Some(Command::Resume {
+            id,
+            thread: thread.id.clone(),
+        }),
+        ThreadState::Cancelled | ThreadState::Failed if thread.parent_thread.is_some() => {
+            Some(Command::Submit {
+                id,
+                thread: thread.id.clone(),
+                text: "Continue where you stopped.".into(),
+            })
+        }
+        _ => None,
+    }
+}
+
 fn route(text: &str, thread: &ThreadSummary, policy: Option<&SessionPolicy>) -> Result<Action> {
     let trimmed = text.trim();
     let mut words = trimmed.split_whitespace();
@@ -93,7 +114,7 @@ fn route(text: &str, thread: &ThreadSummary, policy: Option<&SessionPolicy>) -> 
     let id = CommandId::new();
     let command = match (verb, args.as_slice()) {
         ("/stop", []) => Command::StopThread { id, thread: thread.id.clone() },
-        ("/resume", []) => Command::Resume { id, thread: thread.id.clone() },
+        ("/resume", []) => resume_command(thread).unwrap_or(Command::Resume { id, thread: thread.id.clone() }),
         ("/approve" | "/deny", [operation, revision]) => Command::Decide {
             id, operation: OperationId((*operation).into()), revision: revision.parse().context("Revision must be an integer")?, approve: verb == "/approve",
         },

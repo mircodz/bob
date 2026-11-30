@@ -1,7 +1,7 @@
 use super::render::{append, Row};
 use super::state::{Anchor, AnchorId, HitAction};
 use super::style::{bold, safe, text, wrap, BAND_INSET};
-use bob_kernel::{Entry, EntryKind, OperationState};
+use bob_kernel::{Entry, EntryKind, OperationState, ThreadId};
 use bob_ui::{diffview, highlight::highlight_line, theme::Palette};
 use ratatui::{
     style::Style,
@@ -644,10 +644,15 @@ pub(super) fn tool_with_input_state(
     let launched = matches!(tool.name.as_str(), "launch_agent" | "spawn_agent")
         && tool.state == OperationState::Done
         && !failed;
-    let hit = if launched {
-        HitAction::Entry(entry.sequence)
-    } else {
-        HitAction::Tool(tool.id.clone())
+    // Clicking a launch opens the agent's conversation.
+    let hit = match result
+        .filter(|_| launched)
+        .and_then(|result| result.text.strip_prefix("Started agent "))
+        .and_then(|rest| rest.split_once('.'))
+    {
+        Some((child, _)) => HitAction::Thread(ThreadId(child.into())),
+        None if launched => HitAction::Entry(entry.sequence),
+        None => HitAction::Tool(tool.id.clone()),
     };
     let content_width = width.saturating_sub(BAND_INSET * 2).max(1) as usize;
     let body_width = content_width.saturating_sub(4).max(1);

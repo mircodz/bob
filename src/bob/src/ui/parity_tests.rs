@@ -740,7 +740,7 @@ fn sidebar_cells_match_production_roster_padding_and_task_labels() {
                 ];
                 for (label, depth, color, done, selected) in [
                     ("main", 0, Palette::FAINT(), false, true),
-                    (task, 1, Palette::RUNNING(), false, false),
+                    (task, 1, Palette::ACCENT(), false, false),
                     ("Review complete", 2, Palette::OK(), true, false),
                 ]
                 .into_iter()
