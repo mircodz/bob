@@ -62,7 +62,7 @@ fn has_color(rows: &[Row], needle: &str, color: ratatui::style::Color) -> bool {
 fn assert_inspectable(rows: &[Row], name: &str) {
     assert!(rows
         .iter()
-        .any(|row| matches!(&row.hit, HitAction::Output(id) if id.0 == name)));
+        .any(|row| matches!(&row.hit, HitAction::Tool(id) if id.0 == name)));
     assert!(rows.last().unwrap().line.to_string().is_empty());
 }
 

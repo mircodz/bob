@@ -158,9 +158,7 @@ impl Group<'_> {
                 }
                 for row in &mut rows[start..] {
                     row.line.spans.insert(0, Span::raw("  "));
-                    if !matches!(row.hit, HitAction::Output(_)) {
-                        row.hit = hit.clone();
-                    }
+                    row.hit = hit.clone();
                 }
             } else {
                 let (title, detail) = tool_render::display(&tool.name, &tool.input_preview);

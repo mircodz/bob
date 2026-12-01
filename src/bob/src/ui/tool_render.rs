@@ -1056,7 +1056,7 @@ pub(super) fn tool_with_input_state(
                     Style::default().fg(Palette::FAINT()),
                 )],
                 false,
-                HitAction::Output(tool.id.clone()),
+                hit.clone(),
                 width,
             );
         }
@@ -1068,7 +1068,7 @@ pub(super) fn tool_with_input_state(
                 "{}{}",
                 if shell { "  │ " } else { "    " },
                 if expanded {
-                    "… more in the full output (click to open)".to_owned()
+                    "… more in the full output (right-click to open)".to_owned()
                 } else if let Some(cut) = hidden_lines {
                     format!(
                         "... {} more line{} (click to expand)",
@@ -1084,16 +1084,11 @@ pub(super) fn tool_with_input_state(
     }
     if full_work_output && !truncated {
         footer.push(Line::styled(
-            "    Full output · click to inspect",
+            "    Full output · right-click to open",
             Style::default().fg(Palette::FAINT()),
         ));
     }
     footer.push(Line::default());
-    let footer_hit = if (truncated && expanded) || (full_work_output && !truncated) {
-        HitAction::Output(tool.id.clone())
-    } else {
-        hit
-    };
     let base = rows
         .last()
         .filter(|row| row.anchor.identity == AnchorId::Entry(entry.sequence))
@@ -1107,7 +1102,7 @@ pub(super) fn tool_with_input_state(
             },
             line: content,
             band: false,
-            hit: footer_hit.clone(),
+            hit: hit.clone(),
         });
     }
 }

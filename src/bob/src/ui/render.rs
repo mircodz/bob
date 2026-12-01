@@ -758,7 +758,7 @@ fn tool_rows(pane: &Pane, entry: &Entry, result: Option<&Entry>, width: u16) -> 
                     Line::default(),
                 ],
                 false,
-                HitAction::Output(tool.id.clone()),
+                HitAction::Tool(tool.id.clone()),
                 width,
             );
         }
@@ -878,7 +878,7 @@ fn entry_rows(pane: &Pane, root: bool, entry: &Entry, width: u16) -> Vec<Row> {
             let truncated = append_output(&mut rows, entry, &entry.text, width, 6);
             if truncated {
                 vec![Line::styled(
-                    "  … click to inspect retained output",
+                    "  … right-click to inspect retained output",
                     text().fg(Palette::DIM()),
                 )]
             } else {
@@ -889,7 +889,7 @@ fn entry_rows(pane: &Pane, root: bool, entry: &Entry, width: u16) -> Vec<Row> {
             let truncated = append_output(&mut rows, entry, &entry.text, width, 6);
             if truncated {
                 vec![Line::styled(
-                    "  … click to inspect retained output",
+                    "  … right-click to inspect retained output",
                     text().fg(Palette::DIM()),
                 )]
             } else {
@@ -988,7 +988,7 @@ fn entry_rows(pane: &Pane, root: bool, entry: &Entry, width: u16) -> Vec<Row> {
     };
     if entry.is_preview {
         lines.push(Line::styled(
-            "… preview · click to inspect retained content",
+            "… preview · right-click to inspect retained content",
             Style::default().fg(Palette::DIM()),
         ));
     }

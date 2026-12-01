@@ -5,6 +5,7 @@ use bob_kernel::{
     ToolOutcome, ToolResultPresentation,
 };
 use bob_types::{Completion, ContentBlock, Message, Role, StopReason, ToolSpec, Usage};
+use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use serde_json::json;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -310,6 +311,91 @@ async fn repository_expansion_and_inspector_use_bounded_readable_pages_not_model
         assert!(app.pane().unwrap().expanded_outputs.is_empty());
         handle.shutdown().await.unwrap();
     }
+}
+
+fn draw_lines(
+    app: &mut App,
+    terminal: &mut Terminal<ratatui::backend::TestBackend>,
+) -> Vec<String> {
+    terminal.draw(|frame| draw(frame, app)).unwrap();
+    let buffer = terminal.backend().buffer();
+    buffer
+        .content
+        .chunks(buffer.area.width as usize)
+        .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+        .collect()
+}
+
+fn press(app: &mut App, button: MouseButton, column: u16, row: u16, jobs: &mut JoinSet<Reply>) {
+    app.mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(button),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        },
+        jobs,
+    );
+}
+
+fn tool_area(app: &App, id: &OperationId) -> ratatui::layout::Rect {
+    app.hits
+        .iter()
+        .find(|hit| matches!(&hit.action, HitAction::Tool(hit) if hit == id))
+        .unwrap()
+        .area
+}
+
+#[tokio::test]
+async fn left_clicks_never_open_the_full_output_and_right_click_still_does() {
+    let workspace = Workspace::new();
+    let (handle, thread) = start(&workspace, "grep", Arc::new(Semaphore::new(1))).await;
+    let view = until(&handle, &thread, OperationState::Done).await;
+    let id = operation(&view);
+    let mut app = App::new(80);
+    app.reply(Reply::Ready(Ok((handle.clone(), view, thread))));
+    let mut jobs = JoinSet::new();
+    app.refresh(&mut jobs);
+    drain(&mut app, &mut jobs).await;
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 100)).unwrap();
+
+    draw_lines(&mut app, &mut terminal);
+    let header = tool_area(&app, &id);
+    press(&mut app, MouseButton::Left, header.x, header.y, &mut jobs);
+    drain(&mut app, &mut jobs).await;
+    assert!(app.pane().unwrap().expanded.contains(&id));
+
+    // The second click lands on the footer, which used to open the full view.
+    let lines = draw_lines(&mut app, &mut terminal);
+    let footer = lines
+        .iter()
+        .position(|line| line.contains("more in the full output (right-click to open)"))
+        .unwrap() as u16;
+    press(&mut app, MouseButton::Left, header.x, footer, &mut jobs);
+    drain(&mut app, &mut jobs).await;
+    assert!(app.pane().unwrap().inspector.is_none());
+    assert!(!app.pane().unwrap().expanded.contains(&id));
+
+    draw_lines(&mut app, &mut terminal);
+    let message = app
+        .hits
+        .iter()
+        .find(|hit| matches!(hit.action, HitAction::Entry(_)))
+        .unwrap()
+        .area;
+    press(&mut app, MouseButton::Left, message.x, message.y, &mut jobs);
+    drain(&mut app, &mut jobs).await;
+    assert!(app.pane().unwrap().inspector.is_none());
+
+    draw_lines(&mut app, &mut terminal);
+    let header = tool_area(&app, &id);
+    press(&mut app, MouseButton::Right, header.x, header.y, &mut jobs);
+    drain(&mut app, &mut jobs).await;
+    assert_eq!(
+        app.pane().unwrap().inspector.as_ref().unwrap().target,
+        InspectionTarget::ToolOutput(id)
+    );
+    handle.shutdown().await.unwrap();
 }
 
 #[tokio::test]

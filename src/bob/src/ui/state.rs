@@ -698,7 +698,6 @@ pub(super) enum HitAction {
     LiveThinking(OperationId),
     WorkflowRow(usize, workflow::Action),
     WorkflowSidebar(workflow::Action),
-    Output(OperationId),
     Thread(ThreadId),
     Permission,
     Live,
@@ -2711,10 +2710,8 @@ impl App {
                         }
                     }
                 }
-                Some(HitAction::Output(id)) => {
-                    self.open_inspector(InspectionTarget::ToolOutput(id), 0, VecDeque::new(), jobs)
-                }
-                Some(HitAction::Entry(sequence)) => self.inspect(sequence, 0, jobs),
+                // A left click never opens the full view: it only expands and
+                // collapses. Right-click, F3 and Ctrl+I open it.
                 _ => {}
             },
             MouseEventKind::Down(MouseButton::Right) => {

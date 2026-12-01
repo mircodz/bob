@@ -867,7 +867,7 @@ fn structured_tool_body_is_readable_while_raw_output_stays_inspectable() {
         Some(InspectionTarget::ToolOutput(operation.clone()))
     );
     assert!(app.hits.iter().any(|hit| matches!(
-        &hit.action, HitAction::Output(id) if id == &operation
+        &hit.action, HitAction::Tool(id) if id == &operation
     )));
     app.pane_mut().unwrap().inspector = Some(Inspector {
         target: InspectionTarget::Entry(1),
