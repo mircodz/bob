@@ -184,20 +184,6 @@ pub struct Usage {
     pub cache_read_input_tokens: u64,
 }
 
-impl Usage {
-    pub fn add(&mut self, other: &Usage) {
-        self.input_tokens += other.input_tokens;
-        self.output_tokens += other.output_tokens;
-        self.cache_creation_input_tokens += other.cache_creation_input_tokens;
-        self.cache_read_input_tokens += other.cache_read_input_tokens;
-    }
-
-    /// Total tokens billed as input this turn (fresh + cache write + cache read).
-    pub fn total_input(&self) -> u64 {
-        self.input_tokens + self.cache_creation_input_tokens + self.cache_read_input_tokens
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StopReason {
     EndTurn,
@@ -590,39 +576,6 @@ mod tests {
                 "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0
             })
         );
-    }
-
-    #[test]
-    fn usage_accumulates_every_counter_and_excludes_output_from_total_input() {
-        let mut usage: Usage = serde_json::from_value(json!({
-            "input_tokens": 4_294_967_300_u64, "output_tokens": 11,
-            "cache_creation_input_tokens": 17, "cache_read_input_tokens": 23
-        }))
-        .unwrap();
-        let other = Usage {
-            input_tokens: 31,
-            output_tokens: 37,
-            cache_creation_input_tokens: 41,
-            cache_read_input_tokens: 43,
-        };
-        usage.add(&other);
-        usage.add(&Usage::default());
-        assert_eq!(
-            serde_json::to_value(usage).unwrap(),
-            json!({
-                "input_tokens": 4_294_967_331_u64, "output_tokens": 48,
-                "cache_creation_input_tokens": 58, "cache_read_input_tokens": 66
-            })
-        );
-        assert_eq!(usage.total_input(), 4_294_967_455);
-        assert_eq!(
-            serde_json::to_value(other).unwrap(),
-            json!({
-                "input_tokens": 31, "output_tokens": 37,
-                "cache_creation_input_tokens": 41, "cache_read_input_tokens": 43
-            })
-        );
-        assert_eq!(Usage::default().total_input(), 0);
     }
 
     #[test]

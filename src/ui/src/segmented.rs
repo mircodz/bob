@@ -339,10 +339,6 @@ impl Sanitized {
         self.boundaries.iter().copied()
     }
 
-    pub fn last_block_source_boundary(&self) -> Option<usize> {
-        self.boundary_sources.last().copied()
-    }
-
     pub fn starts_block(&self) -> bool {
         self.starts_block
     }

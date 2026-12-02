@@ -154,15 +154,6 @@ pub fn render_instructions(instructions: &[ProjectInstruction]) -> String {
     out
 }
 
-pub fn scoped_read_instructions(cwd: &Path, target: &Path) -> io::Result<String> {
-    let context = ProjectContext::discover(cwd)?;
-    match context.instructions_for(target) {
-        Ok(instructions) => Ok(render_instructions(&instructions)),
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(String::new()),
-        Err(error) => Err(error),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,9 +166,13 @@ mod tests {
         std::fs::create_dir(&repo).unwrap();
         std::fs::create_dir(repo.join(".git")).unwrap();
         std::fs::write(root.join("external.txt"), "outside").unwrap();
+        let context = ProjectContext::discover(&repo).unwrap();
         assert_eq!(
-            scoped_read_instructions(&repo, &root.join("external.txt")).unwrap(),
-            ""
+            context
+                .instructions_for(&root.join("external.txt"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
         );
         std::fs::write(repo.join("AGENTS.md"), "a".repeat(64 * 1024 + 1)).unwrap();
         let context = ProjectContext::discover(&repo).unwrap();
@@ -445,17 +440,19 @@ mod tests {
     }
 
     #[test]
-    fn scoped_reads_propagate_missing_targets_and_invalid_instruction_text() {
+    fn instruction_lookups_propagate_missing_targets_and_invalid_instruction_text() {
         let root = TestDir::new();
         std::fs::create_dir(root.join(".git")).unwrap();
+        let context = ProjectContext::discover(&root).unwrap();
         assert_eq!(
-            scoped_read_instructions(&root, &root.join("missing"))
+            context
+                .instructions_for(&root.join("missing"))
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::NotFound
         );
         std::fs::write(root.join("AGENTS.md"), [0xff]).unwrap();
-        let error = scoped_read_instructions(&root, &root).unwrap_err();
+        let error = context.instructions_for(&root).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("AGENTS.md"));
     }

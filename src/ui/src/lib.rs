@@ -3,7 +3,6 @@ pub mod clipboard;
 pub mod commands;
 pub mod diffview;
 pub mod highlight;
-pub mod input;
 pub mod markdown;
 pub mod sanitize;
 pub mod segmented;

@@ -1,5 +1,4 @@
 use ratatui::layout::Rect;
-use ratatui::text::Line;
 
 /// Shared insets in display columns; panels and input align at `BAND_INSET`.
 pub const SIDE_PAD: u16 = 2;
@@ -162,28 +161,6 @@ pub fn fit_text(text: &str, width: usize) -> String {
     result
 }
 
-pub fn prompt_window(lines: Vec<Line<'static>>, height: usize) -> Vec<Line<'static>> {
-    if lines.len() <= height {
-        return lines;
-    }
-    let selected = lines
-        .iter()
-        .position(|line| {
-            line.spans
-                .first()
-                .is_some_and(|span| span.content.contains('❯') || span.content == "› ")
-        })
-        .unwrap_or(0);
-    if height < 3 {
-        return lines.into_iter().skip(selected).take(height).collect();
-    }
-    let start = selected.saturating_sub(height - 3).max(1);
-    let mut visible = vec![lines[0].clone()];
-    visible.extend(lines.iter().skip(start).take(height - 2).cloned());
-    visible.push(lines.last().unwrap().clone());
-    visible
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,32 +177,6 @@ mod tests {
         ] {
             assert_eq!(fit_text(text, width), expected, "{text:?}, width={width}");
         }
-    }
-
-    #[test]
-    fn prompt_window_preserves_title_selection_and_footer_in_order() {
-        let lines: Vec<Line> = ["title", "one", "two", " ❯ three", "four", "hint"]
-            .into_iter()
-            .map(Line::from)
-            .collect();
-        for (height, expected) in [
-            (0, vec![]),
-            (1, vec![" ❯ three"]),
-            (2, vec![" ❯ three", "four"]),
-            (3, vec!["title", " ❯ three", "hint"]),
-            (4, vec!["title", "two", " ❯ three", "hint"]),
-            (6, vec!["title", "one", "two", " ❯ three", "four", "hint"]),
-        ] {
-            assert_eq!(
-                prompt_window(lines.clone(), height)
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>(),
-                expected
-            );
-        }
-        let free_text = vec![Line::from("title"), Line::from("› "), Line::from("hint")];
-        assert_eq!(prompt_window(free_text, 1)[0].to_string(), "› ");
     }
 
     #[test]

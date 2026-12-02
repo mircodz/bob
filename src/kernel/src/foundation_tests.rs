@@ -468,7 +468,10 @@ fn offline_catalog_and_usage_do_not_need_an_executor_or_execution_lock() {
     let store = Store::open(&dir.0.join("lab.db")).unwrap();
     let usage = crate::sessions::usage(&store.db, Some(&receipt.session)).unwrap();
     assert_eq!(usage.requests, 1);
-    assert_eq!(usage.usage.total_input(), 18);
+    let input = usage.usage.input_tokens
+        + usage.usage.cache_creation_input_tokens
+        + usage.usage.cache_read_input_tokens;
+    assert_eq!(input, 18);
 }
 
 #[test]

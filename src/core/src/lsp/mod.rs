@@ -340,10 +340,6 @@ impl LspClient {
             .cloned()
     }
 
-    pub fn document_snapshots(&self) -> HashMap<String, DocumentSnapshot> {
-        self.inner.documents.lock().unwrap().clone()
-    }
-
     pub fn document_snapshots_bounded(
         &self,
         max_files: usize,

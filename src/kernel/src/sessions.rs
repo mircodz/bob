@@ -52,13 +52,6 @@ impl SessionCatalog {
     pub fn sessions(&self, query: SessionQuery) -> anyhow::Result<SessionPage> {
         sessions(&self.store.db, query)
     }
-    pub fn models(&self, id: SessionId) -> anyhow::Result<Vec<String>> {
-        let mut stmt=self.store.db.prepare("SELECT DISTINCT json_extract(profile,'$.model') FROM threads WHERE session=?1 ORDER BY 1")?;
-        let models = stmt
-            .query_map([id], |r| r.get(0))?
-            .collect::<Result<_, _>>()?;
-        Ok(models)
-    }
     pub fn view(
         &self,
         thread: Option<ThreadId>,

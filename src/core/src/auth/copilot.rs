@@ -38,13 +38,6 @@ pub async fn finish_login<F: FnMut()>(device: &DeviceCode, on_wait: F) -> anyhow
     Ok(())
 }
 
-pub fn is_logged_in() -> bool {
-    AuthStore::load()
-        .get("copilot")
-        .map(|c| !c.token.is_empty())
-        .unwrap_or(false)
-}
-
 /// Returns (token, expiry in Unix seconds, API base URL).
 /// Use the returned endpoint for Enterprise account routing.
 pub async fn fetch_copilot_token(github_token: &str) -> anyhow::Result<(String, u64, String)> {

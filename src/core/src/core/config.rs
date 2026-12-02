@@ -481,11 +481,6 @@ pub fn global_config_path() -> anyhow::Result<std::path::PathBuf> {
     Ok(home.join(".bob").join("config.toml"))
 }
 
-pub fn plans_dir() -> anyhow::Result<std::path::PathBuf> {
-    let home = std::env::home_dir().ok_or_else(|| anyhow::anyhow!("no home directory"))?;
-    Ok(home.join(".bob").join("plans"))
-}
-
 pub fn default_config_toml() -> String {
     let d = BobConfig::default();
     let quote = |v: &[String]| {
