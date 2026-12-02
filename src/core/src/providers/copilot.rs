@@ -74,25 +74,11 @@ fn is_responses_model(model: &str) -> bool {
         || m == "gpt-5-codex"
 }
 
-/// Copilot requires device-flow login; explicit API keys are rejected.
-pub async fn create(
-    model: Option<String>,
-    auth: Option<crate::auth::ProviderAuth>,
-) -> anyhow::Result<Arc<dyn Provider>> {
-    create_with_options(model, auth, StreamTimeouts::default()).await
-}
-
+/// Copilot requires device-flow login.
 pub(crate) async fn create_with_options(
     model: Option<String>,
-    auth: Option<crate::auth::ProviderAuth>,
     timeouts: StreamTimeouts,
 ) -> anyhow::Result<Arc<dyn Provider>> {
-    if auth.is_some() {
-        anyhow::bail!(
-            "the copilot provider authenticates via `bob login copilot`; it does not accept a \
-             programmatic API key"
-        );
-    }
     let github_token = auth::github_token()
         .ok_or_else(|| anyhow::anyhow!("not logged in to Copilot — run `bob login copilot`"))?;
     let source = CopilotAuth {

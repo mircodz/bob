@@ -21,30 +21,13 @@ impl TokenSource for OpenAiOauth {
     }
 }
 
-/// Explicit API keys select Chat Completions. Otherwise, stored ChatGPT OAuth
-/// selects Codex Responses before falling back to `OPENAI_API_KEY` for chat.
-pub async fn create(
-    model: Option<String>,
-    auth: Option<crate::auth::ProviderAuth>,
-) -> anyhow::Result<Arc<dyn Provider>> {
-    create_with_options(model, auth, StreamTimeouts::default()).await
-}
-
+/// Stored ChatGPT OAuth selects Codex Responses; otherwise Chat Completions
+/// uses `OPENAI_API_KEY`.
 pub(crate) async fn create_with_options(
     model: Option<String>,
-    auth: Option<crate::auth::ProviderAuth>,
     timeouts: StreamTimeouts,
 ) -> anyhow::Result<Arc<dyn Provider>> {
     use crate::providers::responses::ResponsesProvider;
-    if let Some(crate::auth::ProviderAuth::ApiKey(key)) = auth {
-        let base = std::env::var("OPENAI_BASE_URL")
-            .unwrap_or_else(|_| "https://api.openai.com/v1".to_string());
-        let source: Arc<dyn TokenSource> = Arc::new(crate::auth::StaticKey(key));
-        return Ok(Arc::new(
-            OpenAiProvider::with_auth(model.unwrap_or_else(|| "gpt-4o".to_string()), base, source)
-                .with_stream_timeouts(timeouts),
-        ));
-    }
     if crate::auth::openai::is_logged_in() {
         let source: Arc<dyn TokenSource> = Arc::new(OpenAiOauth);
         Ok(Arc::new(
@@ -1173,7 +1156,6 @@ mod tests {
                 input[crate::providers::codec::TOOL_ARGS_PARSE_ERROR_KEY]["raw"],
                 "{\"path\":"
             );
-            assert!(crate::providers::codec::tool_input_parse_error(input).is_some());
         }
 
         #[test]

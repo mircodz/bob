@@ -51,13 +51,6 @@ impl AuthProvider for AnthropicOAuth {
     }
 }
 
-/// Explicit credentials override ambient environment and stored-login resolution.
-#[derive(Clone, Debug)]
-pub enum ProviderAuth {
-    /// Sent as `x-api-key` for Anthropic, `Bearer` for OpenAI-compatible providers.
-    ApiKey(String),
-}
-
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Credential {
     pub token: String,
@@ -105,14 +98,6 @@ impl AuthStore {
 
     pub fn get(&self, provider: &str) -> Option<&Credential> {
         self.providers.get(provider)
-    }
-
-    pub fn set(&mut self, provider: &str, cred: Credential) {
-        self.providers.insert(provider.to_string(), cred);
-    }
-
-    pub fn remove(&mut self, provider: &str) -> bool {
-        self.providers.remove(provider).is_some()
     }
 
     pub fn logged_in(&self) -> Vec<String> {
@@ -747,45 +732,21 @@ mod tests {
     }
 
     #[test]
-    fn credential_store_replacement_and_logout_are_provider_scoped() {
-        let mut store = AuthStore::default();
-        for (provider, token) in [("zeta", "z-token"), ("alpha", "a-token"), ("empty", "")] {
-            store.set(
-                provider,
-                Credential {
-                    token: token.into(),
-                    ..Credential::default()
-                },
-            );
-        }
+    fn logged_in_lists_providers_with_tokens_in_name_order() {
+        let store = AuthStore {
+            providers: [("zeta", "z-token"), ("alpha", "a-token"), ("empty", "")]
+                .into_iter()
+                .map(|(provider, token)| {
+                    let credential = Credential {
+                        token: token.into(),
+                        ..Credential::default()
+                    };
+                    (provider.to_string(), credential)
+                })
+                .collect(),
+        };
         assert_eq!(store.logged_in(), ["alpha", "zeta"]);
         assert!(store.get("missing").is_none());
-        let untouched = serde_json::to_value(store.get("zeta").unwrap()).unwrap();
-        store.set(
-            "alpha",
-            Credential {
-                token: "replacement".into(),
-                refresh_token: Some("refresh".into()),
-                extra: HashMap::from([("expires_at".into(), "2000".into())]),
-            },
-        );
-        assert_eq!(store.providers.len(), 3);
-        assert_eq!(store.get("alpha").unwrap().token, "replacement");
-        assert_eq!(
-            store.get("alpha").unwrap().refresh_token.as_deref(),
-            Some("refresh")
-        );
-        assert_eq!(
-            serde_json::to_value(store.get("zeta").unwrap()).unwrap(),
-            untouched
-        );
-        assert!(store.remove("alpha"));
-        assert!(!store.remove("alpha"));
-        assert_eq!(store.logged_in(), ["zeta"]);
-        assert_eq!(
-            serde_json::to_value(store.get("zeta").unwrap()).unwrap(),
-            untouched
-        );
         assert!(store.get("empty").is_some());
     }
 

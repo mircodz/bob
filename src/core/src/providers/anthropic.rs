@@ -14,32 +14,13 @@ const API_URL: &str = "https://api.anthropic.com/v1/messages";
 const API_VERSION: &str = "2023-06-01";
 const OAUTH_BETA: &str = "oauth-2025-04-20";
 
-/// Explicit API keys use `x-api-key`; otherwise prefer stored OAuth over
-/// `ANTHROPIC_API_KEY`.
-pub async fn create(
-    model: Option<String>,
-    auth: Option<crate::auth::ProviderAuth>,
-) -> anyhow::Result<std::sync::Arc<dyn Provider>> {
-    create_with_options(model, auth, StreamTimeouts::default()).await
-}
-
+/// Prefer stored OAuth over `ANTHROPIC_API_KEY`.
 pub(crate) async fn create_with_options(
     model: Option<String>,
-    auth: Option<crate::auth::ProviderAuth>,
     timeouts: StreamTimeouts,
 ) -> anyhow::Result<std::sync::Arc<dyn Provider>> {
-    let model = model.unwrap_or_else(|| "claude-sonnet-4-5-20250929".to_string());
-    if let Some(crate::auth::ProviderAuth::ApiKey(key)) = auth {
-        return Ok(std::sync::Arc::new(AnthropicProvider {
-            auth: AuthMode::ApiKey(key),
-            model,
-            base_url: API_URL.to_string(),
-            client: super::openai::http_client(),
-            timeouts,
-        }));
-    }
     Ok(std::sync::Arc::new(
-        AnthropicProvider::new(Some(model))?.with_stream_timeouts(timeouts),
+        AnthropicProvider::new(model)?.with_stream_timeouts(timeouts),
     ))
 }
 

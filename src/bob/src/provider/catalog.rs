@@ -204,7 +204,7 @@ pub(super) struct CoreFactory;
 #[async_trait]
 impl ProviderFactory for CoreFactory {
     async fn create(&self, spec: &str, timeouts: StreamTimeouts) -> Result<Arc<dyn Provider>> {
-        bob_core::providers::create_provider_with_options(spec, None, timeouts).await
+        bob_core::providers::create_provider_with_options(spec, timeouts).await
     }
 
     async fn copilot_limits(&self) -> Result<Vec<ModelLimits>> {

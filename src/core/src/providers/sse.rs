@@ -1,4 +1,4 @@
-//! SSE framing shared by providers and HTTP integrations.
+//! SSE framing for provider streams, with per-frame and per-stream resource limits.
 
 use futures::StreamExt;
 use serde_json::Value;
@@ -17,61 +17,16 @@ pub enum SseEnd {
     Stopped,
 }
 
-pub async fn parse_sse<F>(resp: reqwest::Response, mut on_event: F) -> anyhow::Result<()>
-where
-    F: FnMut(Value),
-{
-    parse_sse_control(
-        resp,
-        |event| {
-            match event {
-                SseEvent::Json(value) => on_event(value),
-                SseEvent::Done => return ControlFlow::Break(()),
-            }
-            ControlFlow::Continue(())
-        },
-        Duration::from_secs(120),
-    )
-    .await?;
-    Ok(())
-}
-
-pub async fn parse_sse_control<F>(
-    resp: reqwest::Response,
-    on_event: F,
-    idle: Duration,
-) -> anyhow::Result<SseEnd>
-where
-    F: FnMut(SseEvent) -> ControlFlow<()>,
-{
-    parse_sse_inner(resp, on_event, idle, false).await
-}
-
 pub(crate) async fn parse_provider_sse<F>(
-    resp: reqwest::Response,
-    on_event: F,
-    idle: Duration,
-) -> anyhow::Result<SseEnd>
-where
-    F: FnMut(SseEvent) -> ControlFlow<()>,
-{
-    parse_sse_inner(resp, on_event, idle, true).await
-}
-
-async fn parse_sse_inner<F>(
     resp: reqwest::Response,
     mut on_event: F,
     idle: Duration,
-    bounded: bool,
 ) -> anyhow::Result<SseEnd>
 where
     F: FnMut(SseEvent) -> ControlFlow<()>,
 {
     let mut stream = resp.bytes_stream();
-    let mut decoder = Decoder {
-        bounded,
-        ..Default::default()
-    };
+    let mut decoder = Decoder::default();
     loop {
         let chunk = tokio::time::timeout(idle, stream.next())
             .await
@@ -102,7 +57,6 @@ struct Decoder {
     frame_bytes: usize,
     total_bytes: usize,
     frames: usize,
-    bounded: bool,
 }
 
 impl Decoder {
@@ -112,20 +66,18 @@ impl Decoder {
         on_event: &mut impl FnMut(SseEvent) -> ControlFlow<()>,
     ) -> anyhow::Result<ControlFlow<()>> {
         for &byte in bytes {
-            if self.bounded {
-                self.total_bytes += 1;
-                self.frame_bytes += 1;
-                if self.total_bytes > super::provider::MAX_RESPONSE_BYTES {
-                    anyhow::bail!(
-                        "provider resource limit exceeded: SSE stream exceeds {} bytes",
-                        super::provider::MAX_RESPONSE_BYTES
-                    );
-                }
-                if self.frame_bytes > MAX_FRAME_BYTES {
-                    anyhow::bail!(
-                        "provider resource limit exceeded: SSE frame exceeds {MAX_FRAME_BYTES} bytes"
-                    );
-                }
+            self.total_bytes += 1;
+            self.frame_bytes += 1;
+            if self.total_bytes > super::provider::MAX_RESPONSE_BYTES {
+                anyhow::bail!(
+                    "provider resource limit exceeded: SSE stream exceeds {} bytes",
+                    super::provider::MAX_RESPONSE_BYTES
+                );
+            }
+            if self.frame_bytes > MAX_FRAME_BYTES {
+                anyhow::bail!(
+                    "provider resource limit exceeded: SSE frame exceeds {MAX_FRAME_BYTES} bytes"
+                );
             }
             if self.after_cr {
                 self.after_cr = false;
@@ -157,12 +109,10 @@ impl Decoder {
             line = line.strip_prefix('\u{feff}').unwrap_or(line);
         }
         if line.is_empty() {
-            if self.bounded {
-                self.frame_bytes = 0;
-                self.frames += 1;
-                if self.frames > MAX_STREAM_FRAMES {
-                    anyhow::bail!("provider resource limit exceeded: too many SSE frames");
-                }
+            self.frame_bytes = 0;
+            self.frames += 1;
+            if self.frames > MAX_STREAM_FRAMES {
+                anyhow::bail!("provider resource limit exceeded: too many SSE frames");
             }
             if !self.has_data {
                 return Ok(ControlFlow::Continue(()));
@@ -203,30 +153,9 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn shared_decoder_does_not_apply_provider_resource_limits() {
-        let mut decoder = Decoder {
-            frame_bytes: MAX_FRAME_BYTES,
-            total_bytes: super::super::provider::MAX_RESPONSE_BYTES,
-            frames: MAX_STREAM_FRAMES,
-            ..Default::default()
-        };
-        let mut events = Vec::new();
-        assert!(decoder
-            .push(b"data: {}\n\n", &mut |event| {
-                events.push(event);
-                ControlFlow::Continue(())
-            })
-            .unwrap()
-            .is_continue());
-        decoder.finish().unwrap();
-        assert_eq!(events, vec![SseEvent::Json(json!({}))]);
-    }
-
-    #[test]
     fn frame_and_stream_limits_fail_before_dispatch_or_growth() {
         let mut decoder = Decoder {
             frame_bytes: MAX_FRAME_BYTES,
-            bounded: true,
             ..Default::default()
         };
         let error = decoder
@@ -237,7 +166,6 @@ mod tests {
 
         let mut decoder = Decoder {
             total_bytes: super::super::provider::MAX_RESPONSE_BYTES,
-            bounded: true,
             ..Default::default()
         };
         assert!(decoder
@@ -247,7 +175,6 @@ mod tests {
 
         let mut decoder = Decoder {
             frames: MAX_STREAM_FRAMES,
-            bounded: true,
             ..Default::default()
         };
         assert!(decoder
@@ -258,10 +185,7 @@ mod tests {
     #[test]
     fn many_small_frames_exhaust_total_accumulation_budget() {
         let frame = format!("data: {}\n\n", json!({"text":"x".repeat(64 * 1024)}));
-        let mut decoder = Decoder {
-            bounded: true,
-            ..Default::default()
-        };
+        let mut decoder = Decoder::default();
         let mut dispatched = 0;
         let error = loop {
             match decoder.push(frame.as_bytes(), &mut |_| {
@@ -285,7 +209,6 @@ mod tests {
         for line in ["data: \"abc\"\n", ": keepalive\n"] {
             let mut decoder = Decoder {
                 frame_bytes: MAX_FRAME_BYTES - line.len(),
-                bounded: true,
                 ..Default::default()
             };
             assert!(decoder

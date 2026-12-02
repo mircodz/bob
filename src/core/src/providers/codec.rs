@@ -41,7 +41,7 @@ pub(crate) fn copilot_opaque(signature: &str) -> Option<&str> {
     signature.strip_prefix(COPILOT_SIGNATURE)
 }
 
-/// Parse-error sentinel recognized by the agent loop before tool execution.
+/// Malformed streamed arguments keep their raw text and parse error under this key.
 pub const TOOL_ARGS_PARSE_ERROR_KEY: &str = "__bob_tool_args_parse_error__";
 
 pub(crate) fn complete_tool_input(
@@ -77,7 +77,7 @@ pub(crate) fn complete_tool_input(
 }
 
 /// Empty arguments become `{}`; malformed JSON retains its raw text and error
-/// in a sentinel for the agent loop.
+/// under [`TOOL_ARGS_PARSE_ERROR_KEY`].
 pub fn parse_tool_input(raw: &str) -> Value {
     if raw.is_empty() {
         return serde_json::json!({});
@@ -91,20 +91,6 @@ pub fn parse_tool_input(raw: &str) -> Value {
             }
         }),
     }
-}
-
-pub fn tool_input_parse_error(input: &Value) -> Option<String> {
-    let obj = input.as_object()?;
-    if obj.len() != 1 {
-        return None;
-    }
-    let err = obj.get(TOOL_ARGS_PARSE_ERROR_KEY)?;
-    let raw = err.get("raw").and_then(Value::as_str).unwrap_or("");
-    let msg = err.get("error").and_then(Value::as_str).unwrap_or("");
-    Some(format!(
-        "tool arguments were not valid JSON ({msg}); the streamed arguments \
-         arrived as: {raw:?}. Re-issue the call with well-formed JSON arguments."
-    ))
 }
 
 #[cfg(test)]
@@ -127,18 +113,16 @@ mod tests {
 
     #[test]
     fn parse_tool_input_distinguishes_empty_valid_and_broken() {
-        let empty = parse_tool_input("");
-        assert_eq!(empty, json!({}));
-        assert!(tool_input_parse_error(&empty).is_none());
-
-        let ok = parse_tool_input(r#"{"shape":"map_reduce","items":["a"]}"#);
-        assert_eq!(ok, json!({"shape":"map_reduce","items":["a"]}));
-        assert!(tool_input_parse_error(&ok).is_none());
-
+        assert_eq!(parse_tool_input(""), json!({}));
+        assert_eq!(
+            parse_tool_input(r#"{"shape":"map_reduce","items":["a"]}"#),
+            json!({"shape":"map_reduce","items":["a"]})
+        );
         let broken = parse_tool_input(r#"{"shape":"map_re"#);
-        let explain = tool_input_parse_error(&broken).expect("should be tagged as a parse error");
-        assert!(explain.contains("not valid JSON"));
-        assert!(explain.contains("shape"));
+        assert_eq!(
+            broken[TOOL_ARGS_PARSE_ERROR_KEY]["raw"],
+            r#"{"shape":"map_re"#
+        );
     }
 
     #[test]
@@ -220,7 +204,7 @@ mod tests {
     }
 
     #[test]
-    fn malformed_arguments_preserve_raw_evidence_and_do_not_tag_ordinary_values() {
+    fn malformed_arguments_preserve_raw_evidence() {
         for raw in [" ", "{\"path\":\"日本語", "{} trailing"] {
             let parsed = parse_tool_input(raw);
             assert_eq!(parsed.as_object().unwrap().len(), 1);
@@ -229,17 +213,6 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .is_empty());
-            assert!(tool_input_parse_error(&parsed)
-                .unwrap()
-                .contains("Re-issue the call"));
-        }
-        for value in [
-            json!(null),
-            json!([]),
-            json!({"path":"a.rs"}),
-            json!({"__bob_tool_args_parse_error__":{"raw":"{","error":"bad"},"path":"a.rs"}),
-        ] {
-            assert!(tool_input_parse_error(&value).is_none(), "{value}");
         }
     }
 }
