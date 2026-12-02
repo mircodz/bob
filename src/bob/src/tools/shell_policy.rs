@@ -17,12 +17,8 @@ fn request(invocation: &Invocation, bound: &Bound) -> Result<PermissionRequest> 
     };
     Ok(PermissionRequest {
         tool: invocation.name.clone(),
-        input: invocation.input.clone(),
         cwd: invocation.workspace.clone(),
         bash,
-        preview: None,
-        agent: None,
-        read_only: false,
     })
 }
 

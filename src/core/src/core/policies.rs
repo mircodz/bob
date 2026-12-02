@@ -6,87 +6,10 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-// Subagent tool calls remain individually gated; launching grants no permissions.
-const READ_ONLY: &[&str] = &[
-    "read_file",
-    "list_dir",
-    "glob",
-    "grep",
-    "todo_write",
-    "memory",
-    "task",
-    "workflow",
-    "explore",
-    "spawn_agent",
-    "send_message",
-    "stop_agent",
-    "list_agents",
-    "lsp",
-    "web_fetch",
-    "web_search",
-    "job_status",
-    "job_output",
-    // Workflow output is in-memory only.
-    "structured_output",
-    // Interaction tools handle their own consent or only change modes.
-    "ask_user",
-    "enter_plan",
-    "exit_plan",
-];
-
-pub fn allow_read_only() -> Rule {
-    Arc::new(|req: &PermissionRequest| {
-        if READ_ONLY.contains(&req.tool.as_str()) {
-            Some(Decision::Allow)
-        } else {
-            None
-        }
-    })
-}
-
-/// Listing code actions is read-only; applying them still requires permission.
-pub fn allow_code_action_list() -> Rule {
-    Arc::new(|req: &PermissionRequest| {
-        if req.tool == "code_action" && req.input.get("apply").is_none() {
-            Some(Decision::Allow)
-        } else {
-            None
-        }
-    })
-}
-
-const PATH_TOOLS: &[(&str, &str)] = &[
-    ("read_file", "path"),
-    ("write_file", "path"),
-    ("edit_file", "path"),
-    ("multi_edit", "path"),
-    ("list_dir", "path"),
-    ("glob", "path"),
-    ("grep", "path"),
-    ("lsp", "filePath"),
-    ("rename_symbol", "filePath"),
-    ("code_action", "filePath"),
-];
-
-/// Require fresh approval for paths outside the canonical workspace.
+/// Require fresh approval for shell arguments outside the canonical workspace.
 /// This is a preflight policy check, not a filesystem sandbox.
 pub fn flag_out_of_workspace_paths() -> Rule {
     Arc::new(|req: &PermissionRequest| {
-        if let Some((_, key)) = PATH_TOOLS.iter().find(|(t, _)| *t == req.tool) {
-            let path = req.input.get(*key).and_then(|v| v.as_str()).unwrap_or(".");
-            let escapes = if req.tool == "glob" {
-                req.input
-                    .get("pattern")
-                    .and_then(|v| v.as_str())
-                    .is_none_or(|pattern| glob_escapes_workspace(&req.cwd, path, pattern))
-            } else {
-                path_escapes_workspace(&req.cwd, path)
-            };
-            if escapes {
-                return Some(Decision::RequireApproval);
-            }
-            return None;
-        }
         // Path escapes require approval even for allowlisted commands.
         if req.tool == "bash" {
             if let Some(bash) = req.bash.as_ref() {
@@ -141,36 +64,6 @@ pub fn path_escapes_workspace(cwd: &str, path: &str) -> bool {
         Ok(resolved) => !resolved.starts_with(root),
         Err(_) => true,
     }
-}
-
-/// Validate the effective glob root without traversing wildcard matches.
-pub fn glob_escapes_workspace(cwd: &str, path: &str, pattern: &str) -> bool {
-    if path_escapes_workspace(cwd, path) || pattern.starts_with('~') {
-        return true;
-    }
-    let mut prefix = PathBuf::new();
-    let mut wildcard = false;
-    for component in Path::new(pattern).components() {
-        let dynamic = matches!(component, Component::Normal(name)
-            if name.to_string_lossy().contains(['*', '?', '[', ']']));
-        if dynamic {
-            wildcard = true;
-        }
-        if wildcard {
-            // Parent traversal after a wildcard cannot be bounded by its static root.
-            if matches!(component, Component::ParentDir) {
-                return true;
-            }
-        } else {
-            prefix.push(component.as_os_str());
-        }
-    }
-    let base = match resolve_workspace_path(Path::new(cwd), Path::new(path)) {
-        Ok(base) => base,
-        Err(_) => return true,
-    };
-    let effective = base.join(prefix);
-    path_escapes_workspace(cwd, &effective.to_string_lossy())
 }
 
 /// Require fresh approval for destructive or incompletely analyzed shell input.
@@ -443,28 +336,6 @@ pub fn allow_bash_commands(names: Vec<String>) -> Rule {
     })
 }
 
-pub fn allow_tools(names: Vec<String>) -> Rule {
-    let set: HashSet<String> = names.into_iter().collect();
-    Arc::new(move |req: &PermissionRequest| {
-        if set.contains(&req.tool) {
-            Some(Decision::Allow)
-        } else {
-            None
-        }
-    })
-}
-
-pub fn deny_tools(names: Vec<String>) -> Rule {
-    let set: HashSet<String> = names.into_iter().collect();
-    Arc::new(move |req: &PermissionRequest| {
-        if set.contains(&req.tool) {
-            Some(Decision::Deny)
-        } else {
-            None
-        }
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -472,18 +343,13 @@ mod tests {
     fn req(tool: &str) -> PermissionRequest {
         PermissionRequest {
             tool: tool.to_string(),
-            input: serde_json::Value::Null,
             cwd: ".".to_string(),
             bash: None,
-            preview: None,
-            agent: None,
-            read_only: false,
         }
     }
 
     fn bash_req(raw: &str) -> PermissionRequest {
         PermissionRequest {
-            input: serde_json::json!({ "command": raw }),
             bash: Some(crate::core::permissions::parse_bash(raw)),
             ..req("bash")
         }
@@ -564,23 +430,6 @@ mod tests {
         assert!(request.bash.as_ref().unwrap().analyzable);
         assert_eq!(rule(&request), None);
         assert_eq!(rule(&bash_req("git log")), Some(Decision::Allow));
-    }
-
-    #[test]
-    fn read_only_allowlist_distinguishes_coordination_from_mutating_tools() {
-        let rule = allow_read_only();
-        for (tool, expected) in [
-            ("spawn_agent", Some(Decision::Allow)),
-            ("send_message", Some(Decision::Allow)),
-            ("list_agents", Some(Decision::Allow)),
-            ("task", Some(Decision::Allow)),
-            ("structured_output", Some(Decision::Allow)),
-            ("write_file", None),
-            ("edit_file", None),
-            ("bash", None),
-        ] {
-            assert_eq!(rule(&req(tool)), expected, "{tool}");
-        }
     }
 
     #[test]
@@ -735,31 +584,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn code_action_listing_is_allowed_but_application_and_unrelated_tools_abstain() {
-        let rule = allow_code_action_list();
-        let mut request = req("code_action");
-        request.input = serde_json::json!({"filePath": "src/main.rs", "line": 1, "character": 1});
-        assert_eq!(rule(&request), Some(Decision::Allow));
-        request.input["apply"] = serde_json::json!("Extract function");
-        assert_eq!(rule(&request), None);
-        request.tool = "rename_symbol".into();
-        request.input = serde_json::json!({});
-        assert_eq!(rule(&request), None);
-    }
-
-    #[test]
-    fn configured_tool_rules_match_exact_names_and_abstain_otherwise() {
-        let allow = allow_tools(vec!["edit_file".into()]);
-        let deny = deny_tools(vec!["edit_file".into()]);
-        assert_eq!(allow(&req("edit_file")), Some(Decision::Allow));
-        assert_eq!(deny(&req("edit_file")), Some(Decision::Deny));
-        for tool in ["", "edit", "edit_file_extra", "mcp_edit_file", "EDIT_FILE"] {
-            assert_eq!(allow(&req(tool)), None, "{tool}");
-            assert_eq!(deny(&req(tool)), None, "{tool}");
-        }
-    }
-
     mod paths {
         use super::super::*;
         use crate::test_support::TestDir;
@@ -790,7 +614,6 @@ mod tests {
 
         fn bash_req_cwd(raw: &str, cwd: &str) -> PermissionRequest {
             PermissionRequest {
-                input: serde_json::json!({ "command": raw }),
                 cwd: cwd.to_string(),
                 bash: Some(crate::core::permissions::parse_bash(raw)),
                 ..req("bash")
@@ -846,51 +669,6 @@ mod tests {
         }
 
         #[test]
-        fn glob_checks_effective_root_and_parent_traversal() {
-            let fixture = Fixture::new();
-            let cwd = fixture.cwd();
-            for pattern in ["../outside/*", "*/../../outside/*", "**/../file"] {
-                assert!(glob_escapes_workspace(&cwd, ".", pattern), "{pattern}");
-            }
-            let outside = fixture.0.join("outside").join("*");
-            assert!(glob_escapes_workspace(
-                &cwd,
-                ".",
-                &outside.to_string_lossy()
-            ));
-            assert!(glob_escapes_workspace(&cwd, "../outside", "*.rs"));
-            assert!(!glob_escapes_workspace(&cwd, ".", "src/**/*.rs"));
-            assert!(!glob_escapes_workspace(
-                &cwd,
-                ".",
-                &fixture
-                    .workspace()
-                    .join("**")
-                    .join("*.rs")
-                    .to_string_lossy()
-            ));
-            let mut request = req("glob");
-            request.cwd = cwd;
-            for pattern in ["../outside/*", outside.to_str().unwrap()] {
-                request.input = serde_json::json!({"pattern": pattern});
-                assert_eq!(
-                    flag_out_of_workspace_paths()(&request),
-                    Some(Decision::RequireApproval)
-                );
-            }
-        }
-
-        #[cfg(unix)]
-        #[test]
-        fn glob_static_prefix_resolves_symlinks() {
-            let fixture = Fixture::new();
-            std::os::unix::fs::symlink(fixture.0.join("outside"), fixture.workspace().join("link"))
-                .unwrap();
-            assert!(glob_escapes_workspace(&fixture.cwd(), ".", "link/*.rs"));
-            assert!(glob_escapes_workspace(&fixture.cwd(), "link", "*.rs"));
-        }
-
-        #[test]
         fn workspace_escape_detection() {
             let fixture = Fixture::new();
             let cwd = fixture.cwd();
@@ -909,100 +687,6 @@ mod tests {
                 &format!("{cwd}/missing-root"),
                 "file"
             ));
-        }
-
-        #[test]
-        fn out_of_workspace_file_tool_prompts_but_in_workspace_abstains() {
-            let fixture = Fixture::new();
-            let rule = flag_out_of_workspace_paths();
-            for (tool, path, expected) in [
-                (
-                    "read_file",
-                    "../outside/file",
-                    Some(Decision::RequireApproval),
-                ),
-                (
-                    "write_file",
-                    "../outside/new-file",
-                    Some(Decision::RequireApproval),
-                ),
-                ("read_file", "src/main.rs", None),
-            ] {
-                let request = PermissionRequest {
-                    input: serde_json::json!({ "path": path }),
-                    cwd: fixture.cwd(),
-                    ..req(tool)
-                };
-                assert_eq!(rule(&request), expected, "{tool}: {path}");
-            }
-            assert_eq!(rule(&req("todo_write")), None);
-        }
-
-        #[test]
-        fn path_policy_covers_file_and_language_tools_without_touching_targets() {
-            let fixture = Fixture::new();
-            let rule = flag_out_of_workspace_paths();
-            for (tool, key) in [
-                ("read_file", "path"),
-                ("write_file", "path"),
-                ("edit_file", "path"),
-                ("multi_edit", "path"),
-                ("list_dir", "path"),
-                ("grep", "path"),
-                ("lsp", "filePath"),
-                ("rename_symbol", "filePath"),
-                ("code_action", "filePath"),
-            ] {
-                for (path, expected) in [
-                    ("new/inside", None),
-                    ("../outside/new", Some(Decision::RequireApproval)),
-                ] {
-                    let mut request = req(tool);
-                    request.cwd = fixture.cwd();
-                    request.input = serde_json::json!({});
-                    request.input[key] = serde_json::json!(path);
-                    assert_eq!(rule(&request), expected, "{tool}: {path}");
-                }
-            }
-            assert!(!fixture.workspace().join("new").exists());
-            assert!(!fixture.0.join("outside/new").exists());
-            assert_eq!(
-                std::fs::read_to_string(fixture.0.join("outside/file")).unwrap(),
-                "fixture"
-            );
-        }
-
-        #[test]
-        fn glob_policy_requires_a_pattern_and_bounds_it_relative_to_the_search_path() {
-            let fixture = Fixture::new();
-            let rule = flag_out_of_workspace_paths();
-            for (input, expected) in [
-                (serde_json::json!({}), Some(Decision::RequireApproval)),
-                (
-                    serde_json::json!({"pattern": 42}),
-                    Some(Decision::RequireApproval),
-                ),
-                (
-                    serde_json::json!({"path": ".", "pattern": "src/*.rs"}),
-                    None,
-                ),
-                (
-                    serde_json::json!({"path": "nested", "pattern": "../*.rs"}),
-                    None,
-                ),
-                (
-                    serde_json::json!({"path": "nested", "pattern": "../../outside/*"}),
-                    Some(Decision::RequireApproval),
-                ),
-            ] {
-                let request = PermissionRequest {
-                    input,
-                    cwd: fixture.cwd(),
-                    ..req("glob")
-                };
-                assert_eq!(rule(&request), expected, "{}", request.input);
-            }
-            assert!(!fixture.workspace().join("nested").exists());
         }
 
         #[test]
