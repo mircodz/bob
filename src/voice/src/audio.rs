@@ -5,7 +5,7 @@
 
 use anyhow::{anyhow, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{FromSample, Sample, SampleFormat, SizedSample, Stream};
+use cpal::{FromSample, SampleFormat, SizedSample, Stream};
 use crossbeam_channel::{Receiver, Sender};
 
 /// Target sample rate expected by the STT models.
@@ -115,63 +115,6 @@ impl Resampler {
         }
         out
     }
-}
-
-/// Minimal WAV reader (16-bit PCM): downmix to mono, resample to 16 kHz.
-/// Enough for the offline path and tests; not a general audio decoder.
-pub fn read_wav_16k_mono(path: &std::path::Path) -> Result<Vec<f32>> {
-    let bytes = std::fs::read(path)?;
-    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        anyhow::bail!("not a RIFF/WAVE file: {}", path.display());
-    }
-    let mut pos = 12;
-    let mut channels = 1u16;
-    let mut sample_rate = 16_000u32;
-    let mut bits = 16u16;
-    let mut data: &[u8] = &[];
-    while pos + 8 <= bytes.len() {
-        let id = &bytes[pos..pos + 4];
-        let size = u32::from_le_bytes([
-            bytes[pos + 4],
-            bytes[pos + 5],
-            bytes[pos + 6],
-            bytes[pos + 7],
-        ]) as usize;
-        let body_start = pos + 8;
-        let body_end = (body_start + size).min(bytes.len());
-        match id {
-            b"fmt " if size >= 16 => {
-                channels = u16::from_le_bytes([bytes[body_start + 2], bytes[body_start + 3]]);
-                sample_rate = u32::from_le_bytes([
-                    bytes[body_start + 4],
-                    bytes[body_start + 5],
-                    bytes[body_start + 6],
-                    bytes[body_start + 7],
-                ]);
-                bits = u16::from_le_bytes([bytes[body_start + 14], bytes[body_start + 15]]);
-            }
-            b"data" => data = &bytes[body_start..body_end],
-            _ => {}
-        }
-        pos = body_end + (size & 1); // chunks are word-aligned
-    }
-    if bits != 16 {
-        anyhow::bail!("only 16-bit PCM WAV supported (got {bits}-bit)");
-    }
-    let ch = channels.max(1) as usize;
-    let mono: Vec<f32> = data
-        .chunks_exact(2 * ch)
-        .map(|frame| {
-            frame
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|sample| f32::from_sample(i16::from_le_bytes(*sample)))
-                .sum::<f32>()
-                / ch as f32
-        })
-        .collect();
-    Ok(Resampler::new(sample_rate).push(&mono))
 }
 
 #[cfg(test)]

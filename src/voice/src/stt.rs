@@ -1,9 +1,8 @@
 //! Speech-to-text abstraction.
 //!
-//! The rest of the app depends only on the [`Transcriber`] trait. The scaffold
-//! ships a [`MockTranscriber`] so the full pipeline runs with no model files.
-//! A real implementation (`SherpaTranscriber`, Parakeet/Whisper via sherpa-onnx)
-//! lives behind the `sherpa` feature flag.
+//! The rest of the crate depends only on the [`Transcriber`] trait. Whisper
+//! (`WhisperTranscriber`) lives behind the `whisper` feature; without a model,
+//! [`MockTranscriber`] lets the pipeline run with no model files.
 
 use anyhow::Result;
 
@@ -16,14 +15,12 @@ pub struct Transcription {
 
 /// Streaming speech-to-text engine.
 ///
-/// Feed mono 16 kHz f32 samples; drain interim/final results. Implementations
-/// are expected to be `Send` so audio and STT can live on separate threads.
+/// Feed mono 16 kHz f32 samples, then collect results at the end of the
+/// utterance. Implementations are expected to be `Send` so audio and STT can
+/// live on separate threads.
 pub trait Transcriber: Send {
     /// Push a chunk of audio samples (mono, 16 kHz, f32 in [-1, 1]).
     fn accept_audio(&mut self, samples: &[f32]) -> Result<()>;
-
-    /// Pull any results ready since the last call.
-    fn poll(&mut self) -> Result<Vec<Transcription>>;
 
     /// Signal end-of-utterance (hotkey released / VAD endpoint). Flushes a final.
     fn finish(&mut self) -> Result<Vec<Transcription>>;
@@ -46,71 +43,23 @@ pub trait Transcriber: Send {
     }
 }
 
-/// A fake transcriber that emits deterministic partials then a final, driven by
-/// how much audio it has "heard". Lets the whole pipeline + UI run model-free.
-pub struct MockTranscriber {
-    samples_seen: usize,
-    last_emitted: usize,
-    words: Vec<&'static str>,
-    idx: usize,
-}
-
-impl Default for MockTranscriber {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl MockTranscriber {
-    pub fn new() -> Self {
-        Self {
-            samples_seen: 0,
-            last_emitted: 0,
-            words: vec!["hello", "this", "is", "a", "local", "dictation", "test"],
-            idx: 0,
-        }
-    }
-
-    fn current_text(&self) -> String {
-        self.words[..self.idx.min(self.words.len())].join(" ")
-    }
-}
+/// A fake transcriber that returns a fixed sentence, so the pipeline runs
+/// without model files.
+pub struct MockTranscriber;
 
 impl Transcriber for MockTranscriber {
-    fn accept_audio(&mut self, samples: &[f32]) -> Result<()> {
-        self.samples_seen += samples.len();
+    fn accept_audio(&mut self, _samples: &[f32]) -> Result<()> {
         Ok(())
     }
 
-    fn poll(&mut self) -> Result<Vec<Transcription>> {
-        // Emit one more word roughly every ~0.4s of 16 kHz audio.
-        const STEP: usize = 6400;
-        let mut out = Vec::new();
-        while self.samples_seen - self.last_emitted >= STEP && self.idx < self.words.len() {
-            self.last_emitted += STEP;
-            self.idx += 1;
-            out.push(Transcription {
-                text: self.current_text(),
-                is_final: false,
-            });
-        }
-        Ok(out)
-    }
-
     fn finish(&mut self) -> Result<Vec<Transcription>> {
-        self.idx = self.words.len();
-        let text = self.current_text();
         Ok(vec![Transcription {
-            text,
+            text: "hello this is a local dictation test".into(),
             is_final: true,
         }])
     }
 
-    fn reset(&mut self) {
-        self.samples_seen = 0;
-        self.last_emitted = 0;
-        self.idx = 0;
-    }
+    fn reset(&mut self) {}
 
     // The mock has nothing to warm up; skip the dummy decode.
     fn warmup(&mut self) -> Result<()> {
@@ -157,11 +106,6 @@ impl Transcriber for WhisperTranscriber {
     fn accept_audio(&mut self, samples: &[f32]) -> Result<()> {
         self.buffer.extend_from_slice(samples);
         Ok(())
-    }
-
-    // Whisper decodes the whole utterance at once; no interim results.
-    fn poll(&mut self) -> Result<Vec<Transcription>> {
-        Ok(Vec::new())
     }
 
     fn finish(&mut self) -> Result<Vec<Transcription>> {

@@ -15,7 +15,8 @@
 //!     .language("en")
 //!     .build()?;
 //!
-//! let text = voice.transcribe_wav("clip.wav")?;
+//! let samples: Vec<f32> = Vec::new(); // mono 16 kHz audio
+//! let text = voice.transcribe(&samples)?;
 //! println!("{text}");
 //! # Ok::<(), anyhow::Error>(())
 //! ```
@@ -32,7 +33,7 @@
 //! session.start();                        // begin capturing (mic opens)
 //! // … user speaks …
 //! session.stop();                         // transcribe the utterance
-//! for event in session.events() {
+//! for event in session.receiver().iter() {
 //!     if let Event::Final { text } = event {
 //!         println!("{text}");
 //!         break;
@@ -49,7 +50,5 @@ pub mod state;
 pub mod stt;
 
 pub use api::{Voice, VoiceBuilder};
-pub use cleanup::{Cleanup, NoCleanup, RuleBasedCleanup};
 pub use session::Session;
 pub use state::{DictationState, Event};
-pub use stt::{Transcriber, Transcription};

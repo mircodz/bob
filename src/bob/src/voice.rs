@@ -301,7 +301,6 @@ impl Recorder {
                         bob_voice::Event::Error { message } => {
                             Update::Error(format!("voice: {message}"))
                         }
-                        bob_voice::Event::Partial { .. } => continue,
                     };
                     if !send(update) {
                         return;

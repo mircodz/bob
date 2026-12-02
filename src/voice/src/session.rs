@@ -30,7 +30,7 @@ enum Command {
 }
 
 /// A running dictation session. Drive it with [`start`](Session::start) /
-/// [`stop`](Session::stop); read results from [`events`](Session::events).
+/// [`stop`](Session::stop); read results from [`receiver`](Session::receiver).
 pub struct Session {
     events_rx: Receiver<Event>,
     cmd_tx: mpsc::Sender<Command>,
@@ -73,12 +73,7 @@ impl Session {
         let _ = self.cmd_tx.send(Command::Cancel);
     }
 
-    /// The event stream. Iterating blocks until the session is dropped.
-    pub fn events(&self) -> impl Iterator<Item = Event> + '_ {
-        self.events_rx.iter()
-    }
-
-    /// Non-blocking receiver, if you want to poll instead of iterate.
+    /// The event stream; iterate it to block, or poll with `try_recv`.
     pub fn receiver(&self) -> &Receiver<Event> {
         &self.events_rx
     }
