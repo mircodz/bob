@@ -37,6 +37,9 @@ mod scheduling;
 mod shell_handoff_tests;
 #[path = "runtime_titles.rs"]
 mod title_runtime;
+#[cfg(test)]
+#[path = "runtime_unwind_tests.rs"]
+mod unwind_tests;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RuntimeOptions {

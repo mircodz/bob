@@ -1,6 +1,10 @@
 pub const COMMANDS: &[(&str, &str)] = &[
     ("/new", "start a fresh session (new conversation)"),
     ("/clear", "clear the conversation context (agent forgets)"),
+    (
+        "/unwind",
+        "remove your last message and what followed; edit it in the composer",
+    ),
     ("/copy", "copy the last message to the clipboard"),
     ("/usage", "show token usage (session + all-time)"),
     ("/context", "show context-window usage"),

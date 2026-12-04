@@ -321,6 +321,12 @@ pub enum Command {
         thread: ThreadId,
         expected_revision: i64,
     },
+    /// Removes the last human message and everything after it from the
+    /// transcript and the working context; the receipt detail carries its text.
+    Unwind {
+        id: CommandId,
+        thread: ThreadId,
+    },
     Steer {
         id: CommandId,
         thread: ThreadId,
@@ -370,6 +376,7 @@ impl Command {
             | Self::UpdateProfile { id, .. }
             | Self::ClearContext { id, .. }
             | Self::Compact { id, .. }
+            | Self::Unwind { id, .. }
             | Self::Steer { id, .. }
             | Self::SetPermissions { id, .. }
             | Self::AnswerQuestion { id, .. }

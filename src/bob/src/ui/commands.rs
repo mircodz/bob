@@ -12,6 +12,7 @@ use std::{path::PathBuf, sync::Arc};
 pub(super) enum Request {
     New,
     Clear,
+    Unwind,
     Copy,
     Usage,
     Context,
@@ -82,6 +83,7 @@ pub(super) fn route(
     let request = match verb {
         "/new" => Request::New,
         "/clear" => Request::Clear,
+        "/unwind" => Request::Unwind,
         "/copy" => Request::Copy,
         "/usage" => Request::Usage,
         "/context" => Request::Context,
@@ -203,6 +205,15 @@ pub(super) async fn execute_with_defaults(
                 thread: thread.id.clone(),
                 expected_epoch: context.epoch,
             }
+        }
+        Request::Unwind => {
+            let receipt = handle
+                .command(Command::Unwind {
+                    id,
+                    thread: thread.id.clone(),
+                })
+                .await?;
+            return Ok(Outcome::Unwound(receipt));
         }
         Request::Compact => {
             let context = handle.context(thread.id.clone()).await?;

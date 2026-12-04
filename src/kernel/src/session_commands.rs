@@ -2,7 +2,7 @@ use crate::contracts::*;
 use crate::model::*;
 use crate::store::*;
 use anyhow::{bail, ensure, Context};
-use rusqlite::{params, Transaction};
+use rusqlite::{params, OptionalExtension, Transaction};
 
 pub(crate) fn invalidate_approvals(
     tx: &Transaction<'_>,
@@ -243,6 +243,51 @@ pub(crate) fn apply(
                 thread.clone(),
                 "compaction queued for a complete tool-exchange boundary".into(),
             ))
+        }
+        Command::Unwind { thread, .. } => {
+            let session = thread_session(tx, thread)?;
+            let root: bool = tx.query_row(
+                "SELECT parent_run IS NULL FROM threads WHERE id=?1",
+                [thread],
+                |r| r.get(0),
+            )?;
+            ensure!(root, "unwind the session root, not an individual agent");
+            let busy: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM runs r JOIN threads t ON t.id=r.thread WHERE t.session=?1 AND r.state IN ('active','interrupted','stopping')) OR EXISTS(SELECT 1 FROM agents a JOIN threads t ON t.id=a.thread WHERE t.session=?1 AND t.held=0 AND a.state='queued') OR EXISTS(SELECT 1 FROM jobs WHERE session=?1 AND state IN ('queued','running','stopping')) OR EXISTS(SELECT 1 FROM operations WHERE thread=?2 AND state NOT IN ('done','failed','cancelled','resolved')) OR EXISTS(SELECT 1 FROM submissions WHERE thread=?2 AND state='queued')",params![session,thread],|r|r.get(0))?;
+            ensure!(
+                !busy,
+                "finish or stop the running turn, agents, jobs and queued input first"
+            );
+            let last: Option<(i64, String, String, String)> = tx.query_row("SELECT e.seq,e.model,s.id,s.text FROM entries e JOIN submissions s ON s.id=e.submission WHERE e.thread=?1 AND e.kind='submission' AND e.model IS NOT NULL AND s.source='human' AND s.state IN ('in_use','settled') ORDER BY e.seq DESC LIMIT 1",[thread],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+            let Some((sequence, model, submission, text)) = last else {
+                bail!("no message to unwind");
+            };
+            // Compaction and /clear rebuild the working context, so earlier
+            // messages can no longer be cut out of it.
+            let cut: Option<i64> = tx
+                .query_row(
+                    "SELECT ordinal FROM working WHERE thread=?1 AND model=?2",
+                    params![thread, model],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(cut) = cut else {
+                bail!("the last message was compacted or cleared; it can no longer be unwound");
+            };
+            tx.execute(
+                "DELETE FROM working WHERE thread=?1 AND ordinal>=?2",
+                params![thread, cut],
+            )?;
+            tx.execute(
+                "UPDATE contexts SET revision=revision+1,compact_pending=0 WHERE thread=?1",
+                [thread],
+            )?;
+            tx.execute("DELETE FROM compactions WHERE thread=?1", [thread])?;
+            tx.execute("UPDATE submissions SET state=CASE WHEN id=?3 THEN 'recalled' ELSE 'cancelled' END WHERE id IN (SELECT submission FROM entries WHERE thread=?1 AND seq>=?2 AND submission IS NOT NULL) AND state IN ('queued','retained','in_use','settled')",params![thread,sequence,submission])?;
+            tx.execute(
+                "DELETE FROM entries WHERE thread=?1 AND seq>=?2",
+                params![thread, sequence],
+            )?;
+            Ok((session, thread.clone(), text))
         }
         Command::Steer { id, thread, text } => {
             ensure!(

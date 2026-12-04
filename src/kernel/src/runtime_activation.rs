@@ -16,6 +16,7 @@ impl Actor {
             | Command::UpdateProfile { thread, .. }
             | Command::ClearContext { thread, .. }
             | Command::Compact { thread, .. }
+            | Command::Unwind { thread, .. }
             | Command::Steer { thread, .. }
             | Command::Background { thread, .. } => thread.clone(),
             Command::RecallSubmission { submission, .. } => ThreadId(db.query_row(

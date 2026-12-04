@@ -44,8 +44,13 @@ pub(crate) fn measured_input(
     thread: &ThreadId,
     estimated: usize,
 ) -> anyhow::Result<Option<u64>> {
+    // The context can shrink after the measurement when /unwind drops a turn.
     Ok(last_measurement(db, thread)?.map(|(measured, previous)| {
-        measured.saturating_add(estimated.saturating_sub(previous) as u64)
+        if estimated >= previous {
+            measured.saturating_add((estimated - previous) as u64)
+        } else {
+            measured.saturating_sub((previous - estimated) as u64)
+        }
     }))
 }
 

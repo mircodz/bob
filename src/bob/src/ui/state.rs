@@ -641,6 +641,29 @@ impl Pane {
         self.metadata_key = None;
         self.metadata_epoch += 1;
     }
+    /// Drops the loaded transcript so the next refresh reads it from scratch;
+    /// incremental refreshes only append, so removed entries need this.
+    pub fn reload_transcript(&mut self) {
+        self.view = None;
+        self.rendered = None;
+        self.content_key = None;
+        self.live_rendered = None;
+        self.live_segments = Default::default();
+        self.committed_operations.clear();
+        self.viewport = Default::default();
+        self.before = None;
+        self.pinned_before = None;
+        self.loaded_before = None;
+        self.newer.clear();
+        self.history = history::History::default();
+        self.submissions.clear();
+        self.submission_revision += 1;
+        self.clear_notices();
+        self.inline.invalidate();
+        self.generation += 1;
+        self.force_refresh = true;
+        self.invalidate_metadata();
+    }
     pub fn scroll(&mut self, delta: isize) {
         if delta == 0 {
             return;
@@ -3361,6 +3384,22 @@ impl App {
                                     ));
                                 }
                             }
+                            Outcome::Unwound(receipt) => {
+                                self.sequence_floor = self.sequence_floor.max(receipt.sequence);
+                                pane.reload_transcript();
+                                let now = std::time::Instant::now();
+                                if pane.draft.text.is_empty() {
+                                    pane.draft.insert(&receipt.detail);
+                                    pane.receipt = Some(("Unwound".into(), now));
+                                } else {
+                                    pane.recalled = Some(receipt.detail);
+                                    pane.receipt = Some((
+                                        "Unwound; clear the draft, then Backspace restores the message"
+                                            .into(),
+                                        now,
+                                    ));
+                                }
+                            }
                             Outcome::JobOutput(id, page) => {
                                 if pane.inspection_epoch == inspection_epoch
                                     && self.selected.as_ref() == Some(&thread)
@@ -3592,6 +3631,8 @@ pub(super) enum Outcome {
     Voice(String),
     Picker(commands::Picker),
     Session(Receipt),
+    /// The receipt detail is the unwound message text.
+    Unwound(Receipt),
     Receipt(Receipt),
     PermissionsUpdated(Receipt),
     Artifact(ArtifactId, usize, String),

@@ -2182,3 +2182,28 @@ fn failed_child_reports_stay_in_child_views_without_exposing_internal_ids() {
         .iter()
         .any(|span| span.style.fg == Some(Palette::ERROR()))));
 }
+
+#[test]
+fn unwind_reloads_the_transcript_and_returns_the_message_to_the_composer() {
+    let mut app = app(vec![
+        entry(1, EntryKind::Submission, "fix the parser"),
+        entry(2, EntryKind::Assistant, "Parser fixed."),
+    ]);
+    let unwound = |sequence| Receipt {
+        detail: "fix the parser".into(),
+        ..receipt(sequence)
+    };
+    command_result(&mut app, "/unwind", Ok(Outcome::Unwound(unwound(3_000))));
+    let pane = app.pane().unwrap();
+    assert!(pane.view.is_none());
+    assert!(pane.force_refresh);
+    assert!(pane.before.is_none() && pane.viewport.anchor.is_none());
+    assert_eq!(pane.draft.text, "fix the parser");
+    assert_eq!(app.sequence_floor, 3_000);
+
+    app.draft_mut().insert(" and the lexer");
+    command_result(&mut app, "/unwind", Ok(Outcome::Unwound(unwound(3_001))));
+    let pane = app.pane().unwrap();
+    assert_eq!(pane.draft.text, "fix the parser and the lexer");
+    assert_eq!(pane.recalled.as_deref(), Some("fix the parser"));
+}
