@@ -233,6 +233,85 @@ fn replacement_uses_nonoverlapping_matches_and_rejects_noops_or_excess_results()
     assert!(replacement("xx", &input("x", &"y".repeat(READ_LIMIT), true)).is_err());
 }
 
+#[test]
+fn replacement_matches_either_line_break_and_keeps_the_files_endings() {
+    let input = |old: &str, new: &str, all| EditInput {
+        path: "unused".into(),
+        old_string: old.into(),
+        new_string: new.into(),
+        replace_all: all,
+    };
+    let crlf = "fn a() {\r\n    one();\r\n}\r\nfn b() {\r\n    one();\r\n}\r\n";
+    assert_eq!(
+        replacement(
+            crlf,
+            &input(
+                "fn a() {\n    one();\n}",
+                "fn a() {\n    two();\n    three();\n}",
+                false
+            )
+        )
+        .unwrap(),
+        "fn a() {\r\n    two();\r\n    three();\r\n}\r\nfn b() {\r\n    one();\r\n}\r\n"
+    );
+    assert!(replacement(crlf, &input("    one();\n}", "    two();\n}", false)).is_err());
+    assert_eq!(
+        replacement(crlf, &input("    one();\n}", "    two();\n}", true)).unwrap(),
+        "fn a() {\r\n    two();\r\n}\r\nfn b() {\r\n    two();\r\n}\r\n"
+    );
+    assert_eq!(
+        replacement("a\r\nb\r\n", &input("a", "x\ny", false)).unwrap(),
+        "x\r\ny\r\nb\r\n"
+    );
+    assert_eq!(
+        replacement("a\nb\nc\n", &input("a\r\nb", "x\r\ny", false)).unwrap(),
+        "x\ny\nc\n"
+    );
+    assert!(replacement("a\r\nb\r\n", &input("a\nb", "a\r\nb", false)).is_err());
+}
+
+#[tokio::test]
+async fn crlf_files_take_lf_edits_and_keep_their_line_endings() {
+    let root = TestDir::new();
+    let tools = executor();
+    let thread = ThreadId::new();
+    fs::write(root.file("win.txt"), "first\r\nsecond\r\nthird\r\n").unwrap();
+    invoke(
+        &tools,
+        &root,
+        &thread,
+        "read_file",
+        json!({"path":"win.txt"}),
+    )
+    .await;
+    let edited = invoke(
+        &tools,
+        &root,
+        &thread,
+        "edit_file",
+        json!({"path":"win.txt","old_string":"first\nsecond","new_string":"one\ntwo\nthree"}),
+    )
+    .await;
+    assert!(!edited.is_error, "{}", edited.text);
+    assert_eq!(
+        fs::read_to_string(root.file("win.txt")).unwrap(),
+        "one\r\ntwo\r\nthree\r\nthird\r\n"
+    );
+    let written = invoke(
+        &tools,
+        &root,
+        &thread,
+        "write_file",
+        json!({"path":"win.txt","content":"replaced\nfile\n"}),
+    )
+    .await;
+    assert!(!written.is_error, "{}", written.text);
+    assert_eq!(
+        fs::read_to_string(root.file("win.txt")).unwrap(),
+        "replaced\r\nfile\r\n"
+    );
+}
+
 #[tokio::test]
 async fn write_creation_never_overwrites_racing_creator() {
     let root = TestDir::new();

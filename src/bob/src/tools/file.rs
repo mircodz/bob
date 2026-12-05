@@ -1,41 +1,99 @@
 use super::*;
+use std::ops::Range;
+
+/// The line break a file mostly uses; `None` when it has none or as many LF as CRLF.
+pub(super) fn line_ending(text: &str) -> Option<&'static str> {
+    let crlf = text.matches("\r\n").count();
+    let lf = text.matches('\n').count() - crlf;
+    match crlf.cmp(&lf) {
+        std::cmp::Ordering::Greater => Some("\r\n"),
+        std::cmp::Ordering::Less => Some("\n"),
+        std::cmp::Ordering::Equal => None,
+    }
+}
+
+/// Rewrites the line breaks of model-written text to the file's own, so an
+/// edit never leaves a CRLF file with LF lines (or the reverse).
+pub(super) fn with_line_ending(text: &str, ending: Option<&str>) -> String {
+    match ending {
+        Some(ending) if text.contains('\n') => text.replace("\r\n", "\n").replace('\n', ending),
+        _ => text.to_owned(),
+    }
+}
+
+/// Matches of `needle` where each line break may be LF or CRLF in either string,
+/// as byte ranges of `text`.
+fn line_break_matches(text: &str, needle: &str) -> Vec<Range<usize>> {
+    let needle = needle.replace("\r\n", "\n");
+    // Positions in the normalized text where a CRLF lost its CR.
+    let mut collapsed = Vec::new();
+    let mut normalized = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(index) = rest.find("\r\n") {
+        normalized.push_str(&rest[..index]);
+        collapsed.push(normalized.len());
+        normalized.push('\n');
+        rest = &rest[index + 2..];
+    }
+    normalized.push_str(rest);
+    let original = |index: usize| index + collapsed.partition_point(|&at| at < index);
+    normalized
+        .match_indices(&needle)
+        .map(|(start, found)| original(start)..original(start + found.len()))
+        .collect()
+}
+
 pub(super) fn replacement(text: &str, input: &EditInput) -> Result<String> {
     ensure!(!input.old_string.is_empty(), "old_string must not be empty");
     ensure!(
         input.old_string.len() <= READ_LIMIT && input.new_string.len() <= READ_LIMIT,
         "edit strings exceed the {READ_LIMIT}-byte limit"
     );
-    let matches = text.matches(&input.old_string).count();
     ensure!(
         input.old_string != input.new_string,
         "old_string and new_string are identical"
     );
-    ensure!(matches > 0, "old_string not found");
-    ensure!(matches == 1 || input.replace_all, "old_string must match exactly once; found {matches} matches; add context or set replace_all");
-    let replaced = if input.replace_all { matches } else { 1 };
-    let size = text
-        .len()
-        .checked_sub(replaced * input.old_string.len())
-        .and_then(|size| {
-            input
-                .new_string
+    let mut matches: Vec<Range<usize>> = text
+        .match_indices(&input.old_string)
+        .map(|(start, found)| start..start + found.len())
+        .collect();
+    if matches.is_empty() && input.old_string.contains('\n') {
+        matches = line_break_matches(text, &input.old_string);
+    }
+    ensure!(!matches.is_empty(), "old_string not found");
+    ensure!(
+        matches.len() == 1 || input.replace_all,
+        "old_string must match exactly once; found {} matches; add context or set replace_all",
+        matches.len()
+    );
+    if !input.replace_all {
+        matches.truncate(1);
+    }
+    let new_string = with_line_ending(&input.new_string, line_ending(text));
+    let removed: usize = matches.iter().map(|range| range.len()).sum();
+    let size = (text.len() - removed)
+        .checked_add(
+            new_string
                 .len()
-                .checked_mul(replaced)
-                .and_then(|added| size.checked_add(added))
-        })
+                .checked_mul(matches.len())
+                .context("replacement size overflow")?,
+        )
         .context("replacement size overflow")?;
     ensure!(
         size <= READ_LIMIT,
         "replacement exceeds the {READ_LIMIT}-byte limit"
     );
-    let result = if input.replace_all {
-        text.replace(&input.old_string, &input.new_string)
-    } else {
-        text.replacen(&input.old_string, &input.new_string, 1)
-    };
+    let mut result = String::with_capacity(size);
+    let mut copied = 0;
+    for range in matches {
+        result.push_str(&text[copied..range.start]);
+        result.push_str(&new_string);
+        copied = range.end;
+    }
+    result.push_str(&text[copied..]);
     ensure!(
-        result.len() <= READ_LIMIT,
-        "replacement exceeds the {READ_LIMIT}-byte limit"
+        result != text,
+        "old_string and new_string differ only in line endings, which follow the file"
     );
     Ok(result)
 }

@@ -227,6 +227,7 @@ fn parse(name: &str, input: Value) -> Result<Search> {
                 .case_insensitive(input.ignore_case)
                 .multi_line(input.multiline)
                 .dot_matches_new_line(input.multiline)
+                .crlf(true)
                 .size_limit(1024 * 1024)
                 .dfa_size_limit(1024 * 1024)
                 .build()?;
@@ -1797,6 +1798,24 @@ mod tests {
                 .entries
                 .len(),
             4
+        );
+    }
+
+    #[test]
+    fn multiline_anchors_treat_crlf_as_a_line_break() {
+        let fixture = Fixture::new();
+        fixture.write("file", "before\r\nSTART\r\nend\r\nafter\r\n");
+        let report = fixture.search(
+            "grep",
+            json!({"pattern":"^START$\\s+^end$", "multiline":true}),
+        );
+        assert_eq!(
+            report
+                .entries
+                .iter()
+                .map(|e| e.line.unwrap())
+                .collect::<Vec<_>>(),
+            [2, 3]
         );
     }
 

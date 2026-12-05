@@ -34,11 +34,12 @@ pub(super) fn mutation_result(text: &str, invocation: &Invocation) -> Result<Str
         }
         "write_file" => {
             let input: create::CreateInput = serde_json::from_value(invocation.input.clone())?;
+            let content = with_line_ending(&input.content, line_ending(text));
             ensure!(
-                input.content.len() <= READ_LIMIT,
+                content.len() <= READ_LIMIT,
                 "content exceeds the {READ_LIMIT}-byte limit"
             );
-            Ok(input.content)
+            Ok(content)
         }
         _ => bail!("not a file mutation"),
     }
