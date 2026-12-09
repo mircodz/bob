@@ -923,6 +923,75 @@ fn transient_failures_keep_retrying_for_minutes_with_capped_backoff() {
     assert_eq!(delays, [10, 20, 40, 60, 60, 60, 60, 60]);
 }
 
+/// /diagnose reads its evidence from durable state; the queries must hold on the real schema.
+#[test]
+fn diagnosis_counts_failures_and_ranks_slow_and_failing_tools() {
+    let (_dir, store, root, _) = fixture();
+    let run = insert_run(&store, &root.thread);
+    let slow = insert_tool(
+        &store,
+        &root.thread,
+        &run,
+        "bash",
+        json!({"command":"cargo test\nsecond line"}),
+    );
+    let failed = insert_tool(&store, &root.thread, &run, "edit_file", json!({}));
+    let unknown = insert_tool(&store, &root.thread, &run, "edit_file", json!({}));
+    for (operation, state, took) in [
+        (&slow, "done", 190_000),
+        (&failed, "failed", 5),
+        (&unknown, "unknown", 7),
+    ] {
+        store
+            .db
+            .execute(
+                "UPDATE operations SET started_at=1000,finished_at=1000+?2 WHERE id=?1",
+                params![operation, took],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE operations SET state=?2 WHERE id=?1",
+                params![operation, state],
+            )
+            .unwrap();
+    }
+    let model = OperationId::new();
+    store
+        .db
+        .execute(
+            "INSERT INTO operations(id,run,thread,name,kind,input,state,started_at,first_output_at,finished_at) VALUES(?1,?2,?3,'model','model','{}','done',0,2500,9000)",
+            params![model, run, root.thread],
+        )
+        .unwrap();
+    entry(
+        &store.db,
+        &root.thread,
+        "recovery",
+        "Model request interrupted · retrying in 10s\nprovider stream failed",
+        EntryData::default(),
+    )
+    .unwrap();
+    let diagnosis = crate::sessions::diagnosis(&store.db, &root.session).unwrap();
+    assert_eq!(diagnosis.threads, 1);
+    assert_eq!(diagnosis.unknown_operations, 1);
+    assert_eq!(diagnosis.model_requests, 1);
+    assert_eq!(diagnosis.retries, 1);
+    assert_eq!(diagnosis.tool_calls, 3);
+    assert_eq!(diagnosis.first_output_ms, [2500]);
+    assert_eq!(diagnosis.request_ms, [9000]);
+    assert_eq!(
+        diagnosis.slow_tools[0],
+        ("bash".into(), "cargo test".into(), 190_000)
+    );
+    assert_eq!(diagnosis.failing_tools, [("edit_file".into(), 2)]);
+    assert_eq!(
+        diagnosis.last_problem.as_deref(),
+        Some("Model request interrupted · retrying in 10s\nprovider stream failed")
+    );
+}
+
 /// Session 6baf8401: after Esc the thread stayed held and every new message sat in the queue.
 #[tokio::test]
 async fn a_new_message_after_stop_starts_a_new_turn() {

@@ -25,7 +25,7 @@ DROP TRIGGER IF EXISTS operation_fence;
 DROP TRIGGER IF EXISTS operation_started;
 DROP TRIGGER IF EXISTS operation_finished;
 DROP TRIGGER IF EXISTS entry_created;
-CREATE TRIGGER operation_fence AFTER INSERT ON operations BEGIN UPDATE operations SET epoch=(SELECT epoch FROM contexts WHERE thread=NEW.thread),profile_revision=(SELECT profile_revision FROM threads WHERE id=NEW.thread),created_at=CAST(unixepoch('subsec')*1000 AS INTEGER),started_at=CASE WHEN NEW.state='started' THEN CAST(unixepoch('subsec')*1000 AS INTEGER) END WHERE id=NEW.id; END;
+CREATE TRIGGER operation_fence AFTER INSERT ON operations BEGIN UPDATE operations SET epoch=(SELECT epoch FROM contexts WHERE thread=NEW.thread),profile_revision=(SELECT profile_revision FROM threads WHERE id=NEW.thread),created_at=COALESCE(NEW.created_at,CAST(unixepoch('subsec')*1000 AS INTEGER)),started_at=CASE WHEN NEW.state='started' AND NEW.started_at IS NULL THEN CAST(unixepoch('subsec')*1000 AS INTEGER) ELSE NEW.started_at END WHERE id=NEW.id; END;
 CREATE TRIGGER operation_started AFTER UPDATE OF state ON operations WHEN NEW.state='started' AND OLD.state!='started' BEGIN UPDATE operations SET started_at=CAST(unixepoch('subsec')*1000 AS INTEGER) WHERE id=NEW.id; END;
 CREATE TRIGGER operation_finished AFTER UPDATE OF state ON operations WHEN OLD.finished_at IS NULL AND NEW.state IN ('done','failed','cancelled','unknown','interrupted','waiting') BEGIN UPDATE operations SET finished_at=CAST(unixepoch('subsec')*1000 AS INTEGER) WHERE id=NEW.id; END;
 CREATE TRIGGER entry_created AFTER INSERT ON entries BEGIN UPDATE entries SET created_at=CAST(unixepoch('subsec')*1000 AS INTEGER) WHERE seq=NEW.seq; END;

@@ -47,6 +47,7 @@ mod commands;
 mod completion;
 mod composer;
 mod control_render;
+mod diagnose;
 mod exploration;
 mod inline;
 #[cfg(test)]

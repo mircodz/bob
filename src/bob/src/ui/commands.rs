@@ -16,6 +16,7 @@ pub(super) enum Request {
     Copy,
     Usage,
     Context,
+    Diagnose,
     Compact,
     Model(Option<String>),
     Models,
@@ -87,6 +88,7 @@ pub(super) fn route(
         "/copy" => Request::Copy,
         "/usage" => Request::Usage,
         "/context" => Request::Context,
+        "/diagnose" => Request::Diagnose,
         "/compact" => Request::Compact,
         "/model" => Request::Model((!arg.is_empty()).then(|| arg.to_owned())),
         "/models" if arg.is_empty() => Request::Models,
@@ -233,6 +235,58 @@ pub(super) async fn execute_with_defaults(
             let all = handle.usage_all().await?;
             let text = [("Session", session), ("All-time", all)].into_iter().map(|(label, usage)| format!("{label} usage · {} requests ({} compaction)\n{} input · {} output · {} cache read · {} cache write tokens", usage.requests, usage.compaction_requests, usage.usage.input_tokens, usage.usage.output_tokens, usage.usage.cache_read_input_tokens, usage.usage.cache_creation_input_tokens)).collect::<Vec<_>>().join("\n\n");
             return Ok(Outcome::Notice(text));
+        }
+        Request::Diagnose => {
+            let diagnosis = handle.diagnose(thread.session.clone()).await?;
+            let context = handle.context(thread.id.clone()).await.ok();
+            let mut integrations = Vec::new();
+            if let Some(services) = &services {
+                for status in services.mcp_statuses() {
+                    let failed = !matches!(status.state, bob::services::McpState::Ready);
+                    integrations.push(super::diagnose::Integration {
+                        line: format!(
+                            "MCP       {} · {:?} · {} tools",
+                            status.name, status.state, status.tools
+                        ),
+                        problem: failed.then(|| {
+                            format!(
+                                "MCP server {} is {:?}{}; /mcp shows details.",
+                                status.name,
+                                status.state,
+                                status
+                                    .message
+                                    .as_deref()
+                                    .map(|message| format!(": {message}"))
+                                    .unwrap_or_default()
+                            )
+                        }),
+                    });
+                }
+                for (name, health) in services.lsp_statuses() {
+                    integrations.push(super::diagnose::Integration {
+                        line: format!("LSP       {name} · {health:?}"),
+                        problem: match &health {
+                            bob_core::lsp::Health::Failed(error) => {
+                                Some(format!("Language server {name} failed: {error}"))
+                            }
+                            _ => None,
+                        },
+                    });
+                }
+            }
+            return Ok(Outcome::Notice(super::diagnose::report(
+                &diagnosis,
+                context
+                    .as_ref()
+                    .map_or("unknown", |context| context.profile.model.as_str()),
+                context.as_ref().map(|context| {
+                    (
+                        context.budget.estimated_input_tokens,
+                        context.budget.context_window,
+                    )
+                }),
+                &integrations,
+            )));
         }
         Request::Model(model) => {
             let Some(model) = model else {

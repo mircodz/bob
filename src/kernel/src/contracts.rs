@@ -177,6 +177,29 @@ pub struct UsageSnapshot {
     pub compaction_requests: u64,
     pub usage: Usage,
 }
+/// Health evidence for one session, read from durable state for /diagnose.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Diagnosis {
+    pub threads: u64,
+    pub held_threads: u64,
+    pub unknown_operations: u64,
+    pub pending_approvals: u64,
+    pub model_requests: u64,
+    pub failed_model_requests: u64,
+    pub retries: u64,
+    pub tool_calls: u64,
+    /// Milliseconds to first streamed output and to completion over the latest timed
+    /// requests, as sorted samples.
+    pub first_output_ms: Vec<u64>,
+    pub request_ms: Vec<u64>,
+    /// The slowest tool calls: name, a short detail and milliseconds.
+    pub slow_tools: Vec<(String, String, u64)>,
+    /// Tools with failed or unknown outcomes, most frequent first.
+    pub failing_tools: Vec<(String, u64)>,
+    pub last_problem: Option<String>,
+    pub database: Option<String>,
+    pub database_bytes: u64,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HumanQuestion {
     pub operation: OperationId,

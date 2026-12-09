@@ -2,7 +2,7 @@ use crate::contracts::*;
 use crate::model::*;
 use crate::store::*;
 use anyhow::ensure;
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::path::Path;
 
 pub struct SessionCatalog {
@@ -214,6 +214,87 @@ pub(crate) fn usage(db: &Connection, session: Option<&SessionId>) -> anyhow::Res
         snapshot.usage.cache_read_input_tokens += extra.usage.cache_read_input_tokens;
     }
     Ok(snapshot)
+}
+
+pub(crate) fn diagnosis(db: &Connection, session: &SessionId) -> anyhow::Result<Diagnosis> {
+    let mut diagnosis = Diagnosis::default();
+    (diagnosis.threads, diagnosis.held_threads) = db.query_row(
+        "SELECT COUNT(*),COALESCE(SUM(held),0) FROM threads WHERE session=?1",
+        [session],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    (
+        diagnosis.unknown_operations,
+        diagnosis.pending_approvals,
+        diagnosis.model_requests,
+        diagnosis.failed_model_requests,
+        diagnosis.tool_calls,
+    ) = db.query_row(
+        "SELECT COALESCE(SUM(o.state='unknown'),0),COALESCE(SUM(o.state='approval'),0),
+            COALESCE(SUM(o.kind='model' AND o.name='model'),0),
+            COALESCE(SUM(o.kind='model' AND o.name='model' AND o.state IN ('failed','interrupted')),0),
+            COALESCE(SUM(o.kind='tool'),0)
+         FROM operations o JOIN threads t ON t.id=o.thread WHERE t.session=?1",
+        [session],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
+    diagnosis.retries = db.query_row(
+        "SELECT COUNT(*) FROM entries e JOIN threads t ON t.id=e.thread WHERE t.session=?1 AND e.kind='recovery' AND e.text LIKE 'Model request interrupted%'",
+        [session],
+        |r| r.get(0),
+    )?;
+    let mut stmt = db.prepare(
+        "SELECT o.first_output_at-o.started_at,o.finished_at-o.started_at FROM operations o JOIN threads t ON t.id=o.thread
+         WHERE t.session=?1 AND o.kind='model' AND o.name='model' AND o.state='done' AND o.started_at IS NOT NULL AND o.finished_at IS NOT NULL
+         ORDER BY o.started_at DESC LIMIT 500",
+    )?;
+    for row in stmt.query_map([session], |r| {
+        Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, i64>(1)?))
+    })? {
+        let (first, total) = row?;
+        if let Some(first) = first {
+            diagnosis.first_output_ms.push(first.max(0) as u64);
+        }
+        diagnosis.request_ms.push(total.max(0) as u64);
+    }
+    diagnosis.first_output_ms.sort_unstable();
+    diagnosis.request_ms.sort_unstable();
+    let mut stmt = db.prepare(
+        "SELECT o.name,COALESCE(json_extract(o.input,'$.description'),json_extract(o.input,'$.command'),json_extract(o.input,'$.path'),json_extract(o.input,'$.url'),json_extract(o.input,'$.pattern'),''),o.finished_at-o.started_at AS took
+         FROM operations o JOIN threads t ON t.id=o.thread
+         WHERE t.session=?1 AND o.kind='tool' AND o.started_at IS NOT NULL AND o.finished_at IS NOT NULL
+         ORDER BY took DESC LIMIT 5",
+    )?;
+    for row in stmt.query_map([session], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    })? {
+        let (name, detail, took) = row?;
+        let detail = detail.lines().next().unwrap_or_default();
+        let detail: String = detail.chars().take(60).collect();
+        diagnosis
+            .slow_tools
+            .push((name, detail, took.max(0) as u64));
+    }
+    let mut stmt = db.prepare(
+        "SELECT o.name,COUNT(*) FROM operations o JOIN threads t ON t.id=o.thread
+         WHERE t.session=?1 AND o.kind='tool' AND o.state IN ('failed','unknown')
+         GROUP BY o.name ORDER BY 2 DESC LIMIT 5",
+    )?;
+    for row in stmt.query_map([session], |r| Ok((r.get(0)?, r.get(1)?)))? {
+        diagnosis.failing_tools.push(row?);
+    }
+    diagnosis.last_problem = db
+        .query_row(
+            "SELECT e.text FROM entries e JOIN threads t ON t.id=e.thread WHERE t.session=?1 AND e.kind='recovery' ORDER BY e.seq DESC LIMIT 1",
+            [session],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(diagnosis)
 }
 
 pub(crate) fn thread_details(

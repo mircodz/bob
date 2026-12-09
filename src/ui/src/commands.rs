@@ -8,6 +8,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/copy", "copy the last message to the clipboard"),
     ("/usage", "show token usage (session + all-time)"),
     ("/context", "show context-window usage"),
+    (
+        "/diagnose",
+        "check this session for problems and likely causes",
+    ),
     ("/compact", "summarize & free up context now"),
     (
         "/yolo",

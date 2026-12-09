@@ -125,6 +125,7 @@ enum Input {
         Option<SessionId>,
         oneshot::Sender<anyhow::Result<UsageSnapshot>>,
     ),
+    Diagnosis(SessionId, oneshot::Sender<anyhow::Result<Diagnosis>>),
     ThreadDetails(
         SessionId,
         oneshot::Sender<anyhow::Result<Vec<ThreadDetails>>>,
@@ -409,6 +410,11 @@ impl Handle {
         self.tx.send(Input::Usage(None, tx)).await?;
         rx.await?
     }
+    pub async fn diagnose(&self, session: SessionId) -> anyhow::Result<Diagnosis> {
+        let (tx, rx) = oneshot::channel();
+        self.tx.send(Input::Diagnosis(session, tx)).await?;
+        rx.await?
+    }
     pub async fn thread_details(&self, session: SessionId) -> anyhow::Result<Vec<ThreadDetails>> {
         let (tx, rx) = oneshot::channel();
         self.tx.send(Input::ThreadDetails(session, tx)).await?;
@@ -528,6 +534,22 @@ impl Actor {
             .find(|entry| entry.model.id == model)
             .map(|entry| entry.capabilities.clone())
             .unwrap_or_default()
+    }
+    fn diagnosis(&self, session: &SessionId) -> anyhow::Result<Diagnosis> {
+        let mut diagnosis = crate::sessions::diagnosis(&self.store.db, session)?;
+        if let Some(path) = &self.store.path {
+            diagnosis.database = Some(path.display().to_string());
+            diagnosis.database_bytes = ["", "-wal"]
+                .iter()
+                .filter_map(|suffix| {
+                    let mut name = path.clone().into_os_string();
+                    name.push(suffix);
+                    std::fs::metadata(name).ok()
+                })
+                .map(|metadata| metadata.len())
+                .sum();
+        }
+        Ok(diagnosis)
     }
     #[cfg(test)]
     fn new_owned(mut store: Store, executor: Arc<dyn Executor>) -> anyhow::Result<Self> {
@@ -656,6 +678,7 @@ impl Actor {
                     Some(Input::Session(id,reply))=>{let _=reply.send(crate::sessions::session(&self.store.db,&id));}
                     Some(Input::Context(thread,reply))=>{let _=reply.send(self.context_snapshot(&thread));}
                     Some(Input::Usage(id,reply))=>{let _=reply.send(crate::sessions::usage(&self.store.db,id.as_ref()));}
+                    Some(Input::Diagnosis(session,reply))=>{let _=reply.send(self.diagnosis(&session));}
                     Some(Input::ThreadDetails(id,reply))=>{let _=reply.send(crate::sessions::thread_details(&self.store.db,&id));}
                     Some(Input::Controls(thread,reply))=>{let _=reply.send(crate::controls::snapshot(&self.store.db,&thread));}
                     Some(Input::Shutdown(reply))=>{
