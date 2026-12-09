@@ -504,3 +504,19 @@ fn numbered_pages_are_bounded_and_diff_previews_keep_newline_evidence() {
     assert!(page.visible.last().unwrap().end < text.len());
     assert!(presentation::diff_preview("old", "new\n", 2048).contains("No newline at end of file"));
 }
+
+/// Two edits 500 lines apart showed every line between them as removed and re-added.
+#[test]
+fn distant_edits_get_separate_diff_hunks() {
+    let before: String = (0..1000).map(|i| format!("line {i}\n")).collect();
+    let after = before
+        .replace("line 100\n", "changed 100\n")
+        .replace("line 600\n", "changed 600\n");
+    let preview = presentation::diff_preview(&before, &after, 256 * 1024);
+    assert_eq!(
+        preview,
+        "+2 -2\n\
+         @@ -98,7 +98,7 @@\n line 97\n line 98\n line 99\n-line 100\n+changed 100\n line 101\n line 102\n line 103\n\
+         @@ -598,7 +598,7 @@\n line 597\n line 598\n line 599\n-line 600\n+changed 600\n line 601\n line 602\n line 603\n"
+    );
+}

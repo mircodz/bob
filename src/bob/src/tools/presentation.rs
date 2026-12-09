@@ -31,59 +31,50 @@ pub(super) fn repository_result(report: &repository::SearchReport) -> Option<Str
 }
 
 pub(super) fn diff_preview(before: &str, after: &str, limit: usize) -> String {
-    let old: Vec<_> = before.split_inclusive('\n').collect();
-    let new: Vec<_> = after.split_inclusive('\n').collect();
-    let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
-    let suffix = old[prefix..]
-        .iter()
-        .rev()
-        .zip(new[prefix..].iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    let removed = old.len() - prefix - suffix;
-    let added = new.len() - prefix - suffix;
+    let diff = similar::TextDiff::configure()
+        .timeout(std::time::Duration::from_millis(500))
+        .diff_lines(before, after);
+    let (mut added, mut removed) = (0, 0);
+    for op in diff.ops() {
+        if op.tag() != similar::DiffTag::Equal {
+            removed += op.old_range().len();
+            added += op.new_range().len();
+        }
+    }
     if removed == 0 && added == 0 {
         return "No content changes.".into();
     }
-    let start = prefix.saturating_sub(3);
-    let old_end = (old.len() - suffix + 3).min(old.len());
-    let new_end = (new.len() - suffix + 3).min(new.len());
-    let mut out = format!(
-        "+{added} -{removed}\n@@ -{},{} +{},{} @@\n",
-        start + 1,
-        old_end - start,
-        start + 1,
-        new_end - start
-    );
-    for (marker, line) in old[start..prefix]
-        .iter()
-        .map(|line| (' ', line))
-        .chain(
-            old[prefix..old.len() - suffix]
-                .iter()
-                .map(|line| ('-', line)),
-        )
-        .chain(
-            new[prefix..new.len() - suffix]
-                .iter()
-                .map(|line| ('+', line)),
-        )
-        .chain(
-            new[new.len() - suffix..new_end]
-                .iter()
-                .map(|line| (' ', line)),
-        )
-    {
-        if out.len() + line.len() + 2 > limit {
-            out.push_str(
-                "... [diff preview truncated; exact contents retained in prepared action]\n",
-            );
-            return out;
-        }
-        out.push(marker);
-        out.push_str(line);
-        if !line.ends_with('\n') {
-            out.push_str("\n\\ No newline at end of file\n");
+    let mut out = format!("+{added} -{removed}\n");
+    for group in diff.grouped_ops(3) {
+        let (Some(first), Some(last)) = (group.first(), group.last()) else {
+            continue;
+        };
+        let old = first.old_range().start..last.old_range().end;
+        let new = first.new_range().start..last.new_range().end;
+        out.push_str(&format!(
+            "@@ -{},{} +{},{} @@\n",
+            old.start + 1,
+            old.len(),
+            new.start + 1,
+            new.len()
+        ));
+        for change in group.iter().flat_map(|op| diff.iter_changes(op)) {
+            let line = change.value();
+            if out.len() + line.len() + 2 > limit {
+                out.push_str(
+                    "... [diff preview truncated; exact contents retained in prepared action]\n",
+                );
+                return out;
+            }
+            out.push(match change.tag() {
+                similar::ChangeTag::Equal => ' ',
+                similar::ChangeTag::Delete => '-',
+                similar::ChangeTag::Insert => '+',
+            });
+            out.push_str(line);
+            if change.missing_newline() {
+                out.push_str("\n\\ No newline at end of file\n");
+            }
         }
     }
     out
