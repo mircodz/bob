@@ -10,7 +10,26 @@ use std::fs::{File, OpenOptions};
 use std::path::Path;
 
 pub(crate) const APPLICATION: i64 = 0x424f4232;
-pub(crate) const SCHEMA: i64 = 10;
+pub(crate) const SCHEMA: i64 = 11;
+/// Schema 11 records when each operation was created, started, first streamed output and
+/// finished, and when each transcript entry was written (milliseconds since the epoch).
+const TIMING_COLUMNS: [(&str, &str); 5] = [
+    ("operations", "created_at"),
+    ("operations", "started_at"),
+    ("operations", "first_output_at"),
+    ("operations", "finished_at"),
+    ("entries", "created_at"),
+];
+const TIMING_SQL: &str = "
+DROP TRIGGER IF EXISTS operation_fence;
+DROP TRIGGER IF EXISTS operation_started;
+DROP TRIGGER IF EXISTS operation_finished;
+DROP TRIGGER IF EXISTS entry_created;
+CREATE TRIGGER operation_fence AFTER INSERT ON operations BEGIN UPDATE operations SET epoch=(SELECT epoch FROM contexts WHERE thread=NEW.thread),profile_revision=(SELECT profile_revision FROM threads WHERE id=NEW.thread),created_at=CAST(unixepoch('subsec')*1000 AS INTEGER),started_at=CASE WHEN NEW.state='started' THEN CAST(unixepoch('subsec')*1000 AS INTEGER) END WHERE id=NEW.id; END;
+CREATE TRIGGER operation_started AFTER UPDATE OF state ON operations WHEN NEW.state='started' AND OLD.state!='started' BEGIN UPDATE operations SET started_at=CAST(unixepoch('subsec')*1000 AS INTEGER) WHERE id=NEW.id; END;
+CREATE TRIGGER operation_finished AFTER UPDATE OF state ON operations WHEN OLD.finished_at IS NULL AND NEW.state IN ('done','failed','cancelled','unknown','interrupted','waiting') BEGIN UPDATE operations SET finished_at=CAST(unixepoch('subsec')*1000 AS INTEGER) WHERE id=NEW.id; END;
+CREATE TRIGGER entry_created AFTER INSERT ON entries BEGIN UPDATE entries SET created_at=CAST(unixepoch('subsec')*1000 AS INTEGER) WHERE seq=NEW.seq; END;
+";
 const CHUNK: usize = 64 * 1024;
 pub(crate) const PAGE_SQL: &str = "SELECT e.seq,e.kind,e.text,e.result,e.operation,
     CASE WHEN o.kind='tool' THEN o.id END,o.name,o.state,
@@ -374,7 +393,7 @@ impl Store {
         if application == APPLICATION {
             let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
             ensure!(
-                matches!(version, 8 | 9 | SCHEMA),
+                matches!(version, 8..=SCHEMA),
                 "unsupported bob session database version {version}"
             );
         }
@@ -441,9 +460,24 @@ impl Store {
             if version == 8 {
                 tx.execute_batch(crate::titles::SCHEMA)?;
             }
-            tx.execute_batch(crate::ownership::SCHEMA_SQL)?;
-            tx.execute_batch(crate::effect_claims::SCHEMA_SQL)?;
-            tx.execute_batch(crate::visible_text::SCHEMA_SQL)?;
+            if version < 10 {
+                tx.execute_batch(crate::ownership::SCHEMA_SQL)?;
+                tx.execute_batch(crate::effect_claims::SCHEMA_SQL)?;
+                tx.execute_batch(crate::visible_text::SCHEMA_SQL)?;
+            }
+            for (table, column) in TIMING_COLUMNS {
+                let present: bool = tx.query_row(
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name=?1)"
+                    ),
+                    [column],
+                    |r| r.get(0),
+                )?;
+                if !present {
+                    tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} INTEGER"))?;
+                }
+            }
+            tx.execute_batch(TIMING_SQL)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
         }

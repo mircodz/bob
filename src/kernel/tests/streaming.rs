@@ -301,6 +301,51 @@ async fn preview_is_transient_and_final_completion_is_authoritative() {
     bounded(handle.shutdown()).await.unwrap();
 }
 
+/// /stats and /diagnose read these: each step of a model request is stamped durably.
+#[tokio::test]
+async fn model_requests_record_when_they_started_streamed_and_finished() {
+    let dir = TempDir::new();
+    let (executor, mut requests) = ExecutorFixture::new();
+    let handle = bounded(Runtime::open(&dir.db(), executor)).await.unwrap();
+    let mut live = handle.subscribe();
+    let root = create(&handle, &dir.0).await;
+    submit(&handle, &root.thread).await;
+    let attempt = next(&mut requests).await;
+    let start = live_until(&mut live, |s| !s.attempts.is_empty()).await;
+    let operation = start.attempts[0].operation.clone();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    attempt
+        .progress
+        .emit(ModelUpdate::Text("first words".into()))
+        .await
+        .unwrap();
+    live_until(&mut live, |s| !s.attempts[0].text.is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    attempt.finish.send(Ok(answer("done"))).unwrap();
+    settled(&mut live, &operation).await;
+    let (created, started, first, finished): (i64, i64, i64, i64) =
+        Connection::open_with_flags(dir.db(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap()
+            .query_row(
+                "SELECT created_at,started_at,first_output_at,finished_at FROM operations WHERE kind='model' AND name='model'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+    assert!(
+        created <= started && started < first && first < finished,
+        "created {created}, started {started}, first output {first}, finished {finished}"
+    );
+    assert_eq!(
+        scalar(
+            &dir.db(),
+            "SELECT COUNT(*) FROM entries WHERE created_at IS NULL"
+        ),
+        0
+    );
+    bounded(handle.shutdown()).await.unwrap();
+}
+
 #[tokio::test]
 async fn stop_rejects_late_progress_and_resume_gets_a_new_operation() {
     let dir = TempDir::new();

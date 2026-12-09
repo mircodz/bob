@@ -197,6 +197,7 @@ struct ActiveAttempt {
     accepting: watch::Sender<bool>,
     truncated: Arc<AtomicBool>,
     bytes: usize,
+    first_output: Option<i64>,
 }
 
 impl ActiveAttempt {
@@ -214,6 +215,16 @@ impl ActiveAttempt {
             let Ok(update) = self.rx.try_recv() else {
                 break;
             };
+            if self.first_output.is_none()
+                && !matches!(update, ModelUpdate::Activity(ModelActivity::Waiting))
+            {
+                self.first_output = Some(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as i64,
+                );
+            }
             let draft = Arc::make_mut(&mut self.draft);
             let available = PREVIEW_BYTES - self.bytes;
             match update {
@@ -344,6 +355,7 @@ impl LiveProjection {
                 accepting,
                 truncated: truncated.clone(),
                 bytes: 0,
+                first_output: None,
             },
         );
         self.dirty = true;
@@ -375,6 +387,13 @@ impl LiveProjection {
             .collect::<Vec<_>>()
             .join("\n\n");
         (!text.is_empty()).then_some(text)
+    }
+
+    /// When the attempt first streamed anything, in milliseconds since the epoch.
+    pub(crate) fn first_output(&mut self, operation: &OperationId) -> Option<i64> {
+        let attempt = self.active.get_mut(operation)?;
+        self.dirty |= attempt.drain();
+        attempt.first_output
     }
 
     pub(crate) fn stop(&mut self, operation: &OperationId) {

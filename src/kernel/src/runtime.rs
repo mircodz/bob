@@ -1666,11 +1666,22 @@ impl Actor {
             Err(_) if kind == "model" && name == "model" => self.live.reasoning(opid),
             _ => None,
         };
+        let first_output = if kind == "model" {
+            self.live.first_output(opid)
+        } else {
+            None
+        };
         let tx = self
             .store
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         crate::jobs::clear_foreground(&tx, opid)?;
+        if first_output.is_some() {
+            tx.execute(
+                "UPDATE operations SET first_output_at=?1 WHERE id=?2",
+                params![first_output, opid],
+            )?;
+        }
         match result {
             Ok(Output::Context(system)) => {
                 tx.execute(

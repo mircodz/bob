@@ -15,7 +15,7 @@ impl SessionCatalog {
         let application: i64 = db.query_row("PRAGMA application_id", [], |r| r.get(0))?;
         let schema: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         ensure!(
-            application == APPLICATION && matches!(schema, 8 | 9 | SCHEMA),
+            application == APPLICATION && matches!(schema, 8..=SCHEMA),
             "unsupported kernel database format; preserved without modification"
         );
         Ok(Self {
