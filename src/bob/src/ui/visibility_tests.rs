@@ -208,7 +208,7 @@ fn instruction_errors_approvals_and_uncertain_outcomes_remain_visible() {
         )]);
         for root in [true, false] {
             assert!(
-                screen(&pane, root).contains("project_instructions"),
+                screen(&pane, root).contains("Instructions"),
                 "{state:?}/{root}"
             );
         }
@@ -221,7 +221,7 @@ fn instruction_errors_approvals_and_uncertain_outcomes_remain_visible() {
     );
     assert!(!hidden_tool(&error));
     for root in [true, false] {
-        assert!(screen(&pane(vec![error.clone()]), root).contains("project_instructions"));
+        assert!(screen(&pane(vec![error.clone()]), root).contains("Instructions"));
     }
 }
 
@@ -294,13 +294,13 @@ fn hidden_instruction_loading_neither_counts_nor_splits_exploration_groups() {
     for root in [true, false] {
         let shown = screen(&pane(entries.clone()), root);
         assert!(shown.contains("Explored"));
-        assert!(!shown.contains("project_instructions"));
+        assert!(!shown.contains("Instructions"));
     }
     entries[1].kind = EntryKind::ToolError;
     entries[1].tool.as_mut().unwrap().state = OperationState::Failed;
     assert!(exploration::groups(&entries).is_empty());
     for root in [true, false] {
-        assert!(screen(&pane(entries.clone()), root).contains("project_instructions"));
+        assert!(screen(&pane(entries.clone()), root).contains("Instructions"));
     }
 }
 

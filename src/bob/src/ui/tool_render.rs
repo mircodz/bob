@@ -48,6 +48,20 @@ pub(super) fn display(name: &str, input: &Value) -> (String, String) {
         ),
         "write_file" | "create_file" => ("Write", arg(input, "path")),
         "edit_file" | "multi_edit" => ("Edit", arg(input, "path")),
+        "project_instructions" => ("Instructions", arg(input, "path")),
+        "lsp" => {
+            let target = match arg(input, "filePath") {
+                "" => arg(input, "query"),
+                path => path,
+            };
+            let operation = arg(input, "operation").replace('_', " ");
+            return (
+                "LSP".into(),
+                format!("{operation} {target}").trim().to_owned(),
+            );
+        }
+        "rename_symbol" => ("Rename symbol", arg(input, "filePath")),
+        "code_action" => ("Code action", arg(input, "filePath")),
         "list_dir" => ("List", arg(input, "path")),
         "glob" => ("Glob", arg(input, "pattern")),
         "grep" => ("Grep", arg(input, "pattern")),

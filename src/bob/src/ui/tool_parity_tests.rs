@@ -378,6 +378,44 @@ fn send_message_aliases_match_kernel_precedence_without_mutating_source() {
         tool_render::display("send_message", &json!({"to":"", "thread_id":"ignored"})),
         ("Message to".into(), "".into())
     );
+    for (name, input, title) in [
+        (
+            "create_file",
+            json!({"path":"src/new.rs"}),
+            ("Write", "src/new.rs"),
+        ),
+        (
+            "project_instructions",
+            json!({"path":"src"}),
+            ("Instructions", "src"),
+        ),
+        (
+            "lsp",
+            json!({"operation":"document_symbols","filePath":"src/lib.rs"}),
+            ("LSP", "document symbols src/lib.rs"),
+        ),
+        (
+            "lsp",
+            json!({"operation":"workspace_symbols","query":"Actor"}),
+            ("LSP", "workspace symbols Actor"),
+        ),
+        (
+            "rename_symbol",
+            json!({"filePath":"src/lib.rs","newName":"next"}),
+            ("Rename symbol", "src/lib.rs"),
+        ),
+        (
+            "code_action",
+            json!({"filePath":"src/lib.rs"}),
+            ("Code action", "src/lib.rs"),
+        ),
+    ] {
+        assert_eq!(
+            tool_render::display(name, &input),
+            (title.0.into(), title.1.into()),
+            "{name}"
+        );
+    }
     let (call, output) = entries(
         "send_message",
         json!({"thread_id":"reviewer", "text":"\u{1b}[31mKeep 日本語 safe"}),
