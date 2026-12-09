@@ -759,6 +759,10 @@ impl Actor {
     }
 }
 
+/// Provider outages often outlast a minute; these retries ride out about six minutes before
+/// the turn stops, while truncation and context-overflow retries keep their tighter limit.
+pub(crate) const MAX_TRANSIENT_RETRIES: u32 = 8;
+
 pub(super) fn retry_model(
     tx: &rusqlite::Transaction<'_>,
     operation: &OperationId,
@@ -811,7 +815,12 @@ pub(super) fn retry_model(
         }
         return Ok(retry);
     }
-    if retries >= 3 || (failure == ModelFailureKind::Fatal && !truncated) {
+    let limit = if failure == ModelFailureKind::Transient && !truncated {
+        MAX_TRANSIENT_RETRIES
+    } else {
+        3
+    };
+    if retries >= limit || (failure == ModelFailureKind::Fatal && !truncated) {
         return Ok(false);
     }
     let thread = ThreadId(thread);
@@ -850,7 +859,7 @@ pub(super) fn retry_model(
             .unwrap_or_default()
             .as_millis()
             .min(i64::MAX as u128) as i64;
-        retry_at = now + 10_000 * (1_i64 << retries);
+        retry_at = now + 10_000 * (1_i64 << retries.min(3)).min(6);
     }
     tx.execute(
         "UPDATE runs SET retry_count=retry_count+1,retry_at=?1 WHERE id=?2",

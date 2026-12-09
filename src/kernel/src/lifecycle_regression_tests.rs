@@ -889,6 +889,40 @@ async fn read_only_tool_failures_settle_as_failed_and_the_turn_continues() {
     handle.shutdown().await.unwrap();
 }
 
+/// Copilot outages outlasted the old 70 seconds of retries, and each one ended the turn until
+/// the user typed "continue", which then worked.
+#[test]
+fn transient_failures_keep_retrying_for_minutes_with_capped_backoff() {
+    let (_dir, mut store, root, _) = fixture();
+    let run = insert_run(&store, &root.thread);
+    let operation = insert_tool(&store, &root.thread, &run, "model", json!({}));
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+    };
+    let mut delays = Vec::new();
+    loop {
+        let tx = store.db.transaction().unwrap();
+        let before = now();
+        let retried =
+            model_runtime::retry_model(&tx, &operation, ModelFailureKind::Transient, 16_384, false)
+                .unwrap();
+        let retry_at: i64 = tx
+            .query_row("SELECT retry_at FROM runs WHERE id=?1", [&run], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        tx.commit().unwrap();
+        if !retried {
+            break;
+        }
+        delays.push((retry_at - before + 500) / 1000);
+    }
+    assert_eq!(delays, [10, 20, 40, 60, 60, 60, 60, 60]);
+}
+
 /// Session 6baf8401: after Esc the thread stayed held and every new message sat in the queue.
 #[tokio::test]
 async fn a_new_message_after_stop_starts_a_new_turn() {

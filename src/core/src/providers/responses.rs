@@ -498,7 +498,7 @@ impl Provider for ResponsesProvider {
             };
             if !terminal_seen {
                 let message = match sse {
-                    Err(error) => format!("responses stream ended: {error}"),
+                    Err(error) => format!("responses stream ended: {error:#}"),
                     Ok(_) => "responses stream ended without a terminal event".into(),
                 };
                 let _ = tx.send(StreamEvent::Error { message });

@@ -430,7 +430,7 @@ impl Provider for AnthropicProvider {
             };
             if !stopped {
                 let message = match sse {
-                    Err(error) => format!("anthropic stream ended: {error}"),
+                    Err(error) => format!("anthropic stream ended: {error:#}"),
                     Ok(_) => "anthropic stream ended without message_stop".into(),
                 };
                 let _ = tx.send(StreamEvent::Error { message });

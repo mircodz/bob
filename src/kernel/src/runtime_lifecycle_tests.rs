@@ -613,7 +613,7 @@ fn failed_completion(failure: Failure) -> anyhow::Result<Completion> {
 
 fn seed_exhaustion(store: &Store, failure: Failure) {
     if matches!(failure, Failure::Exhausted) {
-        store.db.execute_batch("CREATE TRIGGER exhausted_retry_fixture AFTER INSERT ON runs BEGIN UPDATE runs SET retry_count=3 WHERE id=NEW.id; END;").unwrap();
+        store.db.execute_batch(&format!("CREATE TRIGGER exhausted_retry_fixture AFTER INSERT ON runs BEGIN UPDATE runs SET retry_count={} WHERE id=NEW.id; END;", model_runtime::MAX_TRANSIENT_RETRIES)).unwrap();
     }
 }
 

@@ -437,7 +437,7 @@ impl Provider for OpenAiProvider {
             }
             if let Err(e) = sse {
                 let _ = tx.send(StreamEvent::Error {
-                    message: format!("{label} stream ended: {e}"),
+                    message: format!("{label} stream ended: {e:#}"),
                 });
                 return;
             }
