@@ -60,7 +60,7 @@ impl Actor {
             revision,
         }))
     }
-    fn independent_read(&self, name: &str) -> bool {
+    pub(super) fn independent_read(&self, name: &str) -> bool {
         if crate::policy::internal_capabilities(name).is_some() {
             return false;
         }

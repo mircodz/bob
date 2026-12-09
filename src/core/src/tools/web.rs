@@ -126,8 +126,17 @@ impl WebClient {
             .get("content-type")
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.contains("html"));
-        let bytes = read_bounded_body(response).await?;
-        Ok(decode_web_response(request, &bytes, html))
+        let (bytes, truncated) = read_bounded_body(response).await?;
+        let mut response = decode_web_response(request, &bytes, html);
+        if truncated {
+            let note = format!(
+                "\n…[page cut off after the first {} MiB]",
+                MAX_WEB_BODY_BYTES >> 20
+            );
+            response.text.push_str(&note);
+            response.preview.push_str(&note);
+        }
+        Ok(response)
     }
 }
 
@@ -164,26 +173,22 @@ fn decode_web_response(request: &WebRequest, bytes: &[u8], html: bool) -> WebRes
     WebResponse { text, preview }
 }
 
-async fn read_bounded_body(mut response: reqwest::Response) -> anyhow::Result<Vec<u8>> {
-    anyhow::ensure!(
-        response
-            .content_length()
-            .is_none_or(|size| size <= MAX_WEB_BODY_BYTES as u64),
-        "web response exceeds {MAX_WEB_BODY_BYTES} bytes"
-    );
+/// Reads at most `MAX_WEB_BODY_BYTES`; the flag says whether the page went on past that.
+async fn read_bounded_body(mut response: reqwest::Response) -> anyhow::Result<(Vec<u8>, bool)> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response
         .chunk()
         .await
         .map_err(|error| anyhow::anyhow!("web response failed: {}", error.without_url()))?
     {
-        anyhow::ensure!(
-            bytes.len().saturating_add(chunk.len()) <= MAX_WEB_BODY_BYTES,
-            "web response exceeds {MAX_WEB_BODY_BYTES} bytes"
-        );
+        let room = MAX_WEB_BODY_BYTES - bytes.len();
+        if chunk.len() > room {
+            bytes.extend_from_slice(&chunk[..room]);
+            return Ok((bytes, true));
+        }
         bytes.extend_from_slice(&chunk);
     }
-    Ok(bytes)
+    Ok((bytes, false))
 }
 
 struct SearchResult {
@@ -347,17 +352,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn durable_web_body_reader_rejects_oversize_and_can_be_cancelled() {
+    async fn durable_web_body_reader_cuts_off_oversize_and_can_be_cancelled() {
         use crate::test_support::http::response;
         let (body, _release) = response("text/plain", "fixture", false).await;
-        assert_eq!(read_bounded_body(body).await.unwrap(), b"fixture");
+        assert_eq!(
+            read_bounded_body(body).await.unwrap(),
+            (b"fixture".to_vec(), false)
+        );
         let bytes = "x".repeat(MAX_WEB_BODY_BYTES + 1);
         let (body, _release) = response("text/plain", &bytes, false).await;
-        assert!(read_bounded_body(body)
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("exceeds"));
+        let (kept, truncated) = read_bounded_body(body).await.unwrap();
+        assert_eq!(kept.len(), MAX_WEB_BODY_BYTES);
+        assert!(truncated);
         let (body, release) = response("text/plain", "partial", true).await;
         let mut request = Box::pin(read_bounded_body(body));
         assert!(futures::poll!(&mut request).is_pending());

@@ -1660,6 +1660,8 @@ impl Actor {
             |r| r.get(0),
         )?;
         let max_output = self.model_capabilities(&selected_model).max_output_tokens;
+        // A read-only tool that stopped midway changed nothing, so it simply failed.
+        let read_only = kind == "tool" && self.independent_read(&name);
         let reasoning = match &result {
             Err(_) if kind == "model" && name == "model" => self.live.reasoning(opid),
             _ => None,
@@ -1742,6 +1744,10 @@ impl Actor {
                 }
             }
             Ok(Output::Tool(mut result, display)) => {
+                if read_only && result.interrupted {
+                    result.interrupted = false;
+                    result.is_error = true;
+                }
                 if result.text.len() > MAX_ARTIFACT {
                     let suffix="\n[Output exceeded the retention budget; remaining output was omitted. The operation settled; do not blindly repeat mutations.]";
                     let mut end = MAX_ARTIFACT - suffix.len();
@@ -1920,7 +1926,7 @@ impl Actor {
             }
             Err(error) => {
                 let text = format!("{error:#}");
-                let uncertain = kind == "tool" && state == "started";
+                let uncertain = kind == "tool" && state == "started" && !read_only;
                 if kind == "model" && cancelled {
                     tx.execute("UPDATE operations SET state='failed' WHERE id=?1", [opid])?;
                 } else {
@@ -1932,6 +1938,8 @@ impl Actor {
                                 "{}: {text}",
                                 if uncertain {
                                     "Unknown operation outcome"
+                                } else if state == "started" {
+                                    "Read failed; nothing changed"
                                 } else {
                                     "Preparation failed; nothing executed"
                                 }

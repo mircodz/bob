@@ -50,14 +50,24 @@ impl Executor for RegressionExecutor {
     }
 
     fn tools(&self) -> Vec<ToolDescriptor> {
-        vec![ToolDescriptor {
-            spec: ToolSpec {
-                name: "edit_file".into(),
-                description: "Gated fixture mutation".into(),
-                input_schema: json!({"type":"object"}),
+        vec![
+            ToolDescriptor {
+                spec: ToolSpec {
+                    name: "edit_file".into(),
+                    description: "Gated fixture mutation".into(),
+                    input_schema: json!({"type":"object"}),
+                },
+                effect: EffectClass::Write,
             },
-            effect: EffectClass::Write,
-        }]
+            ToolDescriptor {
+                spec: ToolSpec {
+                    name: "grep".into(),
+                    description: "Gated fixture read".into(),
+                    input_schema: json!({"type":"object"}),
+                },
+                effect: EffectClass::Read,
+            },
+        ]
     }
 
     async fn generate(
@@ -815,6 +825,68 @@ async fn uncertain_or_orphaned_effects_of_another_session_do_not_freeze_the_work
         assert_eq!(executor.executed.lock().unwrap().len(), 1, "{stale}");
         handle.shutdown().await.unwrap();
     }
+}
+
+/// Session 2026-12-04: a web fetch over the size cap ended "unknown" and froze the agent,
+/// although a read-only tool cannot leave anything half done.
+#[tokio::test]
+async fn read_only_tool_failures_settle_as_failed_and_the_turn_continues() {
+    let (dir, mut store, root, models) = fixture();
+    allow_writes(&mut store, &root, &models);
+    drop(store);
+    let (executor, mut requests, mut tools) = executor(models);
+    let handle = Runtime::open(&dir.0.join("lab.db"), executor.clone())
+        .await
+        .unwrap();
+    handle
+        .activate_session(root.session.clone(), Vec::new())
+        .await
+        .unwrap();
+    handle
+        .command(human(&root.thread, "read-only-task"))
+        .await
+        .unwrap();
+    requests
+        .next("read-only-task")
+        .await
+        .finish(tool_call("grep", json!({})));
+    let tool = tokio::time::timeout(Duration::from_secs(5), tools.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let interrupted = tool.invocation.operation_id.clone();
+    tool.reply
+        .send(ToolOutcome {
+            text: "fetch cancelled midway".into(),
+            is_error: true,
+            interrupted: true,
+            presentation: None,
+        })
+        .unwrap();
+    requests
+        .next("read-only-task")
+        .await
+        .finish(tool_call("grep", json!({})));
+    let tool = tokio::time::timeout(Duration::from_secs(5), tools.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let errored = tool.invocation.operation_id.clone();
+    drop(tool.reply);
+    let next = requests.next("read-only-task").await;
+    assert_eq!(next.occurrences("fetch cancelled midway"), 1);
+    assert_eq!(next.occurrences("Read failed; nothing changed"), 1);
+    next.finish(answer("read-only work completed"));
+    let view = wait_view(&handle, &root.thread, |view| completed(view, &root.thread)).await;
+    assert_eq!(
+        operation_state(&view, &interrupted),
+        Some(OperationState::Failed)
+    );
+    assert_eq!(
+        operation_state(&view, &errored),
+        Some(OperationState::Failed)
+    );
+    handle.shutdown().await.unwrap();
 }
 
 /// Session 6baf8401: after Esc the thread stayed held and every new message sat in the queue.
