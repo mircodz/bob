@@ -313,6 +313,46 @@ async fn crlf_files_take_lf_edits_and_keep_their_line_endings() {
 }
 
 #[tokio::test]
+async fn edited_files_get_a_new_modification_time_so_builds_see_them() {
+    let root = TestDir::new();
+    let tools = executor();
+    let thread = ThreadId::new();
+    fs::write(root.file("lib.rs"), "fn old() {}\n").unwrap();
+    let past = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    File::options()
+        .write(true)
+        .open(root.file("lib.rs"))
+        .unwrap()
+        .set_modified(past)
+        .unwrap();
+    invoke(
+        &tools,
+        &root,
+        &thread,
+        "read_file",
+        json!({"path":"lib.rs"}),
+    )
+    .await;
+    let edited = invoke(
+        &tools,
+        &root,
+        &thread,
+        "edit_file",
+        json!({"path":"lib.rs","old_string":"old","new_string":"new"}),
+    )
+    .await;
+    assert!(!edited.is_error, "{}", edited.text);
+    let modified = fs::metadata(root.file("lib.rs"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert!(
+        modified > past + Duration::from_secs(3600),
+        "edit kept the old modification time"
+    );
+}
+
+#[tokio::test]
 async fn write_creation_never_overwrites_racing_creator() {
     let root = TestDir::new();
     let tools = executor();

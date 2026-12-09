@@ -413,18 +413,23 @@ fn copy_metadata(source: &File, destination: &File) -> Result<()> {
         }
         destination.set_permissions(before.permissions())?;
         #[cfg(target_os = "macos")]
-        ensure!(
-            unsafe {
-                libc::fcopyfile(
-                    source.as_raw_fd(),
-                    destination.as_raw_fd(),
-                    std::ptr::null_mut(),
-                    libc::COPYFILE_METADATA,
-                )
-            } == 0,
-            "cannot preserve file metadata: {}",
-            std::io::Error::last_os_error()
-        );
+        {
+            ensure!(
+                unsafe {
+                    libc::fcopyfile(
+                        source.as_raw_fd(),
+                        destination.as_raw_fd(),
+                        std::ptr::null_mut(),
+                        libc::COPYFILE_METADATA,
+                    )
+                } == 0,
+                "cannot preserve file metadata: {}",
+                std::io::Error::last_os_error()
+            );
+            // COPYFILE_METADATA also copies the old modification time, and an
+            // edit that looks old is skipped by cargo and other build tools.
+            destination.set_modified(std::time::SystemTime::now())?;
+        }
         #[cfg(target_os = "linux")]
         {
             let attributes = extended_attributes(source)?;
