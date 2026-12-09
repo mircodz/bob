@@ -46,7 +46,7 @@ pub(super) fn display(name: &str, input: &Value) -> (String, String) {
             "Read history",
             input["thread_id"].as_str().unwrap_or("self"),
         ),
-        "write_file" => ("Write", arg(input, "path")),
+        "write_file" | "create_file" => ("Write", arg(input, "path")),
         "edit_file" | "multi_edit" => ("Edit", arg(input, "path")),
         "list_dir" => ("List", arg(input, "path")),
         "glob" => ("Glob", arg(input, "pattern")),
@@ -964,7 +964,7 @@ pub(super) fn tool_with_input_state(
                     && (failed
                         || !matches!(
                             tool.name.as_str(),
-                            "read_file" | "edit_file" | "multi_edit" | "write_file"
+                            "read_file" | "edit_file" | "multi_edit" | "write_file" | "create_file"
                         ))
             })
         {
@@ -1006,7 +1006,7 @@ pub(super) fn tool_with_input_state(
                         &source,
                         matches!(
                             tool.name.as_str(),
-                            "edit_file" | "multi_edit" | "write_file"
+                            "edit_file" | "multi_edit" | "write_file" | "create_file"
                         )
                         .then(|| arg(input, "path")),
                     )

@@ -211,7 +211,7 @@ async fn real_file_mutations_render_unfenced_diffs_and_retain_original_notices()
 
 #[test]
 fn successful_file_edits_show_the_diff_without_a_status_line() {
-    for name in ["edit_file", "multi_edit", "write_file"] {
+    for name in ["edit_file", "multi_edit", "write_file", "create_file"] {
         let mut result = outcome("Edited source.rs (sha256 0)");
         result.presentation = Some(ToolResultPresentation {
             summary: Some("File edited".into()),
@@ -220,7 +220,12 @@ fn successful_file_edits_show_the_diff_without_a_status_line() {
         });
         let (call, output) = entries(name, json!({"path":"source.rs"}), &result);
         let shown = text(&render(&call, &output, false));
-        assert!(shown.contains("source.rs"), "{name}: {shown}");
+        let title = if name.ends_with("_edit") || name == "edit_file" {
+            "Edit source.rs"
+        } else {
+            "Write source.rs"
+        };
+        assert!(shown.contains(title), "{name}: {shown}");
         assert!(shown.contains("new line"), "{name}: {shown}");
         assert!(!shown.contains("File edited"), "{name}: {shown}");
     }

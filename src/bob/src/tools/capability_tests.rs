@@ -69,7 +69,7 @@ async fn creation_preparation_is_pure_and_binds_exact_action() {
             .unwrap()
             .body_preview
             .as_deref(),
-        Some("")
+        Some("+1 -0\n@@ -1,0 +1,1 @@\n+日本語\r\n")
     );
     assert_eq!(
         fs::read(root.file("new.txt")).unwrap(),

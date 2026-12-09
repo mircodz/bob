@@ -451,6 +451,15 @@ fn assert_created_result(snapshot: &View, operation: &OperationId) -> ArtifactId
         summary.presentation.as_ref().unwrap().summary.as_deref(),
         Some("Created file")
     );
+    assert_eq!(
+        summary
+            .presentation
+            .as_ref()
+            .unwrap()
+            .body_preview
+            .as_deref(),
+        Some("+2 -0\n@@ -1,0 +1,2 @@\n+exact UTF-8: 日本語\r\n+second line\n")
+    );
     artifact
 }
 

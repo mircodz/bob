@@ -358,6 +358,10 @@ impl ToolService {
                 .text
                 .find(&format!("\n\n{}", crate::project_instructions::CONTRACT))
                 .map(|end| outcome.text[..end].to_owned())),
+            // The model only needs the short receipt; people see what was written.
+            "create_file" if !outcome.is_error => Ok(tool.invocation.input["content"]
+                .as_str()
+                .map(|content| presentation::diff_preview("", content, 256 * 1024))),
             _ => Ok(None),
         }
     }
