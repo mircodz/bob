@@ -6,7 +6,9 @@ use crate::providers::openai::{OpenAiProvider, TokenSource};
 use crate::providers::provider::{ModelEntry, Provider, StreamTimeouts};
 use crate::providers::responses::ResponsesProvider;
 use async_trait::async_trait;
-use std::sync::Arc;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 use tokio::sync::Mutex;
 
 const CLIENT_ID: &str = "mircodz/bob";
@@ -18,22 +20,48 @@ struct CopilotAuth {
 }
 
 impl CopilotAuth {
+    fn shared(github_token: String) -> Arc<Self> {
+        static CACHE: OnceLock<std::sync::Mutex<HashMap<[u8; 32], Arc<CopilotAuth>>>> =
+            OnceLock::new();
+        let key: [u8; 32] = Sha256::digest(github_token.as_bytes()).into();
+        let mut map = CACHE
+            .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.entry(key)
+            .or_insert_with(|| {
+                Arc::new(CopilotAuth {
+                    github_token,
+                    cached: Mutex::new(None),
+                })
+            })
+            .clone()
+    }
+
     async fn ensure(&self) -> anyhow::Result<(String, String)> {
+        let mut cached = self.cached.lock().await;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        {
-            let cached = self.cached.lock().await;
-            if let Some((tok, exp, base)) = cached.as_ref() {
-                if *exp > now + 60 {
-                    return Ok((tok.clone(), base.clone()));
-                }
+        if let Some((tok, exp, base)) = cached.as_ref() {
+            if *exp > now + 60 {
+                return Ok((tok.clone(), base.clone()));
             }
         }
         let (tok, exp, base) = auth::fetch_copilot_token(&self.github_token).await?;
-        *self.cached.lock().await = Some((tok.clone(), exp, base.clone()));
+        *cached = Some((tok.clone(), exp, base.clone()));
         Ok((tok, base))
+    }
+
+    async fn invalidate(&self, failed: &str) -> bool {
+        let mut cached = self.cached.lock().await;
+        if cached.as_ref().is_some_and(|(tok, _, _)| tok == failed) {
+            *cached = None;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -41,6 +69,10 @@ impl CopilotAuth {
 impl TokenSource for CopilotAuth {
     async fn token(&self) -> anyhow::Result<String> {
         Ok(self.ensure().await?.0)
+    }
+
+    async fn invalidate(&self, failed: &str) -> bool {
+        CopilotAuth::invalidate(self, failed).await
     }
 
     fn extra_headers(&self) -> Vec<(String, String)> {
@@ -81,10 +113,7 @@ pub(crate) async fn create_with_options(
 ) -> anyhow::Result<Arc<dyn Provider>> {
     let github_token = auth::github_token()
         .ok_or_else(|| anyhow::anyhow!("not logged in to Copilot — run `bob login copilot`"))?;
-    let source = CopilotAuth {
-        github_token,
-        cached: Mutex::new(None),
-    };
+    let source = CopilotAuth::shared(github_token);
     let (tok, api_base) = source.ensure().await?;
     let model = model.unwrap_or_else(|| "gpt-4o".to_string());
 
@@ -96,7 +125,7 @@ pub(crate) async fn create_with_options(
         .map(|m| m.reasoning_efforts.clone())
         .unwrap_or_default();
 
-    let source: Arc<dyn TokenSource> = Arc::new(source);
+    let source: Arc<dyn TokenSource> = source;
 
     if is_responses_model(&model) {
         let model_catalog = model_limits

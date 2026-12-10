@@ -99,38 +99,47 @@ impl Decoder {
         &mut self,
         on_event: &mut impl FnMut(SseEvent) -> ControlFlow<()>,
     ) -> anyhow::Result<ControlFlow<()>> {
-        let bytes = std::mem::take(&mut self.line);
-        let mut line = std::str::from_utf8(&bytes)
-            .map_err(|error| anyhow::anyhow!("invalid SSE UTF-8: {error}"))?;
-        if !self.started {
-            self.started = true;
-            line = line.strip_prefix('\u{feff}').unwrap_or(line);
-        }
-        if line.is_empty() {
-            self.frame_bytes = 0;
-            if !self.has_data {
-                return Ok(ControlFlow::Continue(()));
+        let res = (|| {
+            let mut line = std::str::from_utf8(&self.line)
+                .map_err(|error| anyhow::anyhow!("invalid SSE UTF-8: {error}"))?;
+            if !self.started {
+                self.started = true;
+                line = line.strip_prefix('\u{feff}').unwrap_or(line);
             }
-            self.has_data = false;
-            let mut data = std::mem::take(&mut self.data);
-            data.pop();
-            let event = if data == "[DONE]" {
-                SseEvent::Done
-            } else {
-                SseEvent::Json(
-                    serde_json::from_str(&data)
-                        .map_err(|error| anyhow::anyhow!("malformed SSE JSON: {error}"))?,
-                )
-            };
-            return Ok(on_event(event));
+            if line.is_empty() {
+                self.frame_bytes = 0;
+                if !self.has_data {
+                    return Ok(ControlFlow::Continue(()));
+                }
+                self.has_data = false;
+                self.data.pop();
+                let event = if self.data == "[DONE]" {
+                    SseEvent::Done
+                } else {
+                    SseEvent::Json(
+                        serde_json::from_str(&self.data)
+                            .map_err(|error| anyhow::anyhow!("malformed SSE JSON: {error}"))?,
+                    )
+                };
+                self.data.clear();
+                if self.data.capacity() > 64 * 1024 {
+                    self.data.shrink_to(4096);
+                }
+                return Ok(on_event(event));
+            }
+            let (field, value) = line.split_once(':').unwrap_or((line, ""));
+            if field == "data" {
+                self.has_data = true;
+                self.data.push_str(value.strip_prefix(' ').unwrap_or(value));
+                self.data.push('\n');
+            }
+            Ok(ControlFlow::Continue(()))
+        })();
+        self.line.clear();
+        if self.line.capacity() > 64 * 1024 {
+            self.line.shrink_to(4096);
         }
-        let (field, value) = line.split_once(':').unwrap_or((line, ""));
-        if field == "data" {
-            self.has_data = true;
-            self.data.push_str(value.strip_prefix(' ').unwrap_or(value));
-            self.data.push('\n');
-        }
-        Ok(ControlFlow::Continue(()))
+        res
     }
 
     fn finish(&self) -> anyhow::Result<()> {

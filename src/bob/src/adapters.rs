@@ -44,7 +44,14 @@ impl Executor for AppExecutor {
     fn tools(&self) -> Vec<ToolDescriptor> {
         let mut tools = self.tools.tools();
         if let Some(services) = &self.services {
-            tools.extend(services.descriptors());
+            let has_lsp = services.has_lsp_servers();
+            tools.extend(services.descriptors().into_iter().filter(|tool| {
+                has_lsp
+                    || !matches!(
+                        tool.spec.name.as_str(),
+                        "lsp" | "rename_symbol" | "code_action"
+                    )
+            }));
         }
         tools
     }

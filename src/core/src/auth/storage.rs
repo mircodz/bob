@@ -2,8 +2,73 @@ use super::{credential_from_tokens, now, AuthStore, Credential};
 use crate::core::file_update::{atomic_replace, sibling, update_path, FileLock};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
+
+#[derive(Clone)]
+struct CachedToken {
+    modified: Option<SystemTime>,
+    len: u64,
+    token: String,
+    expires_at: u64,
+    cached_at: Instant,
+}
+
+fn token_cache() -> &'static Mutex<HashMap<(PathBuf, String), CachedToken>> {
+    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), CachedToken>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn file_stamp(path: &Path) -> Option<(Option<SystemTime>, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok(), meta.len()))
+}
+
+fn cache_get(path: &Path, provider: &str) -> Option<String> {
+    let (modified, len) = file_stamp(path)?;
+    let guard = token_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let entry = guard.get(&(path.to_path_buf(), provider.to_string()))?;
+    if entry.modified == modified
+        && entry.len == len
+        && entry.cached_at.elapsed() < Duration::from_secs(2)
+        && !entry.token.is_empty()
+        && entry.expires_at > now().saturating_add(60)
+    {
+        return Some(entry.token.clone());
+    }
+    None
+}
+
+fn cache_put(path: &Path, provider: &str, token: &str, expires_at: u64) {
+    let Some((modified, len)) = file_stamp(path) else {
+        return;
+    };
+    let mut guard = token_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.insert(
+        (path.to_path_buf(), provider.to_string()),
+        CachedToken {
+            modified,
+            len,
+            token: token.to_string(),
+            expires_at,
+            cached_at: Instant::now(),
+        },
+    );
+}
+
+pub(crate) fn cache_invalidate(path: &Path, provider: &str) {
+    let mut guard = token_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.remove(&(path.to_path_buf(), provider.to_string()));
+}
 
 fn read_document(path: &Path) -> anyhow::Result<Value> {
     let raw = match std::fs::read(path) {
@@ -78,6 +143,7 @@ fn publish(
         .unwrap()
         .insert(provider.into(), Value::String(revision));
     atomic_replace(path, &serde_json::to_vec_pretty(document)?, true)?;
+    cache_invalidate(path, provider);
     Ok(())
 }
 
@@ -133,6 +199,9 @@ where
     Fut: Future<Output = anyhow::Result<Value>>,
 {
     let path = update_path(path)?;
+    if let Some(token) = cache_get(&path, provider) {
+        return Ok(token);
+    }
     let key: String = Sha256::digest(provider.as_bytes())
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -147,6 +216,7 @@ where
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(0);
     if !previous.token.is_empty() && expires_at > now().saturating_add(60) {
+        cache_put(&path, provider, &previous.token, expires_at);
         return Ok(previous.token);
     }
     let refresh_token = previous
@@ -173,6 +243,32 @@ where
     let next = credential_from_tokens(&tokens, Some(&previous), extra_keys, now(), access.clone());
     publish(&path, &mut current, provider, Some(next))?;
     Ok(access)
+}
+
+/// Expire a stored OAuth token after an HTTP 401 so the next `access_token_with` refreshes it.
+/// Returns true if a refresh is possible (or another caller already rotated the token).
+pub(super) async fn invalidate_token_at(path: &Path, provider: &str, failed: &str) -> bool {
+    let Ok(path) = update_path(path) else {
+        return false;
+    };
+    cache_invalidate(&path, provider);
+    let Ok(_lock) = FileLock::acquire_async(&sibling(&path, ".lock")).await else {
+        return false;
+    };
+    let Ok(mut document) = read_document(&path) else {
+        return false;
+    };
+    let Ok(Some(mut cred)) = credential(&document, provider) else {
+        return false;
+    };
+    if !cred.token.is_empty() && cred.token != failed {
+        return true;
+    }
+    if cred.refresh_token.is_none() {
+        return false;
+    }
+    cred.extra.insert("expires_at".to_string(), "0".to_string());
+    publish(&path, &mut document, provider, Some(cred)).is_ok()
 }
 
 #[cfg(test)]

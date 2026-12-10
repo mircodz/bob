@@ -466,6 +466,13 @@ mod tests {
         fn models(&self) -> Vec<ModelInfo> {
             self.provider.models()
         }
+        fn model_capabilities(&self, _: &str) -> ModelCapabilities {
+            ModelCapabilities {
+                max_input_tokens: None,
+                max_output_tokens: 4096,
+                preferred_output_tokens: 4096,
+            }
+        }
         fn tools(&self) -> Vec<ToolDescriptor> {
             Vec::new()
         }

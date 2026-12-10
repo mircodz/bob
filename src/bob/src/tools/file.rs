@@ -60,12 +60,27 @@ pub(super) fn replacement(text: &str, input: &EditInput) -> Result<String> {
     if matches.is_empty() && input.old_string.contains('\n') {
         matches = line_break_matches(text, &input.old_string);
     }
-    ensure!(!matches.is_empty(), "old_string not found");
-    ensure!(
-        matches.len() == 1 || input.replace_all,
-        "old_string must match exactly once; found {} matches; add context or set replace_all",
-        matches.len()
-    );
+    if matches.is_empty() {
+        let hint = whitespace_mismatch_line(text, &input.old_string)
+            .map(|line| format!(" (whitespace or indentation differs near line {line})"))
+            .unwrap_or_default();
+        anyhow::bail!("old_string not found{hint}");
+    }
+    if matches.len() > 1 && !input.replace_all {
+        let lines: Vec<String> = matches
+            .iter()
+            .take(10)
+            .map(|range| {
+                (text[..range.start].bytes().filter(|&b| b == b'\n').count() + 1).to_string()
+            })
+            .collect();
+        let more = if matches.len() > 10 { ", ..." } else { "" };
+        anyhow::bail!(
+            "old_string must match exactly once; found {} matches (lines {}{more}); add context or set replace_all",
+            matches.len(),
+            lines.join(", ")
+        );
+    }
     if !input.replace_all {
         matches.truncate(1);
     }
@@ -116,18 +131,32 @@ pub(super) fn record_known_write(
     } else {
         Vec::new()
     };
+    let key = (
+        invocation.thread_id.clone(),
+        root.to_path_buf(),
+        path.to_path_buf(),
+    );
     state.reads.insert(
-        (
-            invocation.thread_id.clone(),
-            root.to_path_buf(),
-            path.to_path_buf(),
-        ),
+        key.clone(),
         Evidence {
             snapshot,
             text,
             visible,
         },
     );
+    state.touch_and_bound(&key);
+}
+
+fn whitespace_mismatch_line(text: &str, needle: &str) -> Option<usize> {
+    let needle_lines: Vec<&str> = needle.lines().map(str::trim).collect();
+    if needle_lines.is_empty() || needle_lines.iter().all(|line| line.is_empty()) {
+        return None;
+    }
+    let hay_lines: Vec<&str> = text.lines().map(str::trim).collect();
+    hay_lines
+        .windows(needle_lines.len())
+        .position(|window| window == needle_lines.as_slice())
+        .map(|index| index + 1)
 }
 
 pub(super) fn verify_file(
@@ -609,7 +638,22 @@ pub(super) async fn execute(
                     ..Default::default()
                 }
             });
-            let attachment = crate::project_instructions::attachment(&report)?;
+            let attachment = if report.failures.is_empty()
+                && !report.truncated
+                && !report.sources.is_empty()
+                && state.instructions_already_attached(
+                    &invocation.thread_id,
+                    &bound.root,
+                    report
+                        .sources
+                        .iter()
+                        .map(|s| (s.source.clone(), s.scope.clone(), s.sha256.clone()))
+                        .collect(),
+                ) {
+                String::new()
+            } else {
+                crate::project_instructions::attachment(&report)?
+            };
             if cancellation_requested(cancel) {
                 return Ok(cancelled_before_effect(
                     "cancelled before returning file conventions",
@@ -618,14 +662,12 @@ pub(super) async fn execute(
             let page = read::page(&text, &input)?;
             let presentation = page.presentation(&report);
             if !page.visible.is_empty() {
-                let evidence = state
-                    .reads
-                    .entry((invocation.thread_id, bound.root, path.clone()))
-                    .or_insert_with(|| Evidence {
-                        snapshot: snapshot.clone(),
-                        text: text.clone(),
-                        visible: Vec::new(),
-                    });
+                let key = (invocation.thread_id, bound.root, path.clone());
+                let evidence = state.reads.entry(key.clone()).or_insert_with(|| Evidence {
+                    snapshot: snapshot.clone(),
+                    text: text.clone(),
+                    visible: Vec::new(),
+                });
                 if evidence.snapshot != *snapshot {
                     *evidence = Evidence {
                         snapshot: snapshot.clone(),
@@ -634,6 +676,7 @@ pub(super) async fn execute(
                     };
                 }
                 evidence.add_visible(page.visible);
+                state.touch_and_bound(&key);
             }
             Ok(ToolOutcome {
                 text: format!("{}{attachment}", page.body),

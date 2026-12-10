@@ -19,6 +19,10 @@ impl TokenSource for OpenAiOauth {
     async fn token(&self) -> anyhow::Result<String> {
         crate::auth::openai::access_token().await
     }
+
+    async fn invalidate(&self, failed: &str) -> bool {
+        crate::auth::invalidate_openai_token(failed).await
+    }
 }
 
 /// Stored ChatGPT OAuth selects Codex Responses; otherwise Chat Completions
@@ -46,14 +50,22 @@ pub(crate) async fn create_with_options(
     }
 }
 
-/// Bound connection setup, not total read time: streamed generations can take minutes.
+/// Shared pooled HTTP/2 client across providers. Bound connection setup, not total
+/// read time: streamed generations can take minutes.
 pub(crate) fn http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .user_agent(crate::USER_AGENT)
-        .connect_timeout(std::time::Duration::from_secs(20))
-        .tcp_keepalive(std::time::Duration::from_secs(30))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .user_agent(crate::USER_AGENT)
+                .connect_timeout(std::time::Duration::from_secs(20))
+                .tcp_keepalive(std::time::Duration::from_secs(30))
+                .pool_max_idle_per_host(64)
+                .pool_idle_timeout(std::time::Duration::from_secs(60))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+        .clone()
 }
 
 #[derive(Clone)]
@@ -228,13 +240,43 @@ impl OpenAiProvider {
         Ok(req)
     }
 
+    #[cfg(test)]
     async fn request(&self, body: Value) -> anyhow::Result<reqwest::RequestBuilder> {
-        let req = self
+        let token = self.auth.token().await?;
+        Ok(self.request_with_token(&body, &token))
+    }
+
+    fn request_with_token(&self, body: &Value, token: &str) -> reqwest::RequestBuilder {
+        let mut req = self
             .client
             .post(format!("{}/chat/completions", self.base_url))
             .header("content-type", "application/json")
-            .json(&body);
-        self.authed(req).await
+            .header("authorization", format!("Bearer {}", token))
+            .json(body);
+        for (k, v) in self.auth.extra_headers() {
+            req = req.header(k, v);
+        }
+        req
+    }
+
+    async fn send_authed(&self, body: &Value, label: &str) -> anyhow::Result<reqwest::Response> {
+        let token = self.auth.token().await?;
+        match crate::providers::provider::send_once(self.request_with_token(body, &token), label)
+            .await
+        {
+            Ok(res) => Ok(res),
+            Err(error)
+                if crate::providers::provider::has_status_code(
+                    &format!("{error:#}").to_ascii_lowercase(),
+                    "401",
+                ) && self.auth.invalidate(&token).await =>
+            {
+                let fresh = self.auth.token().await?;
+                crate::providers::provider::send_once(self.request_with_token(body, &fresh), label)
+                    .await
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -257,11 +299,9 @@ impl Provider for OpenAiProvider {
     async fn generate_once(&self, opts: GenerateOptions) -> anyhow::Result<Completion> {
         let body = self.build_body(&opts, false);
         let label = self.label();
-        let res = tokio::time::timeout(self.timeouts.startup, async {
-            crate::providers::provider::send_once(self.request(body).await?, label).await
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("{label} startup deadline exceeded"))??;
+        let res = tokio::time::timeout(self.timeouts.startup, self.send_authed(&body, label))
+            .await
+            .map_err(|_| anyhow::anyhow!("{label} startup deadline exceeded"))??;
         let data: Value = tokio::time::timeout(
             self.timeouts.idle,
             crate::providers::provider::response_json(res),
@@ -294,7 +334,7 @@ impl Provider for OpenAiProvider {
         tokio::spawn(async move {
             let Some(res) = crate::providers::provider::start_stream(
                 &tx, provider.timeouts.startup, async {
-                    crate::providers::provider::send_once(provider.request(body).await?, label)
+                    provider.send_authed(&body, label)
                         .await.map_err(|error| {
                             if error.to_string().contains("unsupported_api_for_model") {
                                 anyhow::anyhow!("model '{}' needs the Responses API — log in with `bob login openai` or pick a chat model", provider.model)

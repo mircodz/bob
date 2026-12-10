@@ -105,6 +105,8 @@ struct GrepInput {
     literal: bool,
     #[serde(default)]
     ignore_case: bool,
+    #[serde(default)]
+    include_hidden: bool,
     glob: Option<String>,
     #[serde(default, deserialize_with = "integer")]
     context: usize,
@@ -163,6 +165,7 @@ enum Query {
         context: usize,
         multiline: bool,
         output_mode: OutputMode,
+        include_hidden: bool,
     },
 }
 
@@ -241,6 +244,7 @@ fn parse(name: &str, input: Value) -> Result<Search> {
                     context: input.context,
                     multiline: input.multiline,
                     output_mode: input.output_mode,
+                    include_hidden: input.include_hidden,
                 },
             }
         }
@@ -1320,11 +1324,16 @@ impl Walker<'_> {
                 })?;
                 continue;
             }
-            if matches!(self.search.query, Query::Grep { .. })
-                && entry
-                    .name
-                    .to_str()
-                    .is_some_and(|name| name.starts_with('.'))
+            if matches!(
+                self.search.query,
+                Query::Grep {
+                    include_hidden: false,
+                    ..
+                }
+            ) && entry
+                .name
+                .to_str()
+                .is_some_and(|name| name.starts_with('.'))
             {
                 self.report.skipped_ignored += 1;
                 continue;

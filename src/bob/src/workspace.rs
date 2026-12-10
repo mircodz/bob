@@ -18,9 +18,63 @@ pub(crate) struct Snapshot {
     pub(crate) sha256: String,
     pub(crate) ancestors: Value,
 }
+const MAX_CACHED_READ_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ATTACHED_INSTRUCTION_ENTRIES: usize = 512;
+
+type InstructionDigest = (String, String, String);
+
 #[derive(Default)]
 pub(crate) struct FileState {
     pub(crate) reads: HashMap<(ThreadId, PathBuf, PathBuf), Evidence>,
+    read_clock: u64,
+    read_order: HashMap<(ThreadId, PathBuf, PathBuf), u64>,
+    attached_instructions: HashMap<(ThreadId, PathBuf), Vec<InstructionDigest>>,
+}
+
+impl FileState {
+    pub(crate) fn touch_and_bound(&mut self, keep: &(ThreadId, PathBuf, PathBuf)) {
+        self.read_clock = self.read_clock.wrapping_add(1);
+        self.read_order.insert(keep.clone(), self.read_clock);
+        let mut total: usize = self.reads.values().map(|e| e.text.len()).sum();
+        if total <= MAX_CACHED_READ_BYTES {
+            return;
+        }
+        let mut candidates: Vec<_> = self
+            .reads
+            .keys()
+            .filter(|k| *k != keep)
+            .map(|k| (self.read_order.get(k).copied().unwrap_or(0), k.clone()))
+            .collect();
+        candidates.sort_by_key(|(tick, _)| *tick);
+        for (_, key) in candidates {
+            if total <= MAX_CACHED_READ_BYTES {
+                break;
+            }
+            if let Some(removed) = self.reads.remove(&key) {
+                self.read_order.remove(&key);
+                total = total.saturating_sub(removed.text.len());
+            }
+        }
+    }
+
+    pub(crate) fn instructions_already_attached(
+        &mut self,
+        thread: &ThreadId,
+        root: &Path,
+        fingerprint: Vec<(String, String, String)>,
+    ) -> bool {
+        let key = (thread.clone(), root.to_path_buf());
+        if self.attached_instructions.get(&key) == Some(&fingerprint) {
+            return true;
+        }
+        if self.attached_instructions.len() >= MAX_ATTACHED_INSTRUCTION_ENTRIES
+            && !self.attached_instructions.contains_key(&key)
+        {
+            self.attached_instructions.clear();
+        }
+        self.attached_instructions.insert(key, fingerprint);
+        false
+    }
 }
 
 pub(crate) struct Evidence {

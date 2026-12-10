@@ -256,7 +256,11 @@ impl LspService {
             Ok((path, text))
         })
         .await?;
-        let client = self.manager.client_for(&path).with_context(|| {
+        let client = cancellable(cancel, async {
+            Ok(self.manager.ensure_client_for(&path).await)
+        })
+        .await?
+        .with_context(|| {
             let statuses = self.manager.statuses();
             let detail = if statuses.is_empty() {
                 "no language servers are configured".to_owned()
@@ -284,9 +288,11 @@ impl LspService {
             let results =
                 futures::future::join_all(statuses.into_iter().map(|(name, health)| async move {
                     let result = async {
-                        let client = self.manager.client_by_name(&name).with_context(|| {
-                            format!("language server is unavailable: {health:?}")
-                        })?;
+                        let client = cancellable(cancel, async {
+                            Ok(self.manager.ensure_client_by_name(&name).await)
+                        })
+                        .await?
+                        .with_context(|| format!("language server is unavailable: {health:?}"))?;
                         cancellable(
                             cancel,
                             client.request(

@@ -9,7 +9,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -41,7 +41,9 @@ pub struct McpStatus {
 
 struct Server {
     status: Mutex<McpStatus>,
-    client: Option<McpClient>,
+    client: Mutex<Option<McpClient>>,
+    reconnect: Option<(McpServerConfig, PathBuf)>,
+    reconnect_lock: tokio::sync::Mutex<()>,
     identity: String,
     schema_failures: Vec<String>,
 }
@@ -71,10 +73,16 @@ pub struct McpService {
 
 impl McpService {
     pub async fn start(configs: &[McpServerConfig], workspace: &Path) -> Self {
-        Self::start_with(configs, |config| async move {
+        let mut service = Self::start_with(configs, |config| async move {
             McpClient::connect_in(&config, workspace).await
         })
-        .await
+        .await;
+        for (server, config) in service.servers.iter_mut().zip(configs.iter()) {
+            if server.client.lock().unwrap().is_some() {
+                server.reconnect = Some((config.clone(), workspace.to_path_buf()));
+            }
+        }
+        service
     }
 
     async fn start_with<F, Fut>(configs: &[McpServerConfig], connect: F) -> Self
@@ -132,7 +140,9 @@ impl McpService {
                 (
                     Server {
                         status: Mutex::new(status),
-                        client,
+                        client: Mutex::new(client),
+                        reconnect: None,
+                        reconnect_lock: tokio::sync::Mutex::new(()),
                         identity,
                         schema_failures: Vec::new(),
                     },
@@ -164,7 +174,7 @@ impl McpService {
                 status.state = McpState::Failed;
                 status.tools = 0;
                 status.message = Some("MCP tool namespace collision".into());
-                server.client = None;
+                *server.client.get_mut().unwrap() = None;
             } else {
                 status.tools = 0;
                 for tool in tools {
@@ -248,10 +258,51 @@ impl McpService {
         );
         let tool = &self.tools[name];
         let server = &self.servers[tool.server];
-        let client = server
+        let mut client = server
             .client
-            .as_ref()
+            .lock()
+            .unwrap()
+            .clone()
             .ok_or_else(|| anyhow::anyhow!("MCP server unavailable"))?;
+        if client.is_closed() {
+            if let Some((cfg, workspace)) = &server.reconnect {
+                let _guard = server.reconnect_lock.lock().await;
+                let current = server.client.lock().unwrap().clone();
+                if let Some(healthy) = current.filter(|c| !c.is_closed()) {
+                    client = healthy;
+                } else {
+                    match tokio::time::timeout(
+                        STARTUP_TIMEOUT,
+                        McpClient::connect_in(cfg, workspace),
+                    )
+                    .await
+                    {
+                        Ok(Ok(reconnected)) => {
+                            *server.client.lock().unwrap() = Some(reconnected.clone());
+                            let mut status = server.status.lock().unwrap();
+                            status.state = if server.schema_failures.is_empty() {
+                                McpState::Ready
+                            } else {
+                                McpState::Failed
+                            };
+                            status.message = (!server.schema_failures.is_empty()).then(|| {
+                                format!(
+                                    "Invalid MCP tool schemas quarantined: {}",
+                                    server.schema_failures.join(", ")
+                                )
+                            });
+                            client = reconnected;
+                        }
+                        _ => {
+                            let mut status = server.status.lock().unwrap();
+                            status.state = McpState::Disconnected;
+                            status.message = Some("MCP connection closed; reconnect failed".into());
+                            anyhow::bail!("MCP server disconnected; reconnect failed");
+                        }
+                    }
+                }
+            }
+        }
         let result = match client.call_tool_raw(&tool.raw_name, prepared.input).await {
             Ok(result) => {
                 let mut status = server.status.lock().unwrap();
@@ -301,7 +352,13 @@ impl McpService {
             .iter()
             .map(|server| {
                 let mut status = server.status.lock().unwrap().clone();
-                if server.client.as_ref().is_some_and(McpClient::is_closed) {
+                if server
+                    .client
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(McpClient::is_closed)
+                {
                     status.state = McpState::Disconnected;
                     status.message = Some("MCP connection closed".into());
                 }

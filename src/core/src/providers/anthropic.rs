@@ -156,6 +156,7 @@ impl AnthropicProvider {
         })
     }
 
+    #[cfg(test)]
     async fn request(&self, body: Value) -> anyhow::Result<reqwest::RequestBuilder> {
         let req = self
             .client
@@ -163,6 +164,44 @@ impl AnthropicProvider {
             .header("content-type", "application/json")
             .header("anthropic-version", API_VERSION);
         Ok(self.apply_auth(req).await?.json(&body))
+    }
+
+    async fn send_authed(&self, body: &Value) -> anyhow::Result<reqwest::Response> {
+        let base = || {
+            self.client
+                .post(&self.base_url)
+                .header("content-type", "application/json")
+                .header("anthropic-version", API_VERSION)
+                .json(body)
+        };
+        match &self.auth {
+            AuthMode::ApiKey(key) => {
+                crate::providers::provider::send_once(base().header("x-api-key", key), "anthropic")
+                    .await
+            }
+            AuthMode::Oauth(source) => {
+                let token = source.token().await?;
+                let req = base()
+                    .header("authorization", format!("Bearer {}", token))
+                    .header("anthropic-beta", OAUTH_BETA);
+                match crate::providers::provider::send_once(req, "anthropic").await {
+                    Ok(res) => Ok(res),
+                    Err(error)
+                        if crate::providers::provider::has_status_code(
+                            &format!("{error:#}").to_ascii_lowercase(),
+                            "401",
+                        ) && source.invalidate(&token).await =>
+                    {
+                        let fresh = source.token().await?;
+                        let retry = base()
+                            .header("authorization", format!("Bearer {}", fresh))
+                            .header("anthropic-beta", OAUTH_BETA);
+                        crate::providers::provider::send_once(retry, "anthropic").await
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+        }
     }
 }
 
@@ -181,11 +220,9 @@ impl Provider for AnthropicProvider {
 
     async fn generate_once(&self, opts: GenerateOptions) -> anyhow::Result<Completion> {
         let body = self.build_body(&opts, false);
-        let res = tokio::time::timeout(self.timeouts.startup, async {
-            crate::providers::provider::send_once(self.request(body).await?, "anthropic").await
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("anthropic startup deadline exceeded"))??;
+        let res = tokio::time::timeout(self.timeouts.startup, self.send_authed(&body))
+            .await
+            .map_err(|_| anyhow::anyhow!("anthropic startup deadline exceeded"))??;
         let data: Value = tokio::time::timeout(
             self.timeouts.idle,
             crate::providers::provider::response_json(res),
@@ -215,11 +252,7 @@ impl Provider for AnthropicProvider {
         tokio::spawn(async move {
             let Some(res) =
                 crate::providers::provider::start_stream(&tx, provider.timeouts.startup, async {
-                    crate::providers::provider::send_once(
-                        provider.request(body).await?,
-                        "anthropic",
-                    )
-                    .await
+                    provider.send_authed(&body).await
                 })
                 .await
             else {

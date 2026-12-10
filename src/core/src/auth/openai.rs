@@ -14,10 +14,7 @@ pub struct DeviceCode {
 }
 
 fn client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .user_agent(crate::USER_AGENT)
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    super::auth_http_client()
 }
 
 pub async fn begin_login() -> anyhow::Result<DeviceCode> {

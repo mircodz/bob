@@ -105,8 +105,13 @@ impl ResponsesProvider {
         body
     }
 
+    #[cfg(test)]
     async fn request(&self, body: Value) -> anyhow::Result<reqwest::RequestBuilder> {
         let token = self.auth.token().await?;
+        Ok(self.request_with_token(&body, &token))
+    }
+
+    fn request_with_token(&self, body: &Value, token: &str) -> reqwest::RequestBuilder {
         let mut req = self
             .client
             .post(format!("{}/responses", self.base_url))
@@ -114,11 +119,37 @@ impl ResponsesProvider {
             .header("authorization", format!("Bearer {}", token))
             // Required by the codex backend.
             .header("openai-beta", "responses=v1")
-            .json(&body);
+            .json(body);
         for (k, v) in self.auth.extra_headers() {
             req = req.header(k, v);
         }
-        Ok(req)
+        req
+    }
+
+    async fn send_authed(&self, body: &Value) -> anyhow::Result<reqwest::Response> {
+        let token = self.auth.token().await?;
+        match crate::providers::provider::send_once(
+            self.request_with_token(body, &token),
+            "responses",
+        )
+        .await
+        {
+            Ok(res) => Ok(res),
+            Err(error)
+                if crate::providers::provider::has_status_code(
+                    &format!("{error:#}").to_ascii_lowercase(),
+                    "401",
+                ) && self.auth.invalidate(&token).await =>
+            {
+                let fresh = self.auth.token().await?;
+                crate::providers::provider::send_once(
+                    self.request_with_token(body, &fresh),
+                    "responses",
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -163,11 +194,7 @@ impl Provider for ResponsesProvider {
         tokio::spawn(async move {
             let Some(res) =
                 crate::providers::provider::start_stream(&tx, provider.timeouts.startup, async {
-                    crate::providers::provider::send_once(
-                        provider.request(body).await?,
-                        "responses",
-                    )
-                    .await
+                    provider.send_authed(&body).await
                 })
                 .await
             else {

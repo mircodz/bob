@@ -132,7 +132,7 @@ pub(super) async fn execute(
     // Await settlement once the blocking transaction starts; dropping it could publish after cancellation.
     tokio::task::spawn_blocking(move || {
         if *cancel.borrow() || cancel.has_changed().is_err() || abandoned.load(Ordering::Acquire) {
-            return Ok(super::interrupted());
+            return Ok(super::cancelled_before_dispatch());
         }
         let text = match request {
             MemoryRequest::Save { scope, content } => {
@@ -226,12 +226,9 @@ mod tests {
         let scope = MemoryScope::Global;
         let (_sender, cancel) = watch::channel(true);
         let request = MemoryRequest::prepare(&json!({"content":"not saved"}), &scope).unwrap();
-        assert!(
-            execute(repository.clone(), request, cancel)
-                .await
-                .unwrap()
-                .interrupted
-        );
+        let outcome = execute(repository.clone(), request, cancel).await.unwrap();
+        assert!(outcome.is_error && !outcome.interrupted);
+        assert!(outcome.text.contains("cancelled before dispatch"));
         assert!(repository.list(&scope).unwrap().is_empty());
     }
 
@@ -294,7 +291,9 @@ mod tests {
             drop(sender);
             drop(release);
             blocker.await.unwrap();
-            assert!(operation.await.unwrap().interrupted);
+            let outcome = operation.await.unwrap();
+            assert!(outcome.is_error && !outcome.interrupted);
+            assert!(outcome.text.contains("cancelled before dispatch"));
             assert!(repository.list(&MemoryScope::Global).unwrap().is_empty());
             drop(repository);
             assert_eq!(std::fs::read(&database).unwrap(), original);

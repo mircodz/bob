@@ -15,9 +15,7 @@ const MCP_CALLBACK_PORT: u16 = 54546;
 
 /// Discover resource/server metadata (RFC 9728/8414) and register a client (RFC 7591).
 pub async fn discover(server: &str, url: &str) -> anyhow::Result<McpOAuthConfig> {
-    let client = reqwest::Client::builder()
-        .user_agent(crate::USER_AGENT)
-        .build()?;
+    let client = super::auth_http_client();
 
     let probe = client
         .post(url)
@@ -230,6 +228,11 @@ pub async fn access_token(server: &str, oauth: &McpOAuthConfig) -> anyhow::Resul
         |refresh| async move { refresh_token(&oauth.token_url, &oauth.client_id, &refresh).await },
     )
     .await
+}
+
+/// Invalidate a stored OAuth token after an HTTP 401 so the next `access_token` refreshes it.
+pub async fn invalidate_token(server: &str, failed: &str) -> bool {
+    super::storage::invalidate_token_at(&super::auth_path(), &store_key(server), failed).await
 }
 
 #[cfg(test)]

@@ -53,10 +53,89 @@ impl HttpTransport {
     async fn post(&self, msg: &Value) -> anyhow::Result<reqwest::Response> {
         let token = self.token().await?;
         let request = self.build_request(msg, token.as_deref())?;
-        self.client
+        let resp = self
+            .client
             .execute(request)
             .await
-            .map_err(|_| anyhow::anyhow!("MCP HTTP request failed"))
+            .map_err(|_| anyhow::anyhow!("MCP HTTP request failed"))?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED
+            && self.oauth.is_some()
+            && token.is_some()
+        {
+            if let Some(failed) = token.as_deref() {
+                if crate::auth::mcp::invalidate_token(&self.server, failed).await {
+                    let fresh = self.token().await?;
+                    let retry = self.build_request(msg, fresh.as_deref())?;
+                    return self
+                        .client
+                        .execute(retry)
+                        .await
+                        .map_err(|_| anyhow::anyhow!("MCP HTTP request failed"));
+                }
+            }
+        }
+        Ok(resp)
+    }
+
+    async fn send_rpc(
+        &self,
+        method: &str,
+        params: &Value,
+    ) -> anyhow::Result<(i64, reqwest::Response)> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params
+        });
+        let resp = self.post(&msg).await?;
+        Ok((id, resp))
+    }
+
+    async fn reinitialize_session(&self) -> anyhow::Result<()> {
+        let (id, resp) = self
+            .send_rpc(
+                "initialize",
+                &json!({
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": { "name": "bob", "version": env!("CARGO_PKG_VERSION") }
+                }),
+            )
+            .await?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            anyhow::bail!(
+                "MCP server '{}' requires authorization; run `bob mcp login {}`",
+                self.server,
+                self.server
+            );
+        }
+        if !resp.status().is_success() {
+            anyhow::bail!("MCP HTTP error: {}", resp.status());
+        }
+        if let Some(sid) = resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string())
+        {
+            *self.session_id.lock().unwrap() = Some(sid);
+        }
+        let reply = read_reply(resp, id).await?;
+        if let Some(err) = reply.get("error") {
+            anyhow::bail!(
+                "MCP JSON-RPC error (code {})",
+                err["code"].as_i64().unwrap_or(0)
+            );
+        }
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized",
+            "params": {}
+        });
+        let _ = self.post(&msg).await;
+        Ok(())
     }
 
     fn build_request(&self, msg: &Value, token: Option<&str>) -> anyhow::Result<reqwest::Request> {
@@ -205,15 +284,17 @@ fn is_reply(value: &Value, id: i64) -> bool {
 impl Transport for HttpTransport {
     async fn request(&self, method: &str, params: Value) -> anyhow::Result<Value> {
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            let msg = json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": method,
-                "params": params
-            });
+            let (mut id, mut resp) = self.send_rpc(method, &params).await?;
 
-            let resp = self.post(&msg).await?;
+            // Per MCP Streamable HTTP spec, HTTP 404 after establishing a session means the
+            // server expired the session ID; re-initialize and retry once.
+            if resp.status() == reqwest::StatusCode::NOT_FOUND
+                && method != "initialize"
+                && self.session_id.lock().unwrap().take().is_some()
+            {
+                self.reinitialize_session().await?;
+                (id, resp) = self.send_rpc(method, &params).await?;
+            }
 
             if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
                 anyhow::bail!(

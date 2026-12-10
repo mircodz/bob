@@ -134,13 +134,9 @@ async fn network_requests_are_validated_before_io_and_precancellation_is_immedia
         .await
         .unwrap();
     let (_sender, cancel) = watch::channel(true);
-    assert!(
-        services
-            .execute(prepared, cancel)
-            .await
-            .unwrap()
-            .interrupted
-    );
+    let outcome = services.execute(prepared, cancel).await.unwrap();
+    assert!(outcome.is_error && !outcome.interrupted);
+    assert!(outcome.text.contains("cancelled before dispatch"));
 }
 
 #[tokio::test]

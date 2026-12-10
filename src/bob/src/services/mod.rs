@@ -79,6 +79,10 @@ impl Services {
         })
     }
 
+    pub fn has_lsp_servers(&self) -> bool {
+        !self.lsp.statuses().is_empty()
+    }
+
     pub fn descriptors(&self) -> Vec<ToolDescriptor> {
         let mut descriptors = web::descriptors();
         descriptors.push(memory::descriptor());
@@ -278,7 +282,7 @@ impl Services {
         let bound: BoundService = serde_json::from_value(tool.specification)?;
         bound.validate(&tool.invocation)?;
         if *cancel.borrow() || cancel.has_changed().is_err() {
-            return Ok(interrupted());
+            return Ok(cancelled_before_dispatch());
         }
         let name = tool.invocation.name.as_str();
         match &bound.action {
@@ -408,6 +412,15 @@ fn outcome(text: String) -> ToolOutcome {
 
 #[cfg(test)]
 mod tests;
+
+fn cancelled_before_dispatch() -> ToolOutcome {
+    ToolOutcome {
+        text: "Integration request cancelled before dispatch; nothing changed.".into(),
+        is_error: true,
+        interrupted: false,
+        presentation: None,
+    }
+}
 
 fn interrupted() -> ToolOutcome {
     ToolOutcome {

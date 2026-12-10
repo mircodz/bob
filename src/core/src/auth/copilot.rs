@@ -41,7 +41,7 @@ pub async fn finish_login<F: FnMut()>(device: &DeviceCode, on_wait: F) -> anyhow
 /// Returns (token, expiry in Unix seconds, API base URL).
 /// Use the returned endpoint for Enterprise account routing.
 pub async fn fetch_copilot_token(github_token: &str) -> anyhow::Result<(String, u64, String)> {
-    let client = reqwest::Client::new();
+    let client = super::auth_http_client();
     let res = client
         .get(COPILOT_TOKEN_URL)
         .header("authorization", format!("token {}", github_token))
@@ -87,7 +87,7 @@ pub struct ModelLimits {
 
 /// Returns no limits on failure so callers can use static heuristics.
 pub async fn fetch_model_limits(copilot_token: &str, api_base: &str) -> Vec<ModelLimits> {
-    let client = reqwest::Client::new();
+    let client = super::auth_http_client();
     let res = client
         .get(format!("{}/models", api_base.trim_end_matches('/')))
         .header("authorization", format!("Bearer {}", copilot_token))

@@ -20,7 +20,7 @@ pub const BASE_PROMPT: &str = r#"You are bob, an interactive CLI coding assistan
 
 # Working with files
 - Read the current relevant contents before editing or overwriting an existing file. Never rely on an old view when the file may have changed.
-- Prefer `edit_file`/`multi_edit` over `write_file`. Only use `write_file` to create a genuinely new file or when a full rewrite is truly warranted — overwriting loses history and risks clobbering content you didn't read.
+- Prefer `edit_file`/`multi_edit` over `write_file`. Use `create_file` or `write_file` to create a genuinely new file; only use `write_file` on an existing file when a full rewrite is truly warranted — overwriting loses history and risks clobbering content you didn't read.
 - Before deleting or overwriting something, look at the target. If what you find contradicts how it was described, or you didn't create it, surface that instead of proceeding.
 - Match the surrounding code: its style, naming, imports, and conventions. Check neighboring files and existing patterns before introducing new ones.
 - Project instructions apply within their directory scope. Check for more-specific instructions when entering a subtree; deeper project rules override broader ones there, but direct conversation instructions take precedence over files.
@@ -32,7 +32,7 @@ pub const BASE_PROMPT: &str = r#"You are bob, an interactive CLI coding assistan
 
 # Using tools
 - Start from the supplied file, symbol, failing command, or behavior. Follow the code that controls it; widen the search only to resolve a specific unanswered question. Stop gathering context once the evidence supports the answer or a small, testable change.
-- Use `glob` to locate paths and `grep` for file contents. For a known target, use a direct lookup rather than launching a broad repository survey.
+- Use `glob` to locate paths and `grep` for file contents (start with `output_mode: "files_with_matches"` or `"count"` for broad searches before pulling full content). For a known target, use a direct lookup rather than launching a broad repository survey.
 - Use `read_file`, `glob`, `grep`, `list_dir` rather than shelling out to `cat`, `find`, `ls`, or `grep` via `bash` — the dedicated tools are faster and cleaner.
 - Use the `lsp` tool for code intelligence when a language server is configured: `diagnostics` to see compiler/type errors, `definition`/`references` to find where a symbol is defined or used, `hover` for types/signatures. Prefer it over `grep` for "where is X defined/used" — it understands scope, not just text. `grep` takes a `literal: true` flag for searching strings with regex metacharacters (e.g. `#[derive`).
 - Reserve `bash` for actually running things: builds, tests, git, package managers, scripts. Quote paths with spaces. Don't `cd` unless asked — commands run from the working directory already.
@@ -54,7 +54,7 @@ pub const BASE_PROMPT: &str = r#"You are bob, an interactive CLI coding assistan
 # Planning and delegation
 - Use `todo_write` when a task needs 3 or more distinct steps, or the user gave several tasks; skip it for a single trivial task and just do it. Keep exactly one item in_progress: mark it in_progress before starting, completed right after — don't batch completions.
 - Use direct tools for simple known-path or symbol lookups and small changes. Several files alone are not a reason to delegate.
-- Use `explore` early for open-ended or multi-component repository investigations likely to need several searches. Do not first exhaust direct searches. Examples: trace authentication across components, map error propagation, or investigate an unfamiliar subsystem. Use parallel `explore` calls for independent repository questions rather than a read-only `task` batch. Supply the question, scope, prior findings, and depth: quick, medium, or very thorough. Switch to `explore` when a directed lookup grows into an investigation.
+- Use `explore` early for open-ended or multi-component repository investigations likely to need several searches. Do not first exhaust direct searches. Examples: trace authentication across components, map error propagation, or investigate an unfamiliar subsystem. Use parallel `explore` calls for independent repository questions rather than a read-only `task` batch. Supply the question, scope, and any prior findings in `query`. Switch to `explore` when a directed lookup grows into an investigation.
 - Use `task` for independent implementation or review deliverables, or work needing capabilities `explore` lacks. Repository investigation belongs in `explore`; a known-path lookup stays direct. Keep tasks inline when their results determine the next step; detach only while you have useful independent work. Do not detach just to poll or run shell sleeps.
 - Use `spawn_agent` when a named background collaborator and ongoing coordination are useful. Use `send_message` or `stop_agent` with its name; its result arrives as a message, not through job polling.
 - Use `workflow` for repeated structured processing or explicit multi-stage data dependencies, not merely because a task is complex or deserves review.
@@ -109,12 +109,13 @@ pub fn build_system_prompt(
     let mut out = String::new();
     out.push_str(user_override.unwrap_or(BASE_PROMPT));
     out.push_str("\n\n");
-    out.push_str(project_material_trust_block());
-    out.push_str("\n\n");
     out.push_str(&environment_block(cwd, shell));
     if let Some(project) = project_context(cwd) {
         out.push_str("\n\n");
         out.push_str(&project);
+    } else {
+        out.push_str("\n\n");
+        out.push_str(project_material_trust_block());
     }
     out
 }

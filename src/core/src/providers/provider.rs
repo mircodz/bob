@@ -111,10 +111,43 @@ pub(crate) async fn send_once(
             .filter(|value| !value.is_empty())
             .map(|value| format!(" (request-id: {value})"))
             .unwrap_or_default();
+        let retry_after = parse_retry_after_header(res.headers())
+            .map(|ms| format!(" [retry-after-ms={ms}]"))
+            .unwrap_or_default();
         let body = String::from_utf8_lossy(&response_bytes(res).await?).into_owned();
-        anyhow::bail!("{label} {status}{request_id}: {body}");
+        anyhow::bail!("{label} {status}{request_id}{retry_after}: {body}");
     }
     Ok(res)
+}
+
+fn parse_retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    if let Some(ms) = headers
+        .get("retry-after-ms")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        return Some(ms.min(120_000));
+    }
+    let raw = headers.get("retry-after")?.to_str().ok()?.trim();
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(secs.saturating_mul(1000).min(120_000));
+    }
+    None
+}
+
+pub fn retry_after_delay(message: &str) -> Option<Duration> {
+    let (_, rest) = message.split_once("[retry-after-ms=")?;
+    let (digits, _) = rest.split_once(']')?;
+    let ms = digits.trim().parse::<u64>().ok()?;
+    Some(Duration::from_millis(ms.min(120_000)))
+}
+
+fn jittered_delay(base: Duration) -> Duration {
+    let mut byte = [0u8; 1];
+    let _ = getrandom::getrandom(&mut byte);
+    // ±20% jitter so parallel agents hitting a shared 429 do not retry in lockstep.
+    let factor = 80 + (u64::from(byte[0]) % 41);
+    Duration::from_millis((base.as_millis() as u64).saturating_mul(factor) / 100)
 }
 
 pub(crate) async fn response_json(res: reqwest::Response) -> anyhow::Result<serde_json::Value> {
@@ -141,15 +174,21 @@ pub(crate) async fn generate_with_retry(
     let mut retries = 0;
     loop {
         match provider.generate_once(opts.clone()).await {
-            Err(error) if retries < MAX_RETRIES && is_transient_error(&format!("{error:#}")) => {
-                retries += 1;
-                on_retry(retries);
-                tokio::time::sleep(RETRY_DELAY).await;
+            Err(error) => {
+                let text = format!("{error:#}");
+                if is_transient_error(&text) {
+                    if retries < MAX_RETRIES {
+                        retries += 1;
+                        on_retry(retries);
+                        let base = retry_after_delay(&text).unwrap_or(RETRY_DELAY);
+                        tokio::time::sleep(jittered_delay(base)).await;
+                        continue;
+                    }
+                    return Err(retries_exhausted(error));
+                }
+                return Err(error);
             }
-            Err(error) if retries == MAX_RETRIES && is_transient_error(&format!("{error:#}")) => {
-                return Err(retries_exhausted(error));
-            }
-            result => return result,
+            Ok(completion) => return Ok(completion),
         }
     }
 }
@@ -171,9 +210,13 @@ pub fn is_context_overflow(error: &anyhow::Error) -> bool {
         "input is too long",
         "exceeds the model's maximum",
         "request too large",
+        "request_too_large",
+        "payload too large",
+        "content too large",
     ]
     .iter()
     .any(|pattern| text.contains(pattern))
+        || has_status_code(&text, "413")
 }
 
 pub fn is_transient_error(message: &str) -> bool {
@@ -272,6 +315,7 @@ pub(crate) fn has_status_code(hay: &str, code: &str) -> bool {
                 "http",
                 "status",
                 "error",
+                "failed",
                 "openai",
                 "anthropic",
                 "deepseek",
@@ -449,6 +493,28 @@ mod tests {
             assert_eq!(max_output_tokens_for("CLAUDE-OPUS-4.8"), 32_000);
             assert_eq!(max_output_tokens_for("CLAUDE-SONNET-5"), 64_000);
             assert_eq!(max_output_tokens_for(""), 16_000);
+        }
+
+        #[test]
+        fn classifies_token_refresh_transient_413_overflow_and_retry_after() {
+            assert!(is_transient_error("token refresh failed (429): slow down"));
+            assert!(is_transient_error(
+                "copilot token exchange failed (502 Bad Gateway): bad gateway"
+            ));
+            assert!(is_context_overflow(&anyhow::anyhow!(
+                "openai 413 Payload Too Large: body"
+            )));
+            assert!(is_context_overflow(&anyhow::anyhow!(
+                "anthropic error: request_too_large"
+            )));
+            assert_eq!(
+                retry_after_delay("openai 429 [retry-after-ms=3500]: limit"),
+                Some(Duration::from_millis(3500))
+            );
+            assert_eq!(
+                retry_after_delay("openai 429 [retry-after-ms=999999]: limit"),
+                Some(Duration::from_millis(120_000))
+            );
         }
     }
 

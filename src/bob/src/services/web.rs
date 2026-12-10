@@ -10,10 +10,10 @@ pub(super) fn descriptors() -> Vec<ToolDescriptor> {
             effect: EffectClass::Read,
             spec: ToolSpec {
                 name: "web_fetch".into(),
-                description: "Fetch a specific HTTP(S) URL and return readable text (HTML is stripped). This does not search the web. max_chars bounds the preview; full text is retained. Responses larger than 4 MiB are rejected; requests time out after 30 seconds.".into(),
+                description: "Fetch a specific HTTP(S) URL and return readable text (HTML is stripped). This does not search the web. max_chars bounds the returned text (default 20000). Responses larger than 4 MiB are truncated; requests time out after 30 seconds.".into(),
                 input_schema: json!({"type":"object","additionalProperties":false,"required":["url"],"properties":{
                     "url":{"type":"string"},
-                    "max_chars":{"type":"integer","minimum":1,"maximum":MAX_WEB_PREVIEW_CHARS,"description":"Preview character limit (default 20000)."}
+                    "max_chars":{"type":"integer","minimum":1,"maximum":MAX_WEB_PREVIEW_CHARS,"description":"Maximum characters returned (default 20000)."}
                 }}),
             },
         },
@@ -33,8 +33,12 @@ pub(super) fn descriptors() -> Vec<ToolDescriptor> {
 
 pub(super) async fn execute(client: &WebClient, request: &WebRequest) -> Result<ToolOutcome> {
     let response = client.execute(request).await?;
+    let text = match request {
+        WebRequest::Fetch { .. } => response.preview.clone(),
+        WebRequest::Search { .. } => response.text,
+    };
     Ok(ToolOutcome {
-        text: response.text,
+        text,
         is_error: false,
         interrupted: false,
         presentation: Some(ToolResultPresentation {

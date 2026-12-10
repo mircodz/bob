@@ -88,6 +88,10 @@ enum SyncWork {
 }
 
 impl LspClient {
+    pub fn is_closed(&self) -> bool {
+        self.inner.connection.is_closed()
+    }
+
     pub fn health(&self) -> Health {
         if self.inner.connection.is_closed() {
             return Health::Failed("connection closed".into());
@@ -615,7 +619,11 @@ struct ServerSlot {
     client: Mutex<Option<LspClient>>,
     /// Health mirror for servers that failed before a client existed.
     health: Mutex<Health>,
+    restart_lock: tokio::sync::Mutex<()>,
+    last_restart_failure: Mutex<Option<std::time::Instant>>,
 }
+
+const LSP_RESTART_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl LspManager {
     /// Returns immediately; servers initialize concurrently.
@@ -626,6 +634,8 @@ impl LspManager {
                 cfg: cfg.clone(),
                 client: Mutex::new(None),
                 health: Mutex::new(Health::Starting),
+                restart_lock: tokio::sync::Mutex::new(()),
+                last_restart_failure: Mutex::new(None),
             })
             .collect();
         let mgr = Arc::new(LspManager {
@@ -701,6 +711,74 @@ impl LspManager {
             .iter()
             .find(|s| s.cfg.name == name)
             .and_then(|s| s.client.lock().unwrap().clone())
+    }
+
+    async fn restart_slot_if_closed(&self, index: usize) -> Option<LspClient> {
+        let slot = self.servers.get(index)?;
+        if let Some(client) = slot.client.lock().unwrap().clone() {
+            if !client.is_closed() {
+                return Some(client);
+            }
+        } else {
+            return None;
+        }
+        let _guard = slot.restart_lock.lock().await;
+        if let Some(client) = slot.client.lock().unwrap().clone() {
+            if !client.is_closed() {
+                return Some(client);
+            }
+        }
+        if slot
+            .last_restart_failure
+            .lock()
+            .unwrap()
+            .is_some_and(|at| at.elapsed() < LSP_RESTART_COOLDOWN)
+        {
+            return None;
+        }
+        *slot.health.lock().unwrap() = Health::Starting;
+        match LspClient::start(&slot.cfg, &self.repo_root).await {
+            Ok(client) => {
+                *slot.client.lock().unwrap() = Some(client.clone());
+                *slot.last_restart_failure.lock().unwrap() = None;
+                Some(client)
+            }
+            Err(e) => {
+                *slot.health.lock().unwrap() = Health::Failed(e.to_string());
+                *slot.last_restart_failure.lock().unwrap() = Some(std::time::Instant::now());
+                None
+            }
+        }
+    }
+
+    /// Like `client_for`, transparently restarting a server whose process exited.
+    pub async fn ensure_client_for(&self, path: &Path) -> Option<LspClient> {
+        let ext = path.extension().and_then(|e| e.to_str())?;
+        let mut best: Option<(usize, usize)> = None;
+        for (index, slot) in self.servers.iter().enumerate() {
+            if !slot.cfg.extensions.iter().any(|e| e == ext) {
+                continue;
+            }
+            let root = self.repo_root.join(&slot.cfg.root);
+            if !path.starts_with(&root) {
+                continue;
+            }
+            if slot.client.lock().unwrap().is_none() {
+                continue;
+            }
+            let depth = root.components().count();
+            if best.is_none_or(|(d, _)| depth > d) {
+                best = Some((depth, index));
+            }
+        }
+        let (_, index) = best?;
+        self.restart_slot_if_closed(index).await
+    }
+
+    /// Like `client_by_name`, transparently restarting a server whose process exited.
+    pub async fn ensure_client_by_name(&self, name: &str) -> Option<LspClient> {
+        let index = self.servers.iter().position(|s| s.cfg.name == name)?;
+        self.restart_slot_if_closed(index).await
     }
 }
 

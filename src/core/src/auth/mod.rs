@@ -14,10 +14,28 @@ use std::path::PathBuf;
 pub trait AuthProvider: Send + Sync {
     /// Current bearer token, refreshing if needed.
     async fn token(&self) -> anyhow::Result<String>;
+    /// Invalidate a cached token after an HTTP 401; returns true if a retry with a fresh token is worthwhile.
+    async fn invalidate(&self, _failed: &str) -> bool {
+        false
+    }
     /// Extra headers this backend requires (e.g. Copilot editor headers).
     fn extra_headers(&self) -> Vec<(String, String)> {
         vec![]
     }
+}
+
+pub(crate) fn auth_http_client() -> reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .user_agent(crate::USER_AGENT)
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+        .clone()
 }
 
 pub struct StaticKey(pub String);
@@ -49,6 +67,14 @@ impl AuthProvider for AnthropicOAuth {
     async fn token(&self) -> anyhow::Result<String> {
         anthropic::access_token().await
     }
+
+    async fn invalidate(&self, failed: &str) -> bool {
+        storage::invalidate_token_at(&auth_path(), "anthropic", failed).await
+    }
+}
+
+pub async fn invalidate_openai_token(failed: &str) -> bool {
+    storage::invalidate_token_at(&auth_path(), "openai", failed).await
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -133,7 +159,7 @@ pub struct DeviceCode {
 
 /// Show `user_code` and `verification_uri` before calling `poll_for_token`.
 pub async fn request_device_code(cfg: &DeviceFlowConfig) -> anyhow::Result<DeviceCode> {
-    let client = reqwest::Client::new();
+    let client = auth_http_client();
     let res = client
         .post(&cfg.device_code_url)
         .header("accept", "application/json")
@@ -166,7 +192,7 @@ pub async fn poll_for_token<F: FnMut()>(
     device: &DeviceCode,
     mut on_wait: F,
 ) -> anyhow::Result<String> {
-    let client = reqwest::Client::new();
+    let client = auth_http_client();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(device.expires_in);
     let mut interval = device.interval.max(1);
 
@@ -177,7 +203,7 @@ pub async fn poll_for_token<F: FnMut()>(
         tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
         on_wait();
 
-        let res = client
+        let res = match client
             .post(&cfg.token_url)
             .header("accept", "application/json")
             .header("user-agent", crate::USER_AGENT)
@@ -187,8 +213,15 @@ pub async fn poll_for_token<F: FnMut()>(
                 ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
             ])
             .send()
-            .await?;
-        let v: serde_json::Value = res.json().await?;
+            .await
+        {
+            Ok(res) if res.status().is_server_error() => continue,
+            Ok(res) => res,
+            Err(_) => continue,
+        };
+        let Ok(v) = res.json::<serde_json::Value>().await else {
+            continue;
+        };
 
         if let Some(token) = v["access_token"].as_str() {
             return Ok(token.to_string());
@@ -301,7 +334,9 @@ pub async fn wait_for_callback(port: u16, expected_state: &str) -> anyhow::Resul
             .map_err(|_| anyhow::anyhow!("login timed out waiting for browser redirect"))??;
 
     let mut buf = vec![0u8; 8192];
-    let n = sock.read(&mut buf).await?;
+    let n = tokio::time::timeout(std::time::Duration::from_secs(10), sock.read(&mut buf))
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out reading browser login callback"))??;
     let req = String::from_utf8_lossy(&buf[..n]);
     let result = callback_code(&req, expected_state);
 
@@ -347,7 +382,7 @@ pub async fn exchange_code(
     pkce: &Pkce,
     code: &str,
 ) -> anyhow::Result<serde_json::Value> {
-    let client = reqwest::Client::new();
+    let client = auth_http_client();
     let res = client
         .post(&cfg.token_url)
         .header("accept", "application/json")
@@ -376,7 +411,7 @@ pub async fn refresh_token(
     client_id: &str,
     refresh: &str,
 ) -> anyhow::Result<serde_json::Value> {
-    let client = reqwest::Client::new();
+    let client = auth_http_client();
     let res = client
         .post(token_url)
         .header("accept", "application/json")

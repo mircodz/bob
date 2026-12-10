@@ -296,11 +296,17 @@ fn clean_fragment(frag: &str) -> String {
 }
 
 fn html_to_text(html: &str) -> String {
-    let script = Regex::new(r"(?is)<script.*?</script>").unwrap();
-    let style = Regex::new(r"(?is)<style.*?</style>").unwrap();
-    let tags = Regex::new(r"(?s)<[^>]+>").unwrap();
-    let ws = Regex::new(r"[ \t]+").unwrap();
-    let blanks = Regex::new(r"\n\s*\n\s*\n").unwrap();
+    static SCRIPT: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static STYLE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static TAGS: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static WS: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static BLANKS: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+
+    let script = SCRIPT.get_or_init(|| Regex::new(r"(?is)<script.*?</script>").unwrap());
+    let style = STYLE.get_or_init(|| Regex::new(r"(?is)<style.*?</style>").unwrap());
+    let tags = TAGS.get_or_init(|| Regex::new(r"(?s)<[^>]+>").unwrap());
+    let ws = WS.get_or_init(|| Regex::new(r"[ \t]+").unwrap());
+    let blanks = BLANKS.get_or_init(|| Regex::new(r"\n\s*\n\s*\n").unwrap());
 
     let s = script.replace_all(html, "");
     let s = style.replace_all(&s, "");
@@ -309,7 +315,10 @@ fn html_to_text(html: &str) -> String {
         .replace("&nbsp;", " ")
         .replace("&amp;", "&")
         .replace("&lt;", "<")
-        .replace("&gt;", ">");
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#x27;", "'")
+        .replace("&#39;", "'");
     let s = ws.replace_all(&s, " ");
     let s = blanks.replace_all(&s, "\n\n");
     s.trim().to_string()
