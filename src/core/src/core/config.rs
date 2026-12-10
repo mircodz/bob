@@ -80,8 +80,8 @@ pub struct ProviderTimeoutsConfig {
 impl Default for ProviderTimeoutsConfig {
     fn default() -> Self {
         Self {
-            startup_secs: 120,
-            idle_secs: 120,
+            startup_secs: 300,
+            idle_secs: 600,
         }
     }
 }
@@ -519,8 +519,8 @@ theme = "dark"
 # Legacy top-level bash_executable is accepted, but cannot coexist with [shell].
 
 # [provider_timeouts]
-# startup_secs = 120
-# idle_secs = 120
+# startup_secs = 300
+# idle_secs = 600
 
 [permissions]
 # What to do for a tool call not covered by the lists below: allow | deny | ask.
@@ -1112,7 +1112,7 @@ mod tests {
             toml::from_str("[provider_timeouts]\nstartup_secs = 5").unwrap(),
         );
         assert_eq!(config.provider_timeouts.startup_secs, 5);
-        assert_eq!(config.provider_timeouts.idle_secs, 120);
+        assert_eq!(config.provider_timeouts.idle_secs, 600);
         let config = merge(
             config,
             toml::from_str("[provider_timeouts]\nidle_secs = 9").unwrap(),
@@ -1137,9 +1137,9 @@ mod tests {
                     config.provider_timeouts.idle_secs
                 ),
                 if field == "startup_secs" {
-                    (1, 120)
+                    (1, 600)
                 } else {
-                    (120, 1)
+                    (300, 1)
                 }
             );
         }
@@ -1223,7 +1223,7 @@ mod tests {
                     "allow": ["read_file"],
                     "deny": []
                 },
-                "provider_timeouts": {"startup_secs": 120, "idle_secs": 120},
+                "provider_timeouts": {"startup_secs": 300, "idle_secs": 600},
                 "mcp_servers": [],
                 "lsp_servers": [],
                 "voice": {}
@@ -1416,7 +1416,7 @@ mod tests {
                     "allow": ["read_file", "list_dir", "glob", "grep", "todo_write"],
                     "deny": []
                 },
-                "provider_timeouts": {"startup_secs": 120, "idle_secs": 120},
+                "provider_timeouts": {"startup_secs": 300, "idle_secs": 600},
                 "mcp_servers": [],
                 "lsp_servers": [],
                 "voice": {}

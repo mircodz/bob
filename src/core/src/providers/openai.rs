@@ -51,6 +51,7 @@ pub(crate) fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .user_agent(crate::USER_AGENT)
         .connect_timeout(std::time::Duration::from_secs(20))
+        .tcp_keepalive(std::time::Duration::from_secs(30))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
 }

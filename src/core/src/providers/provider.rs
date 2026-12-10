@@ -14,8 +14,8 @@ pub struct StreamTimeouts {
 impl Default for StreamTimeouts {
     fn default() -> Self {
         Self {
-            startup: Duration::from_secs(120),
-            idle: Duration::from_secs(120),
+            startup: Duration::from_secs(300),
+            idle: Duration::from_secs(600),
         }
     }
 }
