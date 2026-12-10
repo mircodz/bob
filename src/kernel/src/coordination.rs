@@ -270,14 +270,6 @@ fn approval(decision: RuleDecision) -> bool {
     matches!(decision, RuleDecision::Ask | RuleDecision::RequireApproval)
 }
 
-fn bounded(text: &str, max: usize) -> &str {
-    let mut end = text.len().min(max);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
-}
-
 pub(crate) fn list(db: &Connection, source: &ThreadId, input: &Value) -> anyhow::Result<Value> {
     let caller = Caller::load(db, source)?;
     let limit = match input.get("limit") {
@@ -330,8 +322,8 @@ pub(crate) fn list(db: &Connection, source: &ThreadId, input: &Value) -> anyhow:
         let message = agent.message(&caller);
         let stop_reason = caller.denial(true).or((!descendant).then_some("not_a_descendant"));
         json!({
-            "thread_id":agent.thread,"name":bounded(&agent.name,160),"role":bounded(&agent.role,80),
-            "task":agent.task.as_deref().map(|text| bounded(text,240)),"task_is_preview":agent.task.is_some(),
+            "thread_id":agent.thread,"name":crate::titles::prefix(&agent.name,160),"role":crate::titles::prefix(&agent.role,80),
+            "task":agent.task.as_deref().map(|text| crate::titles::prefix(text,240)),"task_is_preview":agent.task.is_some(),
             "parent_thread_id":agent.parent,"root_thread_id":root,"is_root":agent.thread.0==root,
             "is_self":agent.thread==*source,"relationship":relationship,
             "state":agent.state(),"agent_state":agent.agent_state,"run_id":agent.run,"run_state":agent.run_state,

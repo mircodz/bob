@@ -763,8 +763,6 @@ impl Store {
             } => {
                 ensure!(tx.execute("UPDATE sessions SET policy=?1,revision=revision+1 WHERE id=?2 AND revision=?3",params![encode(policy)?,session,expected_revision])?==1,"session policy changed; refresh before updating it");
                 let thread:String=tx.query_row("SELECT id FROM threads WHERE session=?1 AND parent_run IS NULL ORDER BY rowid LIMIT 1",[session],|r|r.get(0))?;
-                tx.execute("UPDATE decisions SET state='stale' WHERE operation IN (SELECT o.id FROM operations o JOIN threads t ON t.id=o.thread WHERE t.session=?1 AND o.state IN ('approval','ready'))",[session])?;
-                tx.execute("UPDATE operations SET state='pending',prepared=NULL WHERE thread IN (SELECT id FROM threads WHERE session=?1) AND state IN ('approval','ready')",[session])?;
                 let mut permissions: crate::PermissionPolicy = decode(tx.query_row(
                     "SELECT permissions FROM sessions WHERE id=?1",
                     [session],

@@ -58,7 +58,10 @@ async fn generate_title(
 
 impl Actor {
     pub(super) fn schedule_title(&mut self) -> anyhow::Result<()> {
-        if !self.options.auto_titles || self.title_worker.is_some() || self.workers.len() >= 16 {
+        if !self.options.auto_titles
+            || self.title_worker.is_some()
+            || self.workers.len() >= super::MAX_ACTIVE_WORKERS
+        {
             return Ok(());
         }
         let Some(selected) = self.selected_session.as_ref() else {
@@ -122,7 +125,7 @@ impl Actor {
         let executor = self.executor.clone();
         let done = self.title_tx.clone();
         let target = session.clone();
-        let task = tokio::spawn(async move {
+        let task = self.spawn_background(async move {
             let (title, usage) = generate_title(executor, request, signal, DEADLINE).await;
             let _ = done
                 .send(TitleFinished {
@@ -152,12 +155,23 @@ impl Actor {
         {
             return Ok(());
         }
+        let data_version = self.db_data_version()?;
+        let session_seq = crate::ownership::sequence(&self.store.db, session)?;
+        if !all
+            && self.title_worker.is_none()
+            && data_version == self.title_checked_version
+            && session_seq == self.title_checked_seq
+        {
+            return Ok(());
+        }
         self.store.ensure_owner()?;
         let pending: bool = self.store.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM session_titles WHERE session=?1 AND state IN ('queued','running'))",
             [session], |r| r.get(0),
         )?;
         if !pending && self.title_worker.is_none() {
+            self.title_checked_version = data_version;
+            self.title_checked_seq = session_seq;
             return Ok(());
         }
         let tx = self

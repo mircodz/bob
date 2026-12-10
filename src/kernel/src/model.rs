@@ -523,3 +523,14 @@ pub struct View {
     pub operations: Vec<OperationSummary>,
     pub error: Option<String>,
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MetadataSnapshot {
+    pub sequence: i64,
+    pub context: ContextSnapshot,
+    pub controls: ControlSnapshot,
+    pub threads: Vec<ThreadDetails>,
+    pub jobs: Vec<crate::JobSummary>,
+    pub queue: crate::QueueSnapshot,
+    pub session: SessionSnapshot,
+}

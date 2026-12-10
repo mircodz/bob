@@ -30,6 +30,7 @@ mod contention_settlement_tests;
 mod conversation_tests;
 #[path = "runtime_model.rs"]
 mod model_runtime;
+pub(crate) use model_runtime::context_snapshot_from;
 #[path = "runtime_scheduling.rs"]
 mod scheduling;
 #[cfg(test)]
@@ -47,6 +48,7 @@ pub struct RuntimeOptions {
 }
 
 const WAIT_NOTICE_AFTER: Duration = Duration::from_secs(5);
+pub(super) const MAX_ACTIVE_WORKERS: usize = 256;
 
 /// Checked on every scheduler tick. The CROSS JOINs make SQLite start from the
 /// small partial indexes of running groups and unsettled workflows; joining
@@ -68,69 +70,10 @@ enum Input {
         Vec<Command>,
         oneshot::Sender<anyhow::Result<Vec<Receipt>>>,
     ),
-    WorkflowQuery(
-        SessionId,
-        WorkflowQuery,
-        oneshot::Sender<anyhow::Result<WorkflowQueryResult>>,
-    ),
-    Jobs(SessionId, oneshot::Sender<anyhow::Result<Vec<JobSummary>>>),
-    Queue(ThreadId, oneshot::Sender<anyhow::Result<Vec<QueuedInput>>>),
-    QueueSnapshot(
-        ThreadId,
-        Vec<CommandId>,
-        oneshot::Sender<anyhow::Result<QueueSnapshot>>,
-    ),
-    JobOutput(
-        JobId,
-        usize,
-        usize,
-        oneshot::Sender<anyhow::Result<TextPage>>,
-    ),
     Command(Command, oneshot::Sender<anyhow::Result<Receipt>>),
-    View(
-        Option<ThreadId>,
-        Option<i64>,
-        usize,
-        oneshot::Sender<anyhow::Result<View>>,
-    ),
-    Transcript(
-        Option<ThreadId>,
-        Option<i64>,
-        usize,
-        oneshot::Sender<anyhow::Result<View>>,
-    ),
-    ApprovalOptions(
-        OperationId,
-        i64,
-        oneshot::Sender<anyhow::Result<ApprovalOptions>>,
-    ),
-    TranscriptAfter(
-        Option<ThreadId>,
-        i64,
-        usize,
-        oneshot::Sender<anyhow::Result<View>>,
-    ),
-    Artifact(
-        ArtifactId,
-        usize,
-        usize,
-        oneshot::Sender<anyhow::Result<String>>,
-    ),
     Catalog(oneshot::Sender<anyhow::Result<Vec<ModelCatalogEntry>>>),
     RefreshModels(oneshot::Sender<anyhow::Result<Vec<ModelCatalogEntry>>>),
-    Sessions(SessionQuery, oneshot::Sender<anyhow::Result<SessionPage>>),
-    Session(SessionId, oneshot::Sender<anyhow::Result<SessionSnapshot>>),
-    Context(ThreadId, oneshot::Sender<anyhow::Result<ContextSnapshot>>),
-    Usage(
-        Option<SessionId>,
-        oneshot::Sender<anyhow::Result<UsageSnapshot>>,
-    ),
     Diagnosis(SessionId, oneshot::Sender<anyhow::Result<Diagnosis>>),
-    ThreadDetails(
-        SessionId,
-        oneshot::Sender<anyhow::Result<Vec<ThreadDetails>>>,
-    ),
-    Controls(ThreadId, oneshot::Sender<anyhow::Result<ControlSnapshot>>),
     Shutdown(oneshot::Sender<anyhow::Result<()>>),
 }
 
@@ -177,8 +120,10 @@ impl Runtime {
     ) -> anyhow::Result<Handle> {
         let reader_path = path.to_owned();
         let path = path.to_owned();
-        let (tx, rx) = mpsc::channel(128);
+        let (tx, rx) = mpsc::channel(512);
         let (ready_tx, ready_rx) = oneshot::channel();
+        let shared_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let actor_error = shared_error.clone();
         let thread = std::thread::Builder::new()
             .name("bob-kernel".into())
             .spawn(move || {
@@ -190,6 +135,14 @@ impl Runtime {
                     }
                 };
                 let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                let worker_threads = std::thread::available_parallelism()
+                    .map(|count| count.get().clamp(2, 8))
+                    .unwrap_or(4);
+                let worker_pool = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(worker_threads)
+                    .thread_name("bob-worker")
                     .enable_all()
                     .build()?;
                 store.db.busy_timeout(Duration::ZERO)?;
@@ -215,13 +168,25 @@ impl Runtime {
                     store.claim = Some(claim);
                 }
                 let mut actor = Actor::new(store, executor)?;
+                actor.worker_handle = Some(worker_pool.handle().clone());
+                actor.shared_error = actor_error;
                 actor.paused = paused;
                 actor.options = options;
-                let _ = ready_tx.send(Ok(actor.live.subscribe()));
-                runtime.block_on(actor.run(rx))
+                let reader_context = crate::read_worker::ReaderContext {
+                    executor: actor.executor.clone(),
+                    catalog: actor.shared_catalog.clone(),
+                    tools: actor.tools.clone(),
+                };
+                let _ = ready_tx.send(Ok((actor.live.subscribe(), reader_context)));
+                let run_result = runtime.block_on(actor.run(rx));
+                drop(runtime);
+                worker_pool.shutdown_timeout(Duration::from_secs(2));
+                run_result
             })?;
-        let live = ready_rx.await.context("kernel initialization stopped")??;
-        let reader = crate::read_worker::Reader::open(&reader_path).await?;
+        let (live, reader_context) = ready_rx.await.context("kernel initialization stopped")??;
+        let reader =
+            crate::read_worker::Reader::open(&reader_path, shared_error, Some(reader_context))
+                .await?;
         Ok(Handle {
             tx,
             live,
@@ -248,22 +213,14 @@ impl Handle {
         session: SessionId,
         query: WorkflowQuery,
     ) -> anyhow::Result<WorkflowQueryResult> {
-        let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(Input::WorkflowQuery(session, query, tx))
-            .await?;
-        rx.await?
+        self.reader.workflow_query(session, query).await
     }
 
     pub async fn jobs(&self, session: SessionId) -> anyhow::Result<Vec<JobSummary>> {
-        let (tx, rx) = oneshot::channel();
-        self.tx.send(Input::Jobs(session, tx)).await?;
-        rx.await?
+        self.reader.jobs(session).await
     }
     pub async fn queue(&self, thread: ThreadId) -> anyhow::Result<Vec<QueuedInput>> {
-        let (tx, rx) = oneshot::channel();
-        self.tx.send(Input::Queue(thread, tx)).await?;
-        rx.await?
+        self.reader.queue(thread).await
     }
     pub async fn queue_snapshot(
         &self,
@@ -271,11 +228,7 @@ impl Handle {
         tracked: Vec<CommandId>,
     ) -> anyhow::Result<QueueSnapshot> {
         ensure!(tracked.len() <= 1024, "too many tracked submissions");
-        let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(Input::QueueSnapshot(thread, tracked, tx))
-            .await?;
-        rx.await?
+        self.reader.queue_snapshot(thread, tracked).await
     }
     pub async fn tool_input(&self, operation: OperationId) -> anyhow::Result<Value> {
         self.reader.tool_input(operation).await
@@ -286,11 +239,7 @@ impl Handle {
         offset: usize,
         limit: usize,
     ) -> anyhow::Result<TextPage> {
-        let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(Input::JobOutput(job, offset, limit, tx))
-            .await?;
-        rx.await?
+        self.reader.job_output(job, offset, limit).await
     }
     pub fn subscribe(&self) -> watch::Receiver<Arc<LiveSnapshot>> {
         self.live.clone()
@@ -307,9 +256,7 @@ impl Handle {
         before: Option<i64>,
         limit: usize,
     ) -> anyhow::Result<View> {
-        let (tx, rx) = oneshot::channel();
-        self.tx.send(Input::View(thread, before, limit, tx)).await?;
-        rx.await?
+        self.reader.view(thread, before, limit).await
     }
     pub async fn transcript(
         &self,
@@ -317,22 +264,14 @@ impl Handle {
         before: Option<i64>,
         limit: usize,
     ) -> anyhow::Result<View> {
-        let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(Input::Transcript(thread, before, limit, tx))
-            .await?;
-        rx.await?
+        self.reader.transcript(thread, before, limit).await
     }
     pub async fn approval_options(
         &self,
         operation: OperationId,
         revision: i64,
     ) -> anyhow::Result<ApprovalOptions> {
-        let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(Input::ApprovalOptions(operation, revision, tx))
-            .await?;
-        rx.await?
+        self.reader.approval_options(operation, revision).await
     }
     pub async fn transcript_after(
         &self,
@@ -340,11 +279,7 @@ impl Handle {
         after: i64,
         limit: usize,
     ) -> anyhow::Result<View> {
-        let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(Input::TranscriptAfter(thread, after, limit, tx))
-            .await?;
-        rx.await?
+        self.reader.transcript_after(thread, after, limit).await
     }
     pub async fn entry_text(
         &self,
@@ -363,9 +298,7 @@ impl Handle {
         offset: usize,
         limit: usize,
     ) -> anyhow::Result<String> {
-        let (tx, rx) = oneshot::channel();
-        self.tx.send(Input::Artifact(id, offset, limit, tx)).await?;
-        rx.await?
+        self.reader.artifact(id, offset, limit).await
     }
     pub async fn tool_output(
         &self,
@@ -386,29 +319,30 @@ impl Handle {
         rx.await?
     }
     pub async fn sessions(&self, query: SessionQuery) -> anyhow::Result<SessionPage> {
-        let (tx, rx) = oneshot::channel();
-        self.tx.send(Input::Sessions(query, tx)).await?;
-        rx.await?
+        self.reader.sessions(query).await
     }
     pub async fn session(&self, session: SessionId) -> anyhow::Result<SessionSnapshot> {
-        let (tx, rx) = oneshot::channel();
-        self.tx.send(Input::Session(session, tx)).await?;
-        rx.await?
+        self.reader.session(session).await
     }
     pub async fn context(&self, thread: ThreadId) -> anyhow::Result<ContextSnapshot> {
-        let (tx, rx) = oneshot::channel();
-        self.tx.send(Input::Context(thread, tx)).await?;
-        rx.await?
+        self.reader.context(thread).await
+    }
+    pub async fn metadata_snapshot(
+        &self,
+        session: SessionId,
+        thread: ThreadId,
+        tracked: Vec<CommandId>,
+    ) -> anyhow::Result<MetadataSnapshot> {
+        ensure!(tracked.len() <= 1024, "too many tracked submissions");
+        self.reader
+            .metadata_snapshot(session, thread, tracked)
+            .await
     }
     pub async fn usage(&self, session: SessionId) -> anyhow::Result<UsageSnapshot> {
-        let (tx, rx) = oneshot::channel();
-        self.tx.send(Input::Usage(Some(session), tx)).await?;
-        rx.await?
+        self.reader.usage(Some(session)).await
     }
     pub async fn usage_all(&self) -> anyhow::Result<UsageSnapshot> {
-        let (tx, rx) = oneshot::channel();
-        self.tx.send(Input::Usage(None, tx)).await?;
-        rx.await?
+        self.reader.usage(None).await
     }
     pub async fn diagnose(&self, session: SessionId) -> anyhow::Result<Diagnosis> {
         let (tx, rx) = oneshot::channel();
@@ -416,14 +350,10 @@ impl Handle {
         rx.await?
     }
     pub async fn thread_details(&self, session: SessionId) -> anyhow::Result<Vec<ThreadDetails>> {
-        let (tx, rx) = oneshot::channel();
-        self.tx.send(Input::ThreadDetails(session, tx)).await?;
-        rx.await?
+        self.reader.thread_details(session).await
     }
     pub async fn controls(&self, thread: ThreadId) -> anyhow::Result<ControlSnapshot> {
-        let (tx, rx) = oneshot::channel();
-        self.tx.send(Input::Controls(thread, tx)).await?;
-        rx.await?
+        self.reader.controls(thread).await
     }
     pub async fn shutdown(&self) -> anyhow::Result<()> {
         let (tx, rx) = oneshot::channel();
@@ -465,7 +395,8 @@ struct Actor {
     executor: Arc<dyn Executor>,
     models: Vec<ModelInfo>,
     model_catalog: Vec<ModelCatalogEntry>,
-    tools: HashMap<String, ToolDescriptor>,
+    shared_catalog: Arc<Mutex<Vec<ModelCatalogEntry>>>,
+    tools: Arc<HashMap<String, ToolDescriptor>>,
     validators: HashMap<String, jsonschema::Validator>,
     workers: HashMap<OperationId, Worker>,
     waiting: HashMap<OperationId, (Instant, bool)>,
@@ -483,6 +414,13 @@ struct Actor {
     paused: bool,
     selected_session: Option<SessionId>,
     published_session_sequence: i64,
+    worker_handle: Option<tokio::runtime::Handle>,
+    shared_error: Arc<Mutex<Option<String>>>,
+    workers_dirty: bool,
+    cancel_checked_version: i64,
+    cancel_checked_seq: i64,
+    title_checked_version: i64,
+    title_checked_seq: i64,
     error: Option<String>,
 }
 struct Op {
@@ -526,6 +464,9 @@ impl Actor {
         }
         self.models = models;
         self.model_catalog = catalog.clone();
+        if let Ok(mut shared) = self.shared_catalog.lock() {
+            *shared = catalog.clone();
+        }
         Ok(catalog)
     }
     fn model_capabilities(&self, model: &str) -> ModelCapabilities {
@@ -599,7 +540,7 @@ impl Actor {
         }
         let selected_session = store.claim.as_ref().map(|claim| claim.session().clone());
         let sequence = durable_sequence(&store.db)?;
-        let (progress_tx, progress_rx) = mpsc::channel(64);
+        let (progress_tx, progress_rx) = mpsc::channel(512);
         let (title_tx, title_rx) = mpsc::channel(1);
         let mut actor = Self {
             live: LiveProjection::new(sequence),
@@ -608,7 +549,8 @@ impl Actor {
             executor,
             models,
             model_catalog: Vec::new(),
-            tools,
+            shared_catalog: Arc::new(Mutex::new(Vec::new())),
+            tools: Arc::new(tools),
             validators,
             workers: HashMap::new(),
             waiting: HashMap::new(),
@@ -623,14 +565,108 @@ impl Actor {
             paused: false,
             selected_session,
             published_session_sequence: -1,
+            worker_handle: None,
+            shared_error: Arc::new(Mutex::new(None)),
+            workers_dirty: false,
+            cancel_checked_version: -1,
+            cancel_checked_seq: -1,
+            title_checked_version: -1,
+            title_checked_seq: -1,
             error: None,
         };
         actor.refresh_models()?;
         Ok(actor)
     }
 
+    pub(super) fn db_data_version(&self) -> anyhow::Result<i64> {
+        Ok(self
+            .store
+            .db
+            .query_row("PRAGMA data_version", [], |r| r.get(0))?)
+    }
+
+    fn set_error(&mut self, error: String) {
+        if let Ok(mut guard) = self.shared_error.lock() {
+            *guard = Some(error.clone());
+        }
+        self.error = Some(error);
+    }
+
+    pub(super) fn spawn_background<Fut>(&self, future: Fut) -> tokio::task::JoinHandle<()>
+    where
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        if let Some(handle) = &self.worker_handle {
+            handle.spawn(future)
+        } else {
+            tokio::spawn(future)
+        }
+    }
+
+    fn handle_input(
+        &mut self,
+        input: Input,
+        closing: &mut Option<Instant>,
+        shutdown: &mut Vec<oneshot::Sender<anyhow::Result<()>>>,
+        pending_commands: &mut std::collections::VecDeque<(Input, Instant)>,
+    ) {
+        match input {
+            input @ Input::Activate(..) | input @ Input::Command(..) => {
+                if closing.is_some() {
+                    match input {
+                        Input::Activate(_, _, reply) => {
+                            let _ = reply.send(Err(anyhow::anyhow!("kernel is closing")));
+                        }
+                        Input::Command(_, reply) => {
+                            let _ = reply.send(Err(anyhow::anyhow!("kernel is closing")));
+                        }
+                        _ => unreachable!(),
+                    }
+                } else if pending_commands.len() < 512 {
+                    pending_commands.push_back((input, Instant::now()));
+                } else {
+                    match input {
+                        Input::Activate(_, _, reply) => {
+                            let _ =
+                                reply.send(Err(anyhow::anyhow!("kernel command queue is full")));
+                        }
+                        Input::Command(_, reply) => {
+                            let _ =
+                                reply.send(Err(anyhow::anyhow!("kernel command queue is full")));
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            Input::RefreshModels(reply) => {
+                let _ = reply.send(self.refresh_models());
+            }
+            Input::Catalog(reply) => {
+                let _ = reply.send(Ok(self.model_catalog.clone()));
+            }
+            Input::Diagnosis(session, reply) => {
+                let _ = reply.send(self.diagnosis(&session));
+            }
+            Input::Shutdown(reply) => {
+                shutdown.retain(|reply| !reply.is_closed());
+                let start = closing.get_or_insert_with(Instant::now);
+                if start.elapsed() >= Duration::from_secs(5) {
+                    let _ = reply.send(Err(anyhow::anyhow!(
+                        "kernel shutdown is still settling; session ownership retained"
+                    )));
+                } else if shutdown.len() < 128 {
+                    shutdown.push(reply);
+                } else {
+                    let _ = reply.send(Err(anyhow::anyhow!(
+                        "kernel shutdown reply queue is full; shutdown continues"
+                    )));
+                }
+            }
+        }
+    }
+
     async fn run(mut self, mut inputs: mpsc::Receiver<Input>) -> anyhow::Result<()> {
-        let (done_tx, mut done_rx) = mpsc::channel::<Finished>(64);
+        let (done_tx, mut done_rx) = mpsc::channel::<Finished>(512);
         let mut tick = tokio::time::interval(Duration::from_millis(25));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_publish = Instant::now();
@@ -642,67 +678,62 @@ impl Actor {
         let mut pending_progress = std::collections::VecDeque::new();
         let mut pending_title = None;
         let mut next_retry = Instant::now();
+        let mut command_replies = Vec::new();
+        let mut activate_replies = Vec::new();
         loop {
             tokio::select! {
-                input=inputs.recv(), if inputs_open=>match input {
-                    Some(Input::WorkflowQuery(session,query,reply))=>{let _=reply.send(crate::workflow_view::query(&self.store.db,&session,&query));}
-                    Some(Input::Jobs(session,reply))=>{let _=reply.send(crate::jobs::list(&self.store.db,&session));}
-                    Some(Input::Queue(thread,reply))=>{let _=reply.send(crate::jobs::queue(&self.store.db,&thread));}
-                    Some(Input::QueueSnapshot(thread,tracked,reply))=>{let _=reply.send(crate::jobs::queue_snapshot(&self.store.db,&thread,&tracked));}
-                    Some(Input::JobOutput(job,offset,limit,reply))=>{let _=reply.send(crate::jobs::page(&self.store.db,&job,offset,limit));}
-                    Some(input @ Input::Activate(..)) | Some(input @ Input::Command(..)) => {
-                        if closing.is_some() {
-                            match input {
-                                Input::Activate(_,_,reply) => {let _ = reply.send(Err(anyhow::anyhow!("kernel is closing")));}
-                                Input::Command(_,reply) => {let _ = reply.send(Err(anyhow::anyhow!("kernel is closing")));}
-                                _ => unreachable!(),
-                            }
-                        } else if pending_commands.len() < 128 {
-                            pending_commands.push_back((input, Instant::now()));
-                        } else {
-                            match input {
-                                Input::Activate(_,_,reply) => {let _ = reply.send(Err(anyhow::anyhow!("kernel command queue is full")));}
-                                Input::Command(_,reply) => {let _ = reply.send(Err(anyhow::anyhow!("kernel command queue is full")));}
-                                _ => unreachable!(),
-                            }
-                        }
-                    }
-                    Some(Input::View(thread,before,limit,reply))=>{let _=reply.send(self.store.view(thread,before,limit,self.error.clone()));}
-                    Some(Input::Transcript(thread,before,limit,reply))=>{let _=reply.send(self.store.transcript(thread,before,limit,self.error.clone()));}
-                    Some(Input::ApprovalOptions(operation,revision,reply))=>{let _=reply.send(crate::approvals::options(&self.store.db,&operation,revision));}
-                    Some(Input::TranscriptAfter(thread,after,limit,reply))=>{let _=reply.send(self.store.transcript_after(thread,after,limit,self.error.clone()));}
-                    Some(Input::Artifact(id,offset,limit,reply))=>{let _=reply.send(self.store.artifact_page(&id,offset,limit));}
-                    Some(Input::RefreshModels(reply))=>{let _=reply.send(self.refresh_models());}
-                    Some(Input::Catalog(reply))=>{let _=reply.send(Ok(self.model_catalog.clone()));}
-                    Some(Input::Sessions(query,reply))=>{let _=reply.send(crate::sessions::sessions(&self.store.db,query));}
-                    Some(Input::Session(id,reply))=>{let _=reply.send(crate::sessions::session(&self.store.db,&id));}
-                    Some(Input::Context(thread,reply))=>{let _=reply.send(self.context_snapshot(&thread));}
-                    Some(Input::Usage(id,reply))=>{let _=reply.send(crate::sessions::usage(&self.store.db,id.as_ref()));}
-                    Some(Input::Diagnosis(session,reply))=>{let _=reply.send(self.diagnosis(&session));}
-                    Some(Input::ThreadDetails(id,reply))=>{let _=reply.send(crate::sessions::thread_details(&self.store.db,&id));}
-                    Some(Input::Controls(thread,reply))=>{let _=reply.send(crate::controls::snapshot(&self.store.db,&thread));}
-                    Some(Input::Shutdown(reply))=>{
-                        shutdown.retain(|reply| !reply.is_closed());
-                        let start = closing.get_or_insert_with(Instant::now);
-                        if start.elapsed() >= Duration::from_secs(5) {
-                            let _ = reply.send(Err(anyhow::anyhow!("kernel shutdown is still settling; session ownership retained")));
-                        } else if shutdown.len() < 128 {
-                            shutdown.push(reply);
-                        } else {
-                            let _ = reply.send(Err(anyhow::anyhow!("kernel shutdown reply queue is full; shutdown continues")));
-                        }
-                    }
-                    None=>{
+                input = inputs.recv(), if inputs_open => match input {
+                    Some(input) => self.handle_input(input, &mut closing, &mut shutdown, &mut pending_commands),
+                    None => {
                         inputs_open = false;
                         closing.get_or_insert_with(Instant::now);
-                    },
+                    }
                 },
-                Some(finished)=done_rx.recv()=>{
+                Some(finished) = done_rx.recv() => {
                     if self.workers.contains_key(&finished.id) { pending_results.push_back(finished); }
                 }
-                Some(finished)=self.title_rx.recv()=>{ pending_title=Some(finished); }
-                Some(progress)=self.progress_rx.recv(), if pending_progress.len() < 64=>{ pending_progress.push_back(progress); }
-                _=tick.tick()=>{}
+                Some(finished) = self.title_rx.recv() => { pending_title = Some(finished); }
+                Some(progress) = self.progress_rx.recv(), if pending_progress.len() < 512 => {
+                    pending_progress.push_back(progress);
+                }
+                _ = tick.tick() => {}
+            }
+            if inputs_open {
+                for _ in 0..64 {
+                    match inputs.try_recv() {
+                        Ok(input) => self.handle_input(
+                            input,
+                            &mut closing,
+                            &mut shutdown,
+                            &mut pending_commands,
+                        ),
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            inputs_open = false;
+                            closing.get_or_insert_with(Instant::now);
+                            break;
+                        }
+                    }
+                }
+            }
+            for _ in 0..128 {
+                let Ok(finished) = done_rx.try_recv() else {
+                    break;
+                };
+                if self.workers.contains_key(&finished.id) {
+                    pending_results.push_back(finished);
+                }
+            }
+            if pending_title.is_none() {
+                if let Ok(finished) = self.title_rx.try_recv() {
+                    pending_title = Some(finished);
+                }
+            }
+            while pending_progress.len() < 512 {
+                let Ok(progress) = self.progress_rx.try_recv() else {
+                    break;
+                };
+                pending_progress.push_back(progress);
             }
             if closing.is_some() {
                 for (input, _) in pending_commands.drain(..) {
@@ -738,6 +769,8 @@ impl Actor {
                                 pending_commands
                                     .push_front((Input::Command(command, reply), since));
                                 busy = true;
+                            } else if result.is_ok() {
+                                command_replies.push((reply, result));
                             } else {
                                 let _ = reply.send(result);
                             }
@@ -752,6 +785,8 @@ impl Actor {
                                     since,
                                 ));
                                 busy = true;
+                            } else if result.is_ok() {
+                                activate_replies.push((reply, result));
                             } else {
                                 let _ = reply.send(result);
                             }
@@ -772,7 +807,7 @@ impl Actor {
                             break;
                         }
                         Err(error) => {
-                            self.error = Some(format!("{error:#}"));
+                            self.set_error(format!("{error:#}"));
                             break;
                         }
                     }
@@ -784,24 +819,31 @@ impl Actor {
                         }
                         Err(error) if crate::ownership::busy(&error) => busy = true,
                         Err(error) => {
-                            self.error = Some(format!("{error:#}"));
+                            self.set_error(format!("{error:#}"));
                         }
                     }
                 }
-                while let Some(progress) = pending_progress.front() {
+                if !busy && !pending_progress.is_empty() {
+                    let batch: Vec<&ProgressUpdate> = pending_progress.iter().collect();
                     let result = self
                         .store
                         .ensure_owner()
-                        .and_then(|()| crate::jobs::append_data(&mut self.store.db, progress));
+                        .and_then(|()| crate::jobs::append_data_batch(&mut self.store.db, &batch));
                     if result.as_ref().err().is_some_and(crate::ownership::busy) {
                         busy = true;
-                        break;
+                    } else {
+                        let error_text = result.err().map(|error| format!("{error:#}"));
+                        if let Some(error) = &error_text {
+                            self.set_error(error.clone());
+                        }
+                        for progress in pending_progress.drain(..) {
+                            let reply = match &error_text {
+                                Some(error) => Err(anyhow::anyhow!("{error}")),
+                                None => Ok(()),
+                            };
+                            let _ = progress.reply.send(reply);
+                        }
                     }
-                    if let Err(error) = &result {
-                        self.error = Some(format!("{error:#}"));
-                    }
-                    let progress = pending_progress.pop_front().unwrap();
-                    let _ = progress.reply.send(result);
                 }
                 if busy {
                     next_retry = Instant::now() + Duration::from_millis(25);
@@ -811,13 +853,13 @@ impl Actor {
             if let Err(error) = self.cancel_stopped(closing.is_some() || self.error.is_some()) {
                 cancellations_settled = false;
                 if !crate::ownership::busy(&error) {
-                    self.error = Some(format!("{error:#}"));
+                    self.set_error(format!("{error:#}"));
                 }
             }
             if let Err(error) = self.cancel_titles(closing.is_some() || self.error.is_some()) {
                 cancellations_settled = false;
                 if !crate::ownership::busy(&error) {
-                    self.error = Some(format!("{error:#}"));
+                    self.set_error(format!("{error:#}"));
                 }
             }
             if let Some(error) = &self.error {
@@ -829,8 +871,9 @@ impl Actor {
             }
             if let Err(error) = self.publish_live() {
                 if !crate::ownership::busy(&error) {
-                    self.error = Some(format!("{error:#}"));
-                    self.live.fail(&format!("{error:#}"));
+                    let msg = format!("{error:#}");
+                    self.set_error(msg.clone());
+                    self.live.fail(&msg);
                 }
             }
             if let Some(start) = closing {
@@ -853,10 +896,31 @@ impl Actor {
             } else if !self.paused && self.error.is_none() {
                 if let Err(error) = self.schedule(&done_tx).and_then(|()| self.schedule_title()) {
                     if !crate::ownership::busy(&error) {
-                        self.error = Some(format!("{error:#}"));
+                        self.set_error(format!("{error:#}"));
+                    }
+                }
+                if !command_replies.is_empty() || !activate_replies.is_empty() {
+                    if let Err(error) = self.publish_live() {
+                        if !crate::ownership::busy(&error) {
+                            let msg = format!("{error:#}");
+                            self.set_error(msg.clone());
+                            self.live.fail(&msg);
+                        }
                     }
                 }
             }
+            for (reply, result) in command_replies.drain(..) {
+                let _ = reply.send(result);
+            }
+            for (reply, result) in activate_replies.drain(..) {
+                let _ = reply.send(result);
+            }
+        }
+        for (reply, result) in command_replies.drain(..) {
+            let _ = reply.send(result);
+        }
+        for (reply, result) in activate_replies.drain(..) {
+            let _ = reply.send(result);
         }
         self.publish_live()?;
         // Reopening distinguishes unfinished dispatch from committed outcomes.
@@ -891,36 +955,81 @@ impl Actor {
                 let _ = worker.cancel.send(true);
             }
         }
-        if self.selected_session.is_none() {
+        let Some(session) = self.selected_session.clone() else {
+            return Ok(());
+        };
+        if !all && self.workers.is_empty() {
             return Ok(());
         }
-        self.store.ensure_owner()?;
-        ensure!(
-            self.store.claim.as_ref().map(|owner| owner.session())
-                == self.selected_session.as_ref(),
-            "selected session is not owned"
-        );
-        if all {
-            // Agent groups and background turns resume after a restart; only
-            // shell processes end with this process.
-            self.store.db.execute(
-                "UPDATE jobs SET state='stopping' WHERE state IN ('queued','running') AND session=?1 AND kind='shell'",
-                [self.selected_session.as_ref()],
-            )?;
-        }
+        let data_version = self.db_data_version()?;
+        let session_seq = crate::ownership::sequence(&self.store.db, &session)?;
+        let need_db_check = all
+            || self.workers_dirty
+            || data_version != self.cancel_checked_version
+            || session_seq != self.cancel_checked_seq;
         let mut expired = Vec::new();
-        for (id, worker) in &mut self.workers {
-            let active: bool = self.store.db.query_row(
-                "SELECT r.state='active' AND o.epoch=c.epoch AND (o.profile_revision=t.profile_revision OR o.name='compact') FROM operations o JOIN runs r ON r.id=o.run JOIN contexts c ON c.thread=o.thread JOIN threads t ON t.id=o.thread WHERE o.id=?1",
-                [id],
-                |r| r.get(0),
-            )?;
-            let job_active: Option<bool> = self.store.db.query_row("SELECT j.state='running' AND j.epoch=c.epoch FROM jobs j JOIN contexts c ON c.thread=j.thread WHERE j.operation=?1 AND j.kind='shell' AND j.background=1",[id],|r|r.get(0)).optional()?;
-            if all || !job_active.unwrap_or(active) {
-                self.live.stop(id);
-                worker.cancelled_at.get_or_insert_with(Instant::now);
-                let _ = worker.cancel.send(true);
+        if need_db_check {
+            self.store.ensure_owner()?;
+            ensure!(
+                self.store.claim.as_ref().map(|owner| owner.session()) == Some(&session),
+                "selected session is not owned"
+            );
+            if all {
+                // Agent groups and background turns resume after a restart; only
+                // shell processes end with this process.
+                self.store.db.execute(
+                    "UPDATE jobs SET state='stopping' WHERE state IN ('queued','running') AND session=?1 AND kind='shell'",
+                    [&session],
+                )?;
             }
+            if !self.workers.is_empty() {
+                let worker_ids: Vec<&str> = self.workers.keys().map(|id| id.0.as_str()).collect();
+                let placeholders = vec!["?"; worker_ids.len()].join(",");
+                let mut op_active: HashMap<OperationId, bool> =
+                    HashMap::with_capacity(worker_ids.len());
+                {
+                    let sql = format!(
+                        "SELECT o.id, r.state='active' AND o.epoch=c.epoch AND (o.profile_revision=t.profile_revision OR o.name='compact') FROM operations o JOIN runs r ON r.id=o.run JOIN contexts c ON c.thread=o.thread JOIN threads t ON t.id=o.thread WHERE o.id IN ({placeholders})"
+                    );
+                    let mut stmt = self.store.db.prepare(&sql)?;
+                    let rows = stmt
+                        .query_map(rusqlite::params_from_iter(worker_ids.iter()), |r| {
+                            Ok((OperationId(r.get(0)?), r.get::<_, bool>(1)?))
+                        })?;
+                    for row in rows {
+                        let (id, active) = row?;
+                        op_active.insert(id, active);
+                    }
+                }
+                let mut job_active: HashMap<OperationId, bool> = HashMap::new();
+                {
+                    let sql = format!(
+                        "SELECT j.operation, j.state='running' AND j.epoch=c.epoch FROM jobs j JOIN contexts c ON c.thread=j.thread WHERE j.operation IN ({placeholders}) AND j.kind='shell' AND j.background=1"
+                    );
+                    let mut stmt = self.store.db.prepare(&sql)?;
+                    let rows = stmt
+                        .query_map(rusqlite::params_from_iter(worker_ids.iter()), |r| {
+                            Ok((OperationId(r.get(0)?), r.get::<_, bool>(1)?))
+                        })?;
+                    for row in rows {
+                        let (id, active) = row?;
+                        job_active.insert(id, active);
+                    }
+                }
+                for (id, worker) in &mut self.workers {
+                    let active = op_active.get(id).copied().unwrap_or(false);
+                    if all || !job_active.get(id).copied().unwrap_or(active) {
+                        self.live.stop(id);
+                        worker.cancelled_at.get_or_insert_with(Instant::now);
+                        let _ = worker.cancel.send(true);
+                    }
+                }
+            }
+            self.workers_dirty = false;
+            self.cancel_checked_version = data_version;
+            self.cancel_checked_seq = session_seq;
+        }
+        for (id, worker) in &self.workers {
             if worker.task.is_finished() {
                 continue;
             }
@@ -970,7 +1079,7 @@ impl Actor {
         crate::delegation::advance_groups(&tx, session)?;
         crate::workflow::cleanup(&tx, session, &self.models)?;
         let ready: Vec<(String, String)> = {
-            let mut stmt=tx.prepare("SELECT t.id,s.id FROM threads t JOIN submissions s ON s.rowid=(SELECT MIN(x.rowid) FROM submissions x WHERE x.thread=t.id AND x.state='queued') WHERE t.held=0 AND (?1 IS NOT NULL AND t.session=?1) AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.thread=t.id AND o.state='unknown') AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.thread=t.id AND r.state IN ('active','interrupted','stopping')) ORDER BY s.rowid LIMIT 16")?;
+            let mut stmt=tx.prepare("SELECT t.id,s.id FROM threads t JOIN submissions s ON s.rowid=(SELECT MIN(x.rowid) FROM submissions x WHERE x.thread=t.id AND x.state='queued') WHERE t.held=0 AND (?1 IS NOT NULL AND t.session=?1) AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.thread=t.id AND o.state='unknown') AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.thread=t.id AND r.state IN ('active','interrupted','stopping')) ORDER BY s.rowid LIMIT 128")?;
             let rows = stmt.query_map([self.selected_session.as_ref()], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })?;
@@ -993,7 +1102,7 @@ impl Actor {
         }
         tx.commit()?;
         let runs: Vec<(i64, String, String)> = {
-            let mut stmt=self.store.db.prepare("SELECT ordinal,id,thread FROM runs WHERE state IN ('active','stopping') AND ordinal>?1 AND (?2 IS NOT NULL AND thread IN (SELECT id FROM threads WHERE session=?2)) ORDER BY ordinal LIMIT 32")?;
+            let mut stmt=self.store.db.prepare("SELECT ordinal,id,thread FROM runs WHERE state IN ('active','stopping') AND ordinal>?1 AND (?2 IS NOT NULL AND thread IN (SELECT id FROM threads WHERE session=?2)) ORDER BY ordinal LIMIT 256")?;
             let rows = stmt.query_map(params![self.run_cursor, self.selected_session], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })?;
@@ -1078,7 +1187,7 @@ impl Actor {
                 }
                 continue;
             }
-            if self.workers.len() >= 16 {
+            if self.workers.len() >= MAX_ACTIVE_WORKERS {
                 break;
             }
             if let Some(op) = self.next_operation(&run)? {
@@ -1384,7 +1493,16 @@ impl Actor {
                 drop(tx);
                 return self.note_waiting(&op);
             }
-            self.waiting.remove(&op.id);
+            if self
+                .waiting
+                .remove(&op.id)
+                .is_some_and(|(_, noticed)| noticed)
+            {
+                tx.execute(
+                    "DELETE FROM entries WHERE kind='notice' AND operation=?1",
+                    [&op.id],
+                )?;
+            }
             let background =
                 op.name == "bash" && op.input["run_in_background"].as_bool() == Some(true);
             if background {
@@ -1447,7 +1565,7 @@ impl Actor {
     {
         let (cancel, signal) = watch::channel(false);
         let worker_id = id.clone();
-        let task = tokio::spawn(async move {
+        let task = self.spawn_background(async move {
             let result = std::panic::AssertUnwindSafe(f(signal))
                 .catch_unwind()
                 .await
@@ -1463,6 +1581,7 @@ impl Actor {
                 })
                 .await;
         });
+        self.workers_dirty = true;
         self.workers.insert(
             id,
             Worker {
@@ -1494,7 +1613,16 @@ impl Actor {
             ),
             None => format!("{} is waiting for an earlier tool call to finish.", op.name),
         };
-        entry(&tx, &op.thread, "notice", &text, EntryData::default())?;
+        entry(
+            &tx,
+            &op.thread,
+            "notice",
+            &text,
+            EntryData {
+                operation: Some(&op.id),
+                ..Default::default()
+            },
+        )?;
         change(&tx, Some(&op.thread), "operation_updated", &op.id.0)?;
         tx.commit()?;
         self.waiting.insert(op.id.clone(), (since, true));
@@ -1502,11 +1630,20 @@ impl Actor {
     }
 
     fn fail_tool(&mut self, op: &Op, text: &str) -> anyhow::Result<()> {
-        self.waiting.remove(&op.id);
+        let had_notice = self
+            .waiting
+            .remove(&op.id)
+            .is_some_and(|(_, noticed)| noticed);
         let tx = self
             .store
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if had_notice {
+            tx.execute(
+                "DELETE FROM entries WHERE kind='notice' AND operation=?1",
+                [&op.id],
+            )?;
+        }
         crate::workflow::fail(&tx, &op.id, text)?;
         finish_tool_entry(&tx, &op.id, text, true)?;
         tx.execute("UPDATE operations SET state='failed' WHERE id=?1", [&op.id])?;
@@ -2300,7 +2437,7 @@ fn contained(error: anyhow::Error) -> anyhow::Result<anyhow::Error> {
     }
 }
 
-fn durable_sequence(db: &rusqlite::Connection) -> anyhow::Result<i64> {
+pub(crate) fn durable_sequence(db: &rusqlite::Connection) -> anyhow::Result<i64> {
     Ok(db.query_row("SELECT COALESCE(MAX(seq),0) FROM changes", [], |r| r.get(0))?)
 }
 

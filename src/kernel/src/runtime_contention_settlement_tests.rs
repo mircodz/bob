@@ -73,7 +73,9 @@ async fn shutdown_retains_worker_and_owner_past_reply_deadline_until_unknown_com
     let handle = Handle {
         tx,
         live: actor.live.subscribe(),
-        reader: crate::read_worker::Reader::open(&path).await.unwrap(),
+        reader: crate::read_worker::Reader::open(&path, actor.shared_error.clone(), None)
+            .await
+            .unwrap(),
         thread: Arc::new(Mutex::new(Some(std::thread::spawn(|| Ok(()))))),
     };
     let blocker = rusqlite::Connection::open(&path).unwrap();
@@ -176,9 +178,13 @@ async fn shutdown_joins_a_closed_reply_and_propagates_actor_failure() {
         let handle = Handle {
             tx,
             live,
-            reader: crate::read_worker::Reader::open(&dir.0.join("lab.db"))
-                .await
-                .unwrap(),
+            reader: crate::read_worker::Reader::open(
+                &dir.0.join("lab.db"),
+                Arc::new(Mutex::new(None)),
+                None,
+            )
+            .await
+            .unwrap(),
             thread: Arc::new(Mutex::new(Some(thread))),
         };
         let result = tokio::time::timeout(Duration::from_secs(2), handle.shutdown())

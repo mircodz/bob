@@ -923,7 +923,7 @@ async fn only_ordinary_root_submissions_reserve_a_title() {
 async fn title_concurrency_is_one_and_waits_for_normal_worker_capacity() {
     let (_dir, mut actor, root, _) = setup(0);
     submit(&mut actor, &root, "One title request only");
-    for _ in 0..16 {
+    for _ in 0..crate::runtime::MAX_ACTIVE_WORKERS {
         let (cancel, _) = watch::channel(false);
         actor.workers.insert(
             OperationId::new(),

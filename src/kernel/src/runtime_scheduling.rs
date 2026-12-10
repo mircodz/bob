@@ -36,7 +36,9 @@ impl Actor {
         } else if first.2 == "tool" && first.1 == "explore" && first.3 == "waiting" {
             // Explorers are read-only and calls from one reply cannot depend on each
             // other, so later explores launch while earlier ones are still collecting.
-            // A collecting explore is revisited only after no later explore needs a launch.
+            // A collecting explore is revisited only after no later explore needs a launch;
+            // if the first explore is still running, collect any sibling explore that has
+            // already finished so fast explorers are not head-of-line blocked.
             for row in rows.iter().skip(1) {
                 if row.2 != "tool" || row.1 != "explore" || row.3 == "approval" {
                     break;
@@ -44,6 +46,17 @@ impl Actor {
                 if matches!(row.3.as_str(), "pending" | "ready") {
                     selected = &row.0;
                     break;
+                }
+            }
+            if selected == &first.0 && self.explore_waiting(&first.0)? {
+                for row in rows.iter().skip(1) {
+                    if row.2 != "tool" || row.1 != "explore" || row.3 == "approval" {
+                        break;
+                    }
+                    if row.3 == "waiting" && self.explore_ready(&row.0)? {
+                        selected = &row.0;
+                        break;
+                    }
                 }
             }
         }
@@ -59,6 +72,20 @@ impl Actor {
             prepared,
             revision,
         }))
+    }
+    fn explore_waiting(&self, operation: &str) -> anyhow::Result<bool> {
+        Ok(self.store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agents WHERE operation=?1 AND state IN ('queued','running'))",
+            [operation],
+            |r| r.get(0),
+        )?)
+    }
+    fn explore_ready(&self, operation: &str) -> anyhow::Result<bool> {
+        Ok(self.store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agents WHERE operation=?1) AND NOT EXISTS(SELECT 1 FROM agents WHERE operation=?1 AND state IN ('queued','running'))",
+            [operation],
+            |r| r.get(0),
+        )?)
     }
     pub(super) fn independent_read(&self, name: &str) -> bool {
         if crate::policy::internal_capabilities(name).is_some() {

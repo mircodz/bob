@@ -151,7 +151,17 @@ pub(crate) fn queue_snapshot(
     let snapshot = db.unchecked_transaction()?;
     let sequence =
         snapshot.query_row("SELECT COALESCE(MAX(seq),0) FROM changes", [], |r| r.get(0))?;
-    let pending = queue(&snapshot, thread)?;
+    queue_snapshot_in_tx(&snapshot, thread, tracked, sequence)
+}
+
+pub(crate) fn queue_snapshot_in_tx(
+    snapshot: &Connection,
+    thread: &ThreadId,
+    tracked: &[CommandId],
+    sequence: i64,
+) -> anyhow::Result<QueueSnapshot> {
+    ensure!(tracked.len() <= 1024, "too many tracked submissions");
+    let pending = queue(snapshot, thread)?;
     let mut ids: std::collections::HashSet<_> = tracked.iter().collect();
     ids.extend(pending.iter().map(|input| &input.id));
     let mut stmt = snapshot.prepare(
@@ -270,37 +280,91 @@ pub(crate) fn stop(tx: &Transaction<'_>, job: &JobId) -> anyhow::Result<()> {
     change(tx, None, "job_stopping", &job.0)?;
     Ok(())
 }
-pub(crate) fn append_data(db: &mut Connection, update: &ProgressUpdate) -> anyhow::Result<()> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let job: Option<(String, usize, bool)> = tx
-        .query_row(
-            "SELECT id,spool_bytes,truncated FROM jobs WHERE operation=?1 AND state IN ('running','stopping')",
-            [&update.operation],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?;
-    if let Some((id, bytes, truncated)) = job {
-        if !truncated && !update.text.is_empty() {
-            let mut text = update.text.clone();
-            let remaining = (MAX_ARTIFACT - 128).saturating_sub(bytes);
-            let clipped = text.len() > remaining;
-            if clipped {
-                let mut end = remaining;
-                while !text.is_char_boundary(end) {
-                    end -= 1;
-                }
-                text.truncate(end);
-                text.push_str("\n[Partial output retention limit reached; final result remains authoritative.]\n");
-            }
-            tx.execute("INSERT INTO job_spool(job,ordinal,text) VALUES(?1,?2,?3) ON CONFLICT(job,ordinal) DO UPDATE SET text=job_spool.text||excluded.text",params![id,bytes/(16*1024),text])?;
-            tx.execute(
-                "UPDATE jobs SET spool_bytes=spool_bytes+?2,truncated=?3 WHERE id=?1",
-                params![id, text.len(), clipped],
-            )?;
+pub(crate) fn append_data_batch(
+    db: &mut Connection,
+    updates: &[&ProgressUpdate],
+) -> anyhow::Result<()> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    // Coalesce contiguous chunks per operation while preserving order.
+    let mut grouped: Vec<(&OperationId, String)> = Vec::new();
+    let mut positions: std::collections::HashMap<&OperationId, usize> =
+        std::collections::HashMap::new();
+    for update in updates {
+        if update.text.is_empty() {
+            continue;
         }
+        if let Some(&index) = positions.get(&update.operation) {
+            grouped[index].1.push_str(&update.text);
+        } else {
+            let index = grouped.len();
+            positions.insert(&update.operation, index);
+            grouped.push((&update.operation, update.text.clone()));
+        }
+    }
+    if grouped.is_empty() {
+        return Ok(());
+    }
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for (operation, mut text) in grouped {
+        let job: Option<(String, usize, bool)> = tx
+            .query_row(
+                "SELECT id,spool_bytes,truncated FROM jobs WHERE operation=?1 AND state IN ('running','stopping')",
+                [operation],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((id, mut bytes, truncated)) = job else {
+            continue;
+        };
+        if truncated || text.is_empty() {
+            continue;
+        }
+        let remaining = (MAX_ARTIFACT - 128).saturating_sub(bytes);
+        let clipped = text.len() > remaining;
+        if clipped {
+            let mut end = remaining;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+            text.push_str(
+                "\n[Partial output retention limit reached; final result remains authoritative.]\n",
+            );
+        }
+        let mut slice = text.as_str();
+        while !slice.is_empty() {
+            let bucket_size = 16 * 1024;
+            let room = bucket_size - (bytes % bucket_size);
+            let mut take = slice.len().min(room);
+            while take < slice.len() && !slice.is_char_boundary(take) {
+                take -= 1;
+            }
+            if take == 0 {
+                // Single char wider than remaining room in bucket: include it in this bucket.
+                take = slice.chars().next().map_or(slice.len(), char::len_utf8);
+            }
+            let (head, tail) = slice.split_at(take);
+            tx.execute(
+                "INSERT INTO job_spool(job,ordinal,text) VALUES(?1,?2,?3) ON CONFLICT(job,ordinal) DO UPDATE SET text=job_spool.text||excluded.text",
+                params![id, bytes / bucket_size, head],
+            )?;
+            bytes += head.len();
+            slice = tail;
+        }
+        tx.execute(
+            "UPDATE jobs SET spool_bytes=?2,truncated=?3 WHERE id=?1",
+            params![id, bytes, clipped],
+        )?;
     }
     tx.commit()?;
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn append_data(db: &mut Connection, update: &ProgressUpdate) -> anyhow::Result<()> {
+    append_data_batch(db, &[update])
 }
 
 #[cfg(test)]

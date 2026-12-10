@@ -1,4 +1,5 @@
 use crate::model::{OperationId, RunId, ThreadId};
+use crate::titles::prefix;
 use bob_types::ReasoningKind;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -7,7 +8,7 @@ use std::time::Instant;
 use tokio::sync::{mpsc, watch};
 
 const UPDATE_BYTES: usize = 16 * 1024;
-const QUEUE_SIZE: usize = 16;
+const QUEUE_SIZE: usize = 64;
 const PREVIEW_BYTES: usize = 256 * 1024;
 const REASONING_BLOCKS: usize = 128;
 const RETIRED_ATTEMPTS: usize = 16;
@@ -329,7 +330,7 @@ impl LiveProjection {
         operation: OperationId,
         compacting: bool,
     ) -> ModelProgress {
-        assert!(self.active.len() < 16 && !self.active.contains_key(&operation));
+        assert!(!self.active.contains_key(&operation));
         let (tx, rx) = mpsc::channel(QUEUE_SIZE);
         let (accepting, signal) = watch::channel(true);
         let truncated = Arc::new(AtomicBool::new(false));
@@ -465,14 +466,6 @@ impl LiveProjection {
         }));
         self.dirty = false;
     }
-}
-
-fn prefix(text: &str, bytes: usize) -> &str {
-    let mut end = text.len().min(bytes);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
 }
 
 #[cfg(test)]

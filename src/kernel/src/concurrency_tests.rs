@@ -884,3 +884,157 @@ async fn generation_change_fences_late_model_completion_and_new_commands() {
         );
     }
 }
+
+#[tokio::test]
+async fn high_concurrency_runs_above_old_sixteen_cap_and_serves_metadata_snapshot() {
+    struct BatchExecutor {
+        models: Vec<ModelInfo>,
+        root_calls: AtomicUsize,
+        children_entered: Semaphore,
+        children_release: Semaphore,
+    }
+
+    #[async_trait]
+    impl Executor for BatchExecutor {
+        fn models(&self) -> Vec<ModelInfo> {
+            self.models.clone()
+        }
+        fn tools(&self) -> Vec<ToolDescriptor> {
+            Vec::new()
+        }
+        async fn generate(
+            &self,
+            request: RequestSpec,
+            _: watch::Receiver<bool>,
+            progress: ModelProgress,
+        ) -> anyhow::Result<Completion> {
+            let is_root = request.messages.iter().any(|message| {
+                message.content.iter().any(|block| {
+                    matches!(block, ContentBlock::Text { text } if text.contains("fan out 32"))
+                })
+            });
+            if is_root {
+                let call = self.root_calls.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    let tasks: Vec<_> = (0..32)
+                        .map(|index| {
+                            serde_json::json!({
+                                "description": format!("Worker {index}"),
+                                "prompt": format!("Complete task {index}"),
+                            })
+                        })
+                        .collect();
+                    return Ok(Completion {
+                        message: Message {
+                            role: Role::Assistant,
+                            content: vec![ContentBlock::ToolUse {
+                                id: "batch-32".into(),
+                                name: "task".into(),
+                                input: serde_json::json!({ "tasks": tasks }),
+                            }],
+                        },
+                        stop_reason: StopReason::ToolUse,
+                        usage: Default::default(),
+                    });
+                }
+                return Ok(Completion {
+                    message: Message {
+                        role: Role::Assistant,
+                        content: vec![ContentBlock::Text {
+                            text: "all 32 done".into(),
+                        }],
+                    },
+                    stop_reason: StopReason::EndTurn,
+                    usage: Default::default(),
+                });
+            }
+            progress.emit(ModelUpdate::Text("working".into())).await?;
+            self.children_entered.add_permits(1);
+            self.children_release.acquire().await.unwrap().forget();
+            Ok(Completion {
+                message: Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::Text {
+                        text: "child report".into(),
+                    }],
+                },
+                stop_reason: StopReason::EndTurn,
+                usage: Default::default(),
+            })
+        }
+        async fn prepare(&self, _: Invocation) -> anyhow::Result<PreparedTool> {
+            anyhow::bail!("unexpected external tool preparation")
+        }
+        async fn execute(
+            &self,
+            _: PreparedTool,
+            _: watch::Receiver<bool>,
+        ) -> anyhow::Result<ToolOutcome> {
+            anyhow::bail!("unexpected external tool execution")
+        }
+    }
+
+    let (dir, store, root, models) = fixture();
+    drop(store);
+    let path = dir.0.join("lab.db");
+    let executor = Arc::new(BatchExecutor {
+        models,
+        root_calls: AtomicUsize::new(0),
+        children_entered: Semaphore::new(0),
+        children_release: Semaphore::new(0),
+    });
+    let handle = Runtime::open(&path, executor.clone()).await.unwrap();
+    let mut watch = handle.subscribe();
+    handle
+        .activate_session(root.session.clone(), vec![submit(&root, "fan out 32")])
+        .await
+        .unwrap();
+
+    // All 32 children must enter simultaneously (above the old 16-worker ceiling).
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        executor.children_entered.acquire_many(32),
+    )
+    .await
+    .expect("all 32 concurrent workers did not start simultaneously")
+    .unwrap()
+    .forget();
+
+    // LiveSnapshot must retain all 32 active streaming attempts without asserting < 16.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let active = watch
+                .borrow_and_update()
+                .attempts
+                .iter()
+                .filter(|attempt| attempt.settled_sequence.is_none() && attempt.text == "working")
+                .count();
+            if active == 32 {
+                break;
+            }
+            watch.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("live snapshot did not report all 32 streaming attempts");
+
+    // Atomic metadata_snapshot serves all UI metadata in one read while 32 workers are active.
+    let snapshot = handle
+        .metadata_snapshot(root.session.clone(), root.thread.clone(), Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(snapshot.session.id, root.session);
+    assert_eq!(snapshot.threads.len(), 33);
+
+    executor.children_release.add_permits(32);
+    completed(&handle, &root).await;
+    let view = handle
+        .view(Some(root.thread.clone()), None, 100)
+        .await
+        .unwrap();
+    assert!(view
+        .entries
+        .iter()
+        .any(|entry| entry.kind == EntryKind::Assistant && entry.text == "all 32 done"));
+    shutdown(&handle).await;
+}
