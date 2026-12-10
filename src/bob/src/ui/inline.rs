@@ -12,6 +12,8 @@ use std::{
 /// full in the background, page by page, and then rendered whole.
 pub(super) const PAGE_BYTES: usize = 64 * 1024;
 const MAX_FLIGHTS: usize = 4;
+const MAX_CACHED_BODIES: usize = 128;
+const MAX_CACHED_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub(super) struct Source {
@@ -40,6 +42,7 @@ struct Body {
     complete: bool,
     failure: Option<Failure>,
     layout: Option<Layout>,
+    touched: u64,
 }
 
 struct Layout {
@@ -62,6 +65,7 @@ pub(super) struct Cache {
     pending: HashMap<Source, (usize, u64)>,
     wanted: VecDeque<(Source, u64)>,
     serial: u64,
+    clock: u64,
     pub counters: Counters,
 }
 pub(super) type Shared = Rc<RefCell<Cache>>;
@@ -112,6 +116,34 @@ impl Cache {
         self.bodies.retain(|source, _| &source.thread != thread);
         self.wanted.retain(|(source, _)| &source.thread != thread);
     }
+    fn evict_lru(&mut self, keep: Option<&Source>) {
+        let mut total_bytes: usize = self.bodies.values().map(|body| body.text.len()).sum();
+        if self.bodies.len() <= MAX_CACHED_BODIES && total_bytes <= MAX_CACHED_BYTES {
+            return;
+        }
+        let mut candidates: Vec<(u64, usize, Source)> = self
+            .bodies
+            .iter()
+            .filter(|(source, body)| {
+                body.complete
+                    && keep != Some(*source)
+                    && !self.pending.contains_key(*source)
+                    && !self.wanted.iter().any(|(wanted, _)| wanted == *source)
+            })
+            .map(|(source, body)| (body.touched, body.text.len(), source.clone()))
+            .collect();
+        candidates.sort_by_key(|(touched, _, _)| *touched);
+        for (_, bytes, source) in candidates {
+            if self.bodies.len() <= 2
+                || (self.bodies.len() <= MAX_CACHED_BODIES && total_bytes <= MAX_CACHED_BYTES)
+            {
+                break;
+            }
+            if self.bodies.remove(&source).is_some() {
+                total_bytes = total_bytes.saturating_sub(bytes);
+            }
+        }
+    }
     fn accept(
         &mut self,
         source: &Source,
@@ -124,10 +156,13 @@ impl Cache {
             return false;
         }
         self.pending.remove(source);
+        self.clock = self.clock.wrapping_add(1);
+        let touched = self.clock;
         let Some(body) = self.bodies.get_mut(source) else {
             self.counters.stale_replies += 1;
             return false;
         };
+        body.touched = touched;
         let message = match result {
             Ok(page) => {
                 let end = offset + page.text.len();
@@ -140,6 +175,9 @@ impl Cache {
                     body.text.push_str(&page.text);
                     body.complete = page.next_offset.is_none();
                     body.failure = None;
+                    if body.complete {
+                        self.evict_lru(Some(source));
+                    }
                     return true;
                 }
                 "Retained reply returned an inconsistent text range".to_owned()
@@ -232,7 +270,10 @@ pub(super) fn rows(pane: &Pane, entry: &Entry, width: u16) -> Option<Vec<Row>> {
     let mut guard = pane.inline.cache.borrow_mut();
     let cache = &mut *guard;
     let source = Source::entry(entry);
+    cache.clock = cache.clock.wrapping_add(1);
+    let touched = cache.clock;
     let body = cache.bodies.entry(source.clone()).or_default();
+    body.touched = touched;
     if body.complete {
         let theme = bob_ui::theme::generation();
         if body

@@ -4,7 +4,7 @@ use bob_ui::theme::Palette;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
@@ -22,8 +22,8 @@ impl Clock {
     }
 
     fn observe_at(&mut self, threads: &[ThreadSummary], now: Instant) {
-        self.runs
-            .retain(|id, _| threads.iter().any(|thread| &thread.id == id));
+        let present: HashSet<&ThreadId> = threads.iter().map(|thread| &thread.id).collect();
+        self.runs.retain(|id, _| present.contains(id));
         for thread in threads {
             if !matches!(
                 thread.state,

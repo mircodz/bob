@@ -575,14 +575,23 @@ pub(super) struct Pane {
 }
 impl Pane {
     pub(super) fn tracked_submissions(&mut self) -> Vec<CommandId> {
-        let mut ids: HashSet<_> = self.queue.iter().map(|input| input.id.clone()).collect();
+        const MAX_TRACKED_SUBMISSIONS: usize = 1024;
+        let mut ids: HashSet<CommandId> = HashSet::new();
+        for input in &self.queue {
+            if ids.len() >= MAX_TRACKED_SUBMISSIONS {
+                break;
+            }
+            ids.insert(input.id.clone());
+        }
         if let Some(view) = &self.view {
-            ids.extend(view.entries.iter().filter_map(|entry| {
-                entry
-                    .submission
-                    .as_ref()
-                    .map(|submission| submission.id.clone())
-            }));
+            for entry in view.entries.iter().rev() {
+                if ids.len() >= MAX_TRACKED_SUBMISSIONS {
+                    break;
+                }
+                if let Some(submission) = entry.submission.as_ref() {
+                    ids.insert(submission.id.clone());
+                }
+            }
         }
         self.submissions.retain(|id, _| ids.contains(id));
         self.metadata_tracked
@@ -1217,6 +1226,15 @@ impl App {
             pane.committed_operations.clear();
             pane.viewport.rows = Vec::new();
             pane.expanded = HashSet::new();
+            pane.expanded_thinking.clear();
+            pane.expanded_live_thinking.clear();
+            pane.answered.clear();
+            pane.context = None;
+            pane.controls = None;
+            pane.session = None;
+            pane.question = None;
+            pane.plan = None;
+            pane.receipt = None;
             pane.full_inputs.clear();
             pane.input_errors.clear();
             pane.pending_inputs.clear();
@@ -1256,6 +1274,29 @@ impl App {
         self.select(thread.clone());
         self.panes.get_mut(&thread).unwrap().draft = std::mem::take(&mut self.loading_draft);
     }
+    pub fn has_child_threads(&self) -> bool {
+        let session = self
+            .threads
+            .iter()
+            .find(|t| Some(&t.id) == self.selected.as_ref())
+            .map(|t| &t.session);
+        self.threads
+            .iter()
+            .any(|t| session == Some(&t.session) && t.parent_thread.is_some())
+    }
+    pub fn waiting_child_threads(&self) -> usize {
+        let session = self
+            .threads
+            .iter()
+            .find(|t| Some(&t.id) == self.selected.as_ref())
+            .map(|t| &t.session);
+        self.threads
+            .iter()
+            .filter(|t| {
+                session == Some(&t.session) && t.parent_thread.is_some() && t.needs_approval
+            })
+            .count()
+    }
     pub fn visible_threads(&self) -> Vec<&ThreadSummary> {
         let session = self
             .threads
@@ -1268,18 +1309,22 @@ impl App {
             .filter(|t| session == Some(&t.session))
             .collect();
         threads.reverse();
-        let launches: HashMap<_, _> = self
-            .thread_details
-            .iter()
-            .map(|details| (&details.thread, details.launch_sequence))
-            .collect();
-        threads.sort_by_key(|t| {
-            (
-                t.parent_thread.is_some(),
-                style::terminal_thread(&t.state),
-                launches.get(&t.id).copied().unwrap_or(0),
-            )
-        });
+        if self.thread_details.is_empty() {
+            threads.sort_by_key(|t| (t.parent_thread.is_some(), style::terminal_thread(&t.state)));
+        } else {
+            let launches: HashMap<_, _> = self
+                .thread_details
+                .iter()
+                .map(|details| (&details.thread, details.launch_sequence))
+                .collect();
+            threads.sort_by_key(|t| {
+                (
+                    t.parent_thread.is_some(),
+                    style::terminal_thread(&t.state),
+                    launches.get(&t.id).copied().unwrap_or(0),
+                )
+            });
+        }
         threads
     }
     pub fn cycle(&mut self, step: isize) {

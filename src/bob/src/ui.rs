@@ -356,7 +356,16 @@ pub(crate) async fn run(options: Options, terminal_titles: bool) -> Result<()> {
             }
             guard.record_mode()?;
             if let Some(root) = app.threads.iter().find(|thread| thread.parent_thread.is_none()) {
-                let phase = notify::phase(root);
+                let any_needs_input = app.threads.iter().any(|thread| {
+                    thread.session == root.session
+                        && (thread.needs_approval
+                            || thread.activity == Some(bob_kernel::ThreadActivity::Approval))
+                });
+                let phase = if any_needs_input {
+                    notify::Phase::NeedsInput
+                } else {
+                    notify::phase(root)
+                };
                 if let Some(message) = root_phase.and_then(|previous| notify::message(previous, phase)) {
                     if kitty || !focused {
                         notified += 1;

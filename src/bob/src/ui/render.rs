@@ -2000,12 +2000,13 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
             super::state::VoiceState::Transcribing => hint.push_str("◌ transcribing  "),
             _ => {}
         }
-        if app
-            .visible_threads()
-            .iter()
-            .any(|thread| thread.parent_thread.is_some())
-        {
-            hint.push_str("^T agents  ");
+        let waiting_agents = app.waiting_child_threads();
+        if app.has_child_threads() {
+            if waiting_agents > 0 {
+                hint.push_str(&format!("^T agents ({waiting_agents} waiting)  "));
+            } else {
+                hint.push_str("^T agents  ");
+            }
         }
         if app
             .pane()
@@ -2036,6 +2037,8 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
                 Paragraph::new(hint.as_str()).style(text().fg(
                     if app.voice_state == super::state::VoiceState::Listening {
                         Palette::ERROR()
+                    } else if waiting_agents > 0 {
+                        Palette::WARN()
                     } else {
                         Palette::FAINT()
                     },
@@ -2064,21 +2067,23 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
                     && matches!(thread.state, ThreadState::Active | ThreadState::Stopping)
             })
             .count();
+        let waiting = visible_threads
+            .iter()
+            .filter(|thread| thread.parent_thread.is_some() && thread.needs_approval)
+            .count();
         let held = visible_threads
             .iter()
             .filter(|thread| thread.parent_thread.is_some() && thread.state == ThreadState::Held)
             .count();
-        let mut lines = vec![
-            Line::default(),
-            Line::styled(
-                if held > 0 {
-                    format!("  AGENTS · {running} running · {held} stopped")
-                } else {
-                    format!("  AGENTS · {running} running")
-                },
-                bg.fg(Palette::DIM()),
-            ),
-        ];
+        let mut header = format!("  AGENTS · {running} running");
+        if waiting > 0 {
+            header.push_str(&format!(" · {waiting} waiting"));
+        }
+        if held > 0 {
+            header.push_str(&format!(" · {held} stopped"));
+        }
+        let mut lines = vec![Line::default(), Line::styled(header, bg.fg(Palette::DIM()))];
+        let depths = sidebar_depths(&app.threads, &app.thread_details);
         let threads = visible_threads;
         let selected = threads
             .iter()
@@ -2091,37 +2096,8 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
             bob_ui::widgets::keep_visible(app.sidebar_scroll, selected, height, threads.len())
         };
         for (y, thread) in threads.into_iter().skip(start).take(height).enumerate() {
-            let done = thread.parent_thread.is_some() && terminal_thread(&thread.state);
-            let color = if thread.needs_approval {
-                Palette::WARN()
-            } else if thread.parent_thread.is_none() && thread.state != ThreadState::Active {
-                Palette::FAINT()
-            } else {
-                thread_color(&thread.state)
-            };
-            let details = app
-                .thread_details
-                .iter()
-                .find(|details| details.thread == thread.id);
-            let depth = details.map_or_else(
-                || {
-                    let mut depth = 0;
-                    let mut parent = thread.parent_thread.as_ref();
-                    while let Some(id) = parent {
-                        depth += 1;
-                        parent = app
-                            .threads
-                            .iter()
-                            .find(|candidate| &candidate.id == id)
-                            .and_then(|candidate| candidate.parent_thread.as_ref());
-                        if depth >= app.threads.len() {
-                            break;
-                        }
-                    }
-                    depth
-                },
-                |details| details.depth,
-            );
+            let (color, done) = sidebar_thread_style(thread);
+            let depth = depths.get(&thread.id).copied().unwrap_or(0);
             let safe_name = if thread.parent_thread.is_none() {
                 None
             } else {
@@ -2234,4 +2210,54 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
     control_render::draw_picker(frame, app, main, composer, &mut hits);
     app.hits = hits;
     sanitize_buffer(frame.buffer_mut());
+}
+
+pub(super) fn sidebar_thread_style(thread: &ThreadSummary) -> (ratatui::style::Color, bool) {
+    let done = thread.parent_thread.is_some() && terminal_thread(&thread.state);
+    let color = if thread.needs_approval {
+        Palette::WARN()
+    } else if thread.parent_thread.is_none() && thread.state != ThreadState::Active {
+        Palette::FAINT()
+    } else {
+        thread_color(&thread.state)
+    };
+    (color, done)
+}
+
+pub(super) fn sidebar_depths(
+    threads: &[ThreadSummary],
+    details: &[bob_kernel::ThreadDetails],
+) -> HashMap<ThreadId, usize> {
+    let mut depths: HashMap<ThreadId, usize> = details
+        .iter()
+        .map(|detail| (detail.thread.clone(), detail.depth))
+        .collect();
+    if depths.len() >= threads.len() {
+        return depths;
+    }
+    let parents: HashMap<&ThreadId, Option<&ThreadId>> = threads
+        .iter()
+        .map(|t| (&t.id, t.parent_thread.as_ref()))
+        .collect();
+    let max_depth = threads.len();
+    for thread in threads {
+        if depths.contains_key(&thread.id) {
+            continue;
+        }
+        let mut depth = 0;
+        let mut parent = thread.parent_thread.as_ref();
+        while let Some(id) = parent {
+            if let Some(&known) = depths.get(id) {
+                depth += known + 1;
+                break;
+            }
+            depth += 1;
+            if depth >= max_depth {
+                break;
+            }
+            parent = parents.get(id).copied().flatten();
+        }
+        depths.insert(thread.id.clone(), depth);
+    }
+    depths
 }

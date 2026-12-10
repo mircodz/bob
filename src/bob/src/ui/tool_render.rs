@@ -79,7 +79,22 @@ pub(super) fn display(name: &str, input: &Value) -> (String, String) {
         "stop_agent" => ("Stop agent", arg(input, "name")),
         "list_agents" => ("Agents", ""),
         "wait_agent" => ("Wait for agent", arg(input, "thread_id")),
-        "read_agent" => ("Read agent", arg(input, "agent")),
+        "read_agent" => {
+            let detail = if let Some(single) = input.get("agent").and_then(Value::as_str) {
+                return ("Read agent".into(), single.into());
+            } else if let Some(list) = input.get("agents").and_then(Value::as_array) {
+                let names: Vec<&str> = list.iter().filter_map(Value::as_str).collect();
+                match names.len() {
+                    0 => String::new(),
+                    1 => return ("Read agent".into(), names[0].into()),
+                    2..=3 => names.join(", "),
+                    n => format!("{n} agents"),
+                }
+            } else {
+                String::new()
+            };
+            return ("Read agents".into(), detail);
+        }
         "wait_message" => ("Wait for reply", arg(input, "from")),
         "memory" => {
             let name = if arg(input, "scope") == "global" {

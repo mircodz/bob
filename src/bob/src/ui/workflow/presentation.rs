@@ -781,8 +781,13 @@ pub(super) fn sidebar_items(app: &App) -> Vec<SidebarItem> {
             .and_then(|details| details.workflow_operation.as_ref())
             .filter(|operation| operations.contains(operation))
     };
+    let depths = crate::ui::render::sidebar_depths(&app.threads, &app.thread_details);
     let thread_row = |thread: &ThreadSummary, grouped: bool| {
-        let details = details_by_thread.get(&thread.id).copied();
+        let (color, done) = crate::ui::render::sidebar_thread_style(thread);
+        let base_depth = depths
+            .get(&thread.id)
+            .copied()
+            .unwrap_or_else(|| usize::from(thread.parent_thread.is_some()));
         SidebarItem {
             action: Action::Open(Route::Conversation(thread.id.clone())),
             label: if thread.parent_thread.is_none() {
@@ -790,21 +795,11 @@ pub(super) fn sidebar_items(app: &App) -> Vec<SidebarItem> {
             } else {
                 thread.name.clone()
             },
-            depth: details
-                .map_or(usize::from(thread.parent_thread.is_some()), |details| {
-                    details.depth
-                })
+            depth: base_depth
                 .max(usize::from(grouped) + 1)
                 .saturating_sub(usize::from(thread.parent_thread.is_none())),
-            color: if thread.needs_approval {
-                Palette::WARN()
-            } else if thread.parent_thread.is_none() && thread.state != ThreadState::Active {
-                Palette::FAINT()
-            } else {
-                crate::ui::style::thread_color(&thread.state)
-            },
-            done: thread.parent_thread.is_some()
-                && crate::ui::style::terminal_thread(&thread.state),
+            color,
+            done,
             selected: !app.workflows.inspecting() && app.selected.as_ref() == Some(&thread.id),
         }
     };
@@ -922,10 +917,13 @@ pub(in crate::ui) fn draw_sidebar(
         app.workflows.sidebar_position = selected;
     }
     let start = bob_ui::widgets::scroll_offset(app.sidebar_scroll, 0, rows.len(), height);
-    let mut lines = vec![
-        Line::default(),
-        Line::styled("  AGENTS · workflows", bg.fg(Palette::DIM())),
-    ];
+    let waiting = app.waiting_child_threads();
+    let header = if waiting > 0 {
+        format!("  AGENTS · workflows · {waiting} waiting")
+    } else {
+        "  AGENTS · workflows".to_owned()
+    };
+    let mut lines = vec![Line::default(), Line::styled(header, bg.fg(Palette::DIM()))];
     for (index, row) in rows.iter().enumerate().skip(start).take(height) {
         lines.push(bob_ui::sidebar::row(
             &safe(&row.label),
