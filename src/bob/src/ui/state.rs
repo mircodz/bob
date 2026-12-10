@@ -727,6 +727,10 @@ pub(super) enum HitAction {
     Composer,
     Completion(usize),
     Picker(usize),
+    StatsTab(stats::Tab),
+    StatsRange,
+    StatsFilter,
+    StatsRow(usize),
     Question,
     Plan,
 }
@@ -755,6 +759,9 @@ pub(super) struct App {
     pub startup_error: Option<String>,
     /// Shown in the conversation once the session has loaded.
     pub startup_notice: Option<String>,
+    pub database: Option<PathBuf>,
+    pub stats: Option<stats::StatsView>,
+    pub(super) stats_epoch: u64,
     pub workspace: Option<PathBuf>,
     pub branch: Option<String>,
     pub services: Option<std::sync::Arc<bob::services::Services>>,
@@ -927,6 +934,9 @@ impl App {
             status: "Initializing Copilot and kernel; you can type while loading.".into(),
             startup_error: None,
             startup_notice: None,
+            database: None,
+            stats: None,
+            stats_epoch: 0,
             workspace: None,
             branch: None,
             services: None,
@@ -1019,6 +1029,7 @@ impl App {
             return;
         };
         self.dismiss_picker();
+        self.stats = None;
         self.focus = focus;
     }
     fn open_picker(&mut self, picker: commands::Picker) {
@@ -1590,6 +1601,28 @@ impl App {
         if matches!(text.trim(), "/quit" | "/exit") {
             return true;
         }
+        let (verb, arg) = resolved
+            .trim()
+            .split_once(char::is_whitespace)
+            .map_or((resolved.trim(), ""), |(verb, arg)| (verb, arg.trim()));
+        if verb == "/stats" {
+            match stats::Range::parse(arg) {
+                Ok(range) => {
+                    self.draft_mut().clear();
+                    self.refresh_completion();
+                    self.open_stats(range, jobs);
+                }
+                Err(error) => {
+                    let message = format!("{error:#}");
+                    if let Some(pane) = self.pane_mut() {
+                        pane.notify_current(message);
+                    } else {
+                        self.status = message;
+                    }
+                }
+            }
+            return false;
+        }
         let (Some(handle), Some(thread)) = (&self.handle, &self.selected) else {
             self.status = "Not ready; draft preserved. Ctrl+C exits.".into();
             return false;
@@ -2151,8 +2184,54 @@ impl App {
             }
         });
     }
+    pub(super) fn open_stats(&mut self, range: stats::Range, jobs: &mut JoinSet<Reply>) {
+        self.dismiss_picker();
+        self.stats_epoch += 1;
+        let mut view = stats::StatsView::new(range);
+        if self.database.is_none() {
+            view.loading = None;
+            view.error = Some("Statistics database path is unavailable.".into());
+        }
+        self.stats = Some(view);
+        self.load_stats(range, jobs);
+    }
+    fn load_stats(&mut self, range: stats::Range, jobs: &mut JoinSet<Reply>) {
+        let Some(database) = self.database.clone() else {
+            return;
+        };
+        let epoch = self.stats_epoch;
+        let days = range.days();
+        spawn_reply(jobs, self.runtime_epoch, async move {
+            let result = tokio::task::spawn_blocking(move || {
+                bob_kernel::SessionCatalog::open(&database)?.stats(days)
+            })
+            .await
+            .context("load usage statistics")
+            .and_then(|res| res)
+            .map_err(|error| format!("{error:#}"));
+            Reply::Stats {
+                epoch,
+                range,
+                result,
+            }
+        });
+    }
+    fn stats_key(&mut self, key: KeyEvent, jobs: &mut JoinSet<Reply>) {
+        let Some(view) = self.stats.as_mut() else {
+            return;
+        };
+        match view.key(key) {
+            stats::StatsOutcome::Stay => {}
+            stats::StatsOutcome::Close => self.stats = None,
+            stats::StatsOutcome::Reload(range) => self.load_stats(range, jobs),
+        }
+    }
     pub fn paste(&mut self, text: &str) {
         self.focus_epoch += 1;
+        if let Some(stats) = self.stats.as_mut() {
+            stats.paste(text);
+            return;
+        }
         if self.pane().is_some_and(|pane| pane.permission.is_some()) {
             return;
         }
@@ -2199,7 +2278,14 @@ impl App {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         if control && matches!(key.code, KeyCode::Char('c' | 'C')) {
             self.dismiss_picker();
+            self.stats = None;
             return true;
+        }
+        if self.stats.is_some() {
+            if key.kind != crossterm::event::KeyEventKind::Release {
+                self.stats_key(key, jobs);
+            }
+            return false;
         }
         let composer_popup_key = self.focus == Focus::Composer
             && matches!(key.code, KeyCode::Tab | KeyCode::Esc)
@@ -2634,6 +2720,12 @@ impl App {
             .rev()
             .find(|hit| hit.area.contains((mouse.column, mouse.row).into()))
             .map(|hit| hit.action.clone());
+        if let Some(stats) = self.stats.as_mut() {
+            if let Some(range) = stats.mouse(mouse, action) {
+                self.load_stats(range, jobs);
+            }
+            return;
+        }
         if self.pane().is_some_and(|pane| pane.permission.is_some())
             && matches!(mouse.kind, MouseEventKind::Down(_))
             && !matches!(action, Some(HitAction::Permission))
@@ -3612,6 +3704,17 @@ impl App {
                     Err(e) => inspector.text = format!("Inspection failed: {e}"),
                 }
             }
+            Reply::Stats {
+                epoch,
+                range,
+                result,
+            } => {
+                if epoch == self.stats_epoch {
+                    if let Some(stats) = self.stats.as_mut() {
+                        stats.accept(range, result);
+                    }
+                }
+            }
         }
         self.focus_active_prompt();
     }
@@ -3738,6 +3841,11 @@ pub(super) enum Reply {
         thread: ThreadId,
         epoch: u64,
         result: std::result::Result<TextPage, String>,
+    },
+    Stats {
+        epoch: u64,
+        range: stats::Range,
+        result: std::result::Result<bob_kernel::Stats, String>,
     },
 }
 

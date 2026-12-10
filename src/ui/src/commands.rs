@@ -7,6 +7,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ),
     ("/copy", "copy the last message to the clipboard"),
     ("/usage", "show token usage (session + all-time)"),
+    ("/stats", "open the usage statistics dashboard"),
     ("/context", "show context-window usage"),
     (
         "/diagnose",

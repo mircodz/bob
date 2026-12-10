@@ -200,6 +200,63 @@ pub struct Diagnosis {
     pub database: Option<String>,
     pub database_bytes: u64,
 }
+/// Usage history across every session in the database, for /stats. Counts cover the
+/// requested range; work from before schema 11 recorded times counts only toward all
+/// time. Times marked local are seconds since 1970-01-01 in local time.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Stats {
+    /// Today, as a local day number (local seconds / 86400).
+    pub today: i64,
+    /// The local day of the first request with a recorded time.
+    pub timed_since: Option<i64>,
+    pub sessions: u64,
+    pub prompts: u64,
+    pub requests: u64,
+    pub compactions: u64,
+    pub tool_calls: u64,
+    pub agents: u64,
+    pub usage: Usage,
+    /// All-time model requests per local day and hour: (day, hour, count). Days before
+    /// request times were recorded count shell jobs and session updates instead.
+    pub activity: Vec<(i64, u8, u64)>,
+    pub models: Vec<ModelStats>,
+    pub tools: Vec<ToolStats>,
+    pub projects: Vec<ProjectStats>,
+    /// Sessions active in the range, most recent first, with all-time totals.
+    pub session_list: Vec<SessionStats>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ModelStats {
+    pub model: String,
+    pub requests: u64,
+    pub failed: u64,
+    pub usage: Usage,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ToolStats {
+    pub name: String,
+    pub calls: u64,
+    pub failed: u64,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProjectStats {
+    pub workspace: String,
+    pub sessions: u64,
+    pub requests: u64,
+    pub tokens: u64,
+    pub last_active: i64,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionStats {
+    pub id: SessionId,
+    pub title: String,
+    pub workspace: String,
+    pub last_active: i64,
+    pub prompts: u64,
+    pub requests: u64,
+    pub tokens: u64,
+    pub agents: u64,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HumanQuestion {
     pub operation: OperationId,

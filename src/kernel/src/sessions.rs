@@ -99,6 +99,10 @@ impl SessionCatalog {
     pub fn session(&self, id: SessionId) -> anyhow::Result<SessionSnapshot> {
         session(&self.store.db, &id)
     }
+    /// Usage history for /stats over the last `days` local days, or all time.
+    pub fn stats(&self, days: Option<u32>) -> anyhow::Result<Stats> {
+        stats(&self.store.db, days)
+    }
 }
 
 pub(crate) fn sessions(db: &Connection, query: SessionQuery) -> anyhow::Result<SessionPage> {
@@ -295,6 +299,209 @@ pub(crate) fn diagnosis(db: &Connection, session: &SessionId) -> anyhow::Result<
         )
         .optional()?;
     Ok(diagnosis)
+}
+
+/// A Unix-seconds SQL expression as seconds since 1970-01-01 in local time.
+fn local(seconds: &str) -> String {
+    format!(
+        "CAST(ROUND((julianday({seconds},'unixepoch','localtime')-2440587.5)*86400) AS INTEGER)"
+    )
+}
+
+/// Sessions with at least one model request or prompt typed by the human.
+const USED_SESSION: &str = "(EXISTS(SELECT 1 FROM threads t JOIN usage u ON u.thread=t.id WHERE t.session=s.id) OR EXISTS(SELECT 1 FROM threads t JOIN submissions x ON x.thread=t.id WHERE t.session=s.id AND x.source IN ('human','steering')))";
+
+fn usage_at(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<bob_types::Usage> {
+    Ok(bob_types::Usage {
+        input_tokens: row.get(at)?,
+        output_tokens: row.get(at + 1)?,
+        cache_creation_input_tokens: row.get(at + 2)?,
+        cache_read_input_tokens: row.get(at + 3)?,
+    })
+}
+
+/// Usage history across every session for /stats, over the last `days` local days
+/// (today included) or all time.
+pub(crate) fn stats(db: &Connection, days: Option<u32>) -> anyhow::Result<Stats> {
+    let schema: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    ensure!(
+        schema >= 11,
+        "this database predates usage statistics; restart bob to upgrade it"
+    );
+    let mut stats = Stats {
+        today: db.query_row(&format!("SELECT {}/86400", local("unixepoch()")), [], |r| {
+            r.get(0)
+        })?,
+        ..Stats::default()
+    };
+    let since: Option<i64> = match days {
+        Some(days) => Some(db.query_row(
+            "SELECT unixepoch(?1,'unixepoch','utc')*1000",
+            [(stats.today - i64::from(days.max(1)) + 1) * 86400],
+            |r| r.get(0),
+        )?),
+        None => None,
+    };
+    stats.timed_since = db.query_row(
+        &format!(
+            "SELECT {}/86400 FROM operations WHERE kind='model' AND name='model' AND created_at IS NOT NULL",
+            local("MIN(created_at)/1000")
+        ),
+        [],
+        |r| r.get(0),
+    )?;
+    (stats.requests, stats.compactions, stats.usage) = db.query_row(
+        "SELECT COUNT(*),COALESCE(SUM(u.compact),0),COALESCE(SUM(u.input),0),COALESCE(SUM(u.output),0),COALESCE(SUM(u.cache_write),0),COALESCE(SUM(u.cache_read),0)
+         FROM usage u LEFT JOIN operations o ON o.id=u.operation WHERE ?1 IS NULL OR o.created_at>=?1",
+        [since],
+        |r| Ok((r.get(0)?, r.get(1)?, usage_at(r, 2)?)),
+    )?;
+    stats.prompts = db.query_row(
+        "SELECT COUNT(DISTINCT s.id) FROM submissions s LEFT JOIN entries e ON e.submission=s.id AND e.kind='submission'
+         WHERE s.source IN ('human','steering') AND (?1 IS NULL OR e.created_at>=?1)",
+        [since],
+        |r| r.get(0),
+    )?;
+    stats.agents = db.query_row(
+        "SELECT COUNT(*) FROM threads t WHERE t.parent_run IS NOT NULL
+         AND (?1 IS NULL OR (SELECT MIN(e.created_at) FROM entries e WHERE e.thread=t.id)>=?1)",
+        [since],
+        |r| r.get(0),
+    )?;
+    stats.sessions = db.query_row(
+        &format!("SELECT COUNT(*) FROM sessions s WHERE (?1 IS NULL OR s.updated_at*1000>=?1) AND {USED_SESSION}"),
+        [since],
+        |r| r.get(0),
+    )?;
+    let mut stmt = db.prepare(
+        "SELECT u.model,COUNT(*),COALESCE(SUM(u.input),0),COALESCE(SUM(u.output),0),COALESCE(SUM(u.cache_write),0),COALESCE(SUM(u.cache_read),0)
+         FROM usage u LEFT JOIN operations o ON o.id=u.operation WHERE ?1 IS NULL OR o.created_at>=?1
+         GROUP BY u.model ORDER BY 2 DESC",
+    )?;
+    stats.models = stmt
+        .query_map([since], |r| {
+            Ok(ModelStats {
+                model: r.get(0)?,
+                requests: r.get(1)?,
+                failed: 0,
+                usage: usage_at(r, 2)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    let mut stmt = db.prepare(
+        "SELECT COALESCE(json_extract(input,'$.model'),'unknown'),COUNT(*) FROM operations
+         WHERE kind='model' AND name='model' AND state IN ('failed','interrupted') AND (?1 IS NULL OR created_at>=?1)
+         GROUP BY 1",
+    )?;
+    for row in stmt.query_map([since], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))? {
+        let (model, failed) = row?;
+        match stats.models.iter_mut().find(|entry| entry.model == model) {
+            Some(entry) => entry.failed = failed,
+            None => stats.models.push(ModelStats {
+                model,
+                requests: 0,
+                failed,
+                usage: Default::default(),
+            }),
+        }
+    }
+    let mut stmt = db.prepare(
+        "SELECT name,COUNT(*),COALESCE(SUM(state IN ('failed','unknown')),0) FROM operations
+         WHERE kind='tool' AND name NOT IN ('job_status','job_output') AND (?1 IS NULL OR created_at>=?1)
+         GROUP BY name ORDER BY 2 DESC",
+    )?;
+    stats.tools = stmt
+        .query_map([since], |r| {
+            Ok(ToolStats {
+                name: r.get(0)?,
+                calls: r.get(1)?,
+                failed: r.get(2)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    stats.tool_calls = stats.tools.iter().map(|tool| tool.calls).sum();
+    let mut stmt = db.prepare(&format!(
+        "SELECT workspace,n,{} FROM (SELECT s.workspace,COUNT(*) AS n,MAX(s.updated_at) AS m FROM sessions s
+         WHERE (?1 IS NULL OR s.updated_at*1000>=?1) AND {USED_SESSION} GROUP BY s.workspace)",
+        local("m")
+    ))?;
+    stats.projects = stmt
+        .query_map([since], |r| {
+            Ok(ProjectStats {
+                workspace: r.get(0)?,
+                sessions: r.get(1)?,
+                requests: 0,
+                tokens: 0,
+                last_active: r.get(2)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    let mut stmt = db.prepare(
+        "SELECT s.workspace,COUNT(*),COALESCE(SUM(u.input+u.cache_read+u.cache_write),0) FROM usage u
+         JOIN threads t ON t.id=u.thread JOIN sessions s ON s.id=t.session LEFT JOIN operations o ON o.id=u.operation
+         WHERE ?1 IS NULL OR o.created_at>=?1 GROUP BY s.workspace",
+    )?;
+    for row in stmt.query_map([since], |r| {
+        Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?))
+    })? {
+        let (workspace, requests, tokens) = row?;
+        if let Some(project) = stats
+            .projects
+            .iter_mut()
+            .find(|project| project.workspace == workspace)
+        {
+            (project.requests, project.tokens) = (requests, tokens);
+        }
+    }
+    stats
+        .projects
+        .sort_by_key(|project| std::cmp::Reverse((project.requests, project.last_active)));
+    let mut stmt = db.prepare(&format!(
+        "WITH req AS (SELECT t.session AS id,COUNT(*) AS n,SUM(u.input+u.cache_read+u.cache_write) AS k FROM usage u JOIN threads t ON t.id=u.thread GROUP BY t.session),
+              ask AS (SELECT t.session AS id,COUNT(*) AS n FROM submissions x JOIN threads t ON t.id=x.thread WHERE x.source IN ('human','steering') GROUP BY t.session),
+              kids AS (SELECT session AS id,COUNT(*) AS n FROM threads WHERE parent_run IS NOT NULL GROUP BY session)
+         SELECT s.id,t.id,s.workspace,{},COALESCE(ask.n,0),COALESCE(req.n,0),COALESCE(req.k,0),COALESCE(kids.n,0)
+         FROM sessions s JOIN threads t ON t.session=s.id AND t.parent_run IS NULL
+         LEFT JOIN req ON req.id=s.id LEFT JOIN ask ON ask.id=s.id LEFT JOIN kids ON kids.id=s.id
+         WHERE (?1 IS NULL OR s.updated_at*1000>=?1) AND (req.n>0 OR ask.n>0)
+         ORDER BY s.updated_at DESC LIMIT 500",
+        local("s.updated_at")
+    ))?;
+    let rows = stmt
+        .query_map([since], |r| {
+            Ok((
+                ThreadId(r.get(1)?),
+                SessionStats {
+                    id: SessionId(r.get(0)?),
+                    title: String::new(),
+                    workspace: r.get(2)?,
+                    last_active: r.get(3)?,
+                    prompts: r.get(4)?,
+                    requests: r.get(5)?,
+                    tokens: r.get(6)?,
+                    agents: r.get(7)?,
+                },
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (thread, mut session) in rows {
+        session.title = crate::titles::effective(db, &session.id, &thread)?.0;
+        stats.session_list.push(session);
+    }
+    let mut stmt = db.prepare(&format!(
+        "WITH timed AS (SELECT {} AS t FROM operations WHERE kind='model' AND name='model' AND created_at IS NOT NULL),
+              older AS (SELECT {} AS t FROM jobs WHERE started_at IS NOT NULL UNION ALL SELECT {} FROM sessions)
+         SELECT t/86400 AS day,t%86400/3600 AS hour,COUNT(*) FROM
+           (SELECT t FROM timed UNION ALL SELECT t FROM older WHERE t/86400 NOT IN (SELECT t/86400 FROM timed))
+         WHERE t IS NOT NULL GROUP BY day,hour ORDER BY day,hour",
+        local("created_at/1000"),
+        local("started_at"),
+        local("updated_at")
+    ))?;
+    stats.activity = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+    Ok(stats)
 }
 
 pub(crate) fn thread_details(

@@ -15,6 +15,7 @@ pub(super) enum Request {
     Unwind,
     Copy,
     Usage,
+    Stats,
     Context,
     Diagnose,
     Compact,
@@ -87,6 +88,10 @@ pub(super) fn route(
         "/unwind" => Request::Unwind,
         "/copy" => Request::Copy,
         "/usage" => Request::Usage,
+        "/stats" => {
+            super::stats::Range::parse(arg)?;
+            Request::Stats
+        }
         "/context" => Request::Context,
         "/diagnose" => Request::Diagnose,
         "/compact" => Request::Compact,
@@ -236,6 +241,7 @@ pub(super) async fn execute_with_defaults(
             let text = [("Session", session), ("All-time", all)].into_iter().map(|(label, usage)| format!("{label} usage · {} requests ({} compaction)\n{} input · {} output · {} cache read · {} cache write tokens", usage.requests, usage.compaction_requests, usage.usage.input_tokens, usage.usage.output_tokens, usage.usage.cache_read_input_tokens, usage.usage.cache_creation_input_tokens)).collect::<Vec<_>>().join("\n\n");
             return Ok(Outcome::Notice(text));
         }
+        Request::Stats => bail!("Statistics dashboard requires the interactive UI"),
         Request::Diagnose => {
             let diagnosis = handle.diagnose(thread.session.clone()).await?;
             let context = handle.context(thread.id.clone()).await.ok();

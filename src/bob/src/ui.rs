@@ -69,6 +69,7 @@ mod render;
 #[cfg(test)]
 mod runtime_tests;
 mod state;
+mod stats;
 mod style;
 mod title;
 #[cfg(test)]
@@ -164,6 +165,7 @@ pub(crate) async fn run(options: Options, terminal_titles: bool) -> Result<()> {
     let mut guard = TerminalGuard::activate_with_titles(terminal_titles)?;
     let mut terminal = Terminal::new(output())?;
     let mut app = App::new(options.page_size);
+    app.database = Some(options.database.clone());
     app.startup_notice = crash_notice;
     app.configure(
         options.workspace.clone(),

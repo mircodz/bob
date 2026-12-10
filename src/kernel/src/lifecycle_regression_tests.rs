@@ -992,6 +992,117 @@ fn diagnosis_counts_failures_and_ranks_slow_and_failing_tools() {
     );
 }
 
+/// /stats counts everything for all time, but a range only counts work with a recorded time.
+#[test]
+fn stats_count_all_time_and_only_timed_work_in_ranges() {
+    let (_dir, mut store, root, models) = fixture();
+    store
+        .command(&human(&root.thread, "first"), &models)
+        .unwrap();
+    let run = insert_run(&store, &root.thread);
+    let model = |state: &str, input: u64| {
+        let operation = OperationId::new();
+        store
+            .db
+            .execute(
+                "INSERT INTO operations(id,run,thread,name,kind,input,state) VALUES(?1,?2,?3,'model','model','{\"model\":\"m1\"}',?4)",
+                params![operation, run, root.thread, state],
+            )
+            .unwrap();
+        if input > 0 {
+            crate::sessions::record_usage(
+                &store.db,
+                &operation,
+                bob_types::Usage {
+                    input_tokens: input,
+                    output_tokens: 1,
+                    cache_creation_input_tokens: 0,
+                    cache_read_input_tokens: 3,
+                },
+            )
+            .unwrap();
+        }
+        operation
+    };
+    model("done", 100);
+    let old = model("done", 50);
+    model("failed", 0);
+    insert_tool(&store, &root.thread, &run, "bash", json!({}));
+    let edit = insert_tool(&store, &root.thread, &run, "edit_file", json!({}));
+    let old_edit = insert_tool(&store, &root.thread, &run, "edit_file", json!({}));
+    insert_tool(&store, &root.thread, &run, "job_output", json!({}));
+    for operation in [&edit, &old_edit] {
+        store
+            .db
+            .execute(
+                "UPDATE operations SET state='failed' WHERE id=?1",
+                [operation],
+            )
+            .unwrap();
+    }
+    for operation in [&old, &old_edit] {
+        store
+            .db
+            .execute(
+                "UPDATE operations SET created_at=NULL WHERE id=?1",
+                [operation],
+            )
+            .unwrap();
+    }
+    let all = crate::sessions::stats(&store.db, None).unwrap();
+    assert_eq!(
+        (all.sessions, all.prompts, all.requests, all.tool_calls),
+        (1, 1, 2, 3)
+    );
+    assert_eq!(all.usage.input_tokens, 150);
+    let model = &all.models[0];
+    assert_eq!(
+        (model.model.as_str(), model.requests, model.failed),
+        ("m1", 2, 1)
+    );
+    let edits = all
+        .tools
+        .iter()
+        .find(|tool| tool.name == "edit_file")
+        .unwrap();
+    assert_eq!((edits.calls, edits.failed), (2, 2));
+    let session = &all.session_list[0];
+    assert_eq!(
+        (
+            all.session_list.len(),
+            session.prompts,
+            session.requests,
+            session.tokens
+        ),
+        (1, 1, 2, 156)
+    );
+    assert_eq!(all.projects[0].requests, 2);
+    assert_eq!(all.timed_since, Some(all.today));
+    let today: u64 = all
+        .activity
+        .iter()
+        .filter(|(day, _, _)| *day == all.today)
+        .map(|(_, _, count)| count)
+        .sum();
+    assert_eq!(
+        today, 2,
+        "timed requests replace the session-update stand-in"
+    );
+    let week = crate::sessions::stats(&store.db, Some(7)).unwrap();
+    assert_eq!(
+        (week.requests, week.tool_calls, week.usage.input_tokens),
+        (1, 2, 100)
+    );
+    let edits = week
+        .tools
+        .iter()
+        .find(|tool| tool.name == "edit_file")
+        .unwrap();
+    assert_eq!((edits.calls, edits.failed), (1, 1));
+    assert_eq!(week.models[0].failed, 1);
+    assert_eq!(week.session_list.len(), 1);
+}
+
 /// Session 6baf8401: after Esc the thread stayed held and every new message sat in the queue.
 #[tokio::test]
 async fn a_new_message_after_stop_starts_a_new_turn() {

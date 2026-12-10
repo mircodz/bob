@@ -1038,6 +1038,13 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
     app.size = area;
     app.hits.clear();
     frame.render_widget(Block::default().style(text().bg(Palette::BG())), area);
+    if let Some(view) = app.stats.as_mut() {
+        let mut hits = Vec::new();
+        stats::draw(frame, view, area, &mut hits);
+        app.hits = hits;
+        sanitize_buffer(frame.buffer_mut());
+        return;
+    }
     if area.width < 12 || area.height < 5 {
         let rejected = app.draft_mut().limit_reached;
         let layout = composer::layout(app.draft_mut(), area.width.max(1) as usize);

@@ -135,6 +135,10 @@ impl App {
         self.selected.hash(&mut hash);
         std::mem::discriminant(&self.focus).hash(&mut hash);
         self.workflows.visual_revision().hash(&mut hash);
+        self.stats
+            .as_ref()
+            .map(super::stats::StatsView::visual_revision)
+            .hash(&mut hash);
         for thread in &self.threads {
             thread.id.hash(&mut hash);
             thread.parent_thread.hash(&mut hash);
@@ -164,6 +168,7 @@ impl App {
             if pane.before.is_none()
                 && self.focus != Focus::Inspector
                 && !self.workflows.inspecting()
+                && self.stats.is_none()
             {
                 if let (Some(snapshot), Some(thread)) = (&self.live_snapshot, &self.selected) {
                     for attempt in &snapshot.attempts {
@@ -289,6 +294,7 @@ impl App {
         let has_activity = pane.before.is_none()
             && self.focus != Focus::Inspector
             && !self.workflows.inspecting()
+            && self.stats.is_none()
             && pane.permission.is_none()
             && pane.question.is_none()
             && pane.plan.is_none()
