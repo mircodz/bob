@@ -17,7 +17,7 @@ use unicode_width::UnicodeWidthStr;
 #[cfg(test)]
 use super::markdown::render_markdown;
 use super::markdown::render_markdown_continued;
-use super::sanitize::safe_display_text;
+use super::sanitize::{safe_display_text, ControlState as Sanitizer};
 use super::theme::Palette;
 
 pub const MAX_INPUT_BYTES: usize = 16 * 1024;
@@ -75,10 +75,6 @@ pub struct TextCursor {
 }
 
 impl TextCursor {
-    pub fn allocated_bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + self.layout.allocated_bytes()
-    }
-
     pub fn new(source_start: usize, width: usize) -> Self {
         Self {
             position: source_start,
@@ -339,10 +335,6 @@ impl Sanitized {
         self.boundaries.iter().copied()
     }
 
-    pub fn starts_block(&self) -> bool {
-        self.starts_block
-    }
-
     /// Mark only a page ending at the actual source EOF as complete. Storage
     /// page boundaries are not Markdown block boundaries.
     pub fn set_complete(&mut self, complete: bool) {
@@ -596,87 +588,6 @@ impl TextCursor {
             next_source: input.offsets[next_scalar],
             finished: self.is_finished(),
         }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-enum Sanitizer {
-    #[default]
-    Text,
-    Escape,
-    Intermediate,
-    Csi,
-    String {
-        osc: bool,
-        escape: bool,
-    },
-}
-
-impl Sanitizer {
-    fn accept(&mut self, c: char) -> Option<char> {
-        if let Self::String { osc, escape } = *self {
-            *self = if matches!(c, '\u{9c}' | '\u{18}' | '\u{1a}')
-                || (osc && c == '\u{7}')
-                || (escape && c == '\\')
-            {
-                Self::Text
-            } else {
-                Self::String {
-                    osc,
-                    escape: c == '\u{1b}',
-                }
-            };
-            return None;
-        }
-        match c {
-            '\u{1b}' => *self = Self::Escape,
-            '\u{9b}' => *self = Self::Csi,
-            '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => {
-                *self = Self::String {
-                    osc: c == '\u{9d}',
-                    escape: false,
-                };
-            }
-            '\u{18}' | '\u{1a}' | '\u{9c}' => *self = Self::Text,
-            '\n' | '\t' => return Some(c),
-            c if c.is_control() => {}
-            _ => match *self {
-                Self::Text => return Some(c),
-                Self::Escape => {
-                    *self = match c {
-                        '[' => Self::Csi,
-                        ']' | 'P' | 'X' | '^' | '_' => Self::String {
-                            osc: c == ']',
-                            escape: false,
-                        },
-                        '\u{20}'..='\u{2f}' => Self::Intermediate,
-                        '\u{30}'..='\u{7e}' => Self::Text,
-                        _ => {
-                            *self = Self::Text;
-                            return Some(c);
-                        }
-                    };
-                }
-                Self::Intermediate => match c {
-                    '\u{20}'..='\u{2f}' => {}
-                    '\u{30}'..='\u{7e}' => *self = Self::Text,
-                    _ => {
-                        *self = Self::Text;
-                        return Some(c);
-                    }
-                },
-                Self::Csi => match c {
-                    '\u{20}'..='\u{3f}' => {}
-                    '\u{40}'..='\u{7e}' => *self = Self::Text,
-                    _ => {
-                        *self = Self::Text;
-                        return Some(c);
-                    }
-                },
-                Self::String { .. } => unreachable!(),
-            },
-        }
-        None
     }
 }
 

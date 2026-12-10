@@ -127,6 +127,28 @@ pub(super) struct Row {
 /// Collapsible reasoning shown above an assistant reply; click toggles it.
 /// Collapsed it is one line: the header followed by the start of the reasoning.
 fn thinking_rows(rows: &mut Vec<Row>, sequence: i64, thinking: &str, expanded: bool, width: u16) {
+    thinking_rows_with_indent(rows, sequence, thinking, expanded, width, 0, true);
+}
+
+pub(super) fn thinking_rows_nested(
+    rows: &mut Vec<Row>,
+    sequence: i64,
+    thinking: &str,
+    expanded: bool,
+    width: u16,
+) {
+    thinking_rows_with_indent(rows, sequence, thinking, expanded, width, 2, false);
+}
+
+fn thinking_rows_with_indent(
+    rows: &mut Vec<Row>,
+    sequence: i64,
+    thinking: &str,
+    expanded: bool,
+    width: u16,
+    indent: u16,
+    trailing_blank: bool,
+) {
     let identity = AnchorId::Thinking(sequence);
     let hit = HitAction::Thinking(sequence);
     let dim = text().fg(Palette::DIM());
@@ -141,25 +163,31 @@ fn thinking_rows(rows: &mut Vec<Row>, sequence: i64, thinking: &str, expanded: b
         band: false,
         hit: hit.clone(),
     };
-    rows.push(row(
-        0,
-        0,
-        Line::from(Span::styled("Thinking", dim.add_modifier(Modifier::BOLD))),
-    ));
+    let mut header = Vec::new();
+    if indent > 0 {
+        header.push(Span::raw(" ".repeat(indent as usize)));
+    }
+    header.push(Span::styled("Thinking", dim.add_modifier(Modifier::BOLD)));
+    rows.push(row(0, 0, Line::from(header)));
     if !expanded {
-        rows.push(row(usize::MAX, 0, Line::default()));
+        if trailing_blank {
+            rows.push(row(usize::MAX, 0, Line::default()));
+        }
         return;
     }
-    let body_width = width.saturating_sub(BAND_INSET * 2 + 4).max(1) as usize;
+    let body_indent = " ".repeat(indent as usize + 2);
+    let body_width = width.saturating_sub(BAND_INSET * 2 + indent + 4).max(1) as usize;
     for (line, source) in safe(thinking).lines().enumerate() {
         for (offset, mut content) in
             prose_wrap(&Line::styled(source.to_owned(), italic), body_width)
         {
-            content.spans.insert(0, Span::raw("  "));
+            content.spans.insert(0, Span::raw(body_indent.clone()));
             rows.push(row(line + 1, offset, content));
         }
     }
-    rows.push(row(usize::MAX, 0, Line::default()));
+    if trailing_blank {
+        rows.push(row(usize::MAX, 0, Line::default()));
+    }
 }
 
 pub(super) fn append(
@@ -394,8 +422,14 @@ pub(super) fn transcript(pane: &Pane, root: bool, width: u16) -> Vec<Row> {
 /// point into the pane's view entries and notices.
 pub(super) enum Spec {
     Notice(usize),
-    Group(Vec<(usize, Option<usize>)>),
-    Tool { entry: usize, result: Option<usize> },
+    Group {
+        members: Vec<(usize, Option<usize>)>,
+        thinking: Vec<usize>,
+    },
+    Tool {
+        entry: usize,
+        result: Option<usize>,
+    },
     Entry(usize),
     Error,
 }
@@ -443,6 +477,7 @@ pub(super) fn specs(pane: &Pane, root: bool) -> Vec<(Spec, i64)> {
     let mut specs = Vec::new();
     let mut notices = notices.into_iter().peekable();
     let mut seen = HashSet::new();
+    let mut folded_thinking = HashSet::new();
     for (index, entry) in entries.iter().enumerate() {
         while let Some(notice) =
             notices.next_if(|&notice| pane.notices[notice].sequence < entry.sequence)
@@ -452,7 +487,10 @@ pub(super) fn specs(pane: &Pane, root: bool) -> Vec<(Spec, i64)> {
         if root && !entry.visible_in_root() {
             continue;
         }
-        if visibility::hidden_tool(entry) || !pane.submission_visible(entry) {
+        if visibility::hidden_tool(entry)
+            || !pane.submission_visible(entry)
+            || visibility::superseded_waiting_notice(entries, index)
+        {
             continue;
         }
         if let Some(tool) = &entry.tool {
@@ -462,11 +500,20 @@ pub(super) fn specs(pane: &Pane, root: bool) -> Vec<(Spec, i64)> {
             if let Some(&group) = group_at.get(&tool.id) {
                 let members = &groups[group];
                 seen.extend(members.iter().map(|&member| tool_id(member)));
+                let first = members[0];
+                let last = *members.last().unwrap();
+                let thinking: Vec<usize> = (first + 1..last)
+                    .filter(|&candidate| {
+                        (!root || entries[candidate].visible_in_root())
+                            && visibility::thinking_only(&entries[candidate])
+                    })
+                    .collect();
+                folded_thinking.extend(thinking.iter().copied());
                 let members = members
                     .iter()
                     .map(|&member| (member, results.get(tool_id(member)).copied()))
                     .collect();
-                specs.push((Spec::Group(members), entry.sequence));
+                specs.push((Spec::Group { members, thinking }, entry.sequence));
                 continue;
             }
             let result = results.get(&tool.id).copied();
@@ -479,8 +526,24 @@ pub(super) fn specs(pane: &Pane, root: bool) -> Vec<(Spec, i64)> {
             ));
             continue;
         }
+        if folded_thinking.contains(&index) {
+            continue;
+        }
         if super::inline::long(entry) && super::inline::streaming(pane, entry) {
             continue;
+        }
+        if visibility::thinking_only(entry) && !pane.expanded_thinking.contains(&entry.sequence) {
+            if let Some((Spec::Entry(previous), sequence)) = specs.last_mut() {
+                if visibility::thinking_only(&entries[*previous])
+                    && !pane
+                        .expanded_thinking
+                        .contains(&entries[*previous].sequence)
+                {
+                    *previous = index;
+                    *sequence = entry.sequence;
+                    continue;
+                }
+            }
         }
         specs.push((Spec::Entry(index), entry.sequence));
     }
@@ -513,7 +576,7 @@ pub(super) fn layout(pane: &Pane, root: bool, spec: &Spec, width: u16) -> Vec<Ro
             append_notice(&mut rows, &pane.notices[*index], width);
             rows
         }
-        Spec::Group(members) => {
+        Spec::Group { members, thinking } => {
             let mut rows = Vec::new();
             exploration::Group {
                 entries: members
@@ -524,6 +587,7 @@ pub(super) fn layout(pane: &Pane, root: bool, spec: &Spec, width: u16) -> Vec<Ro
                     .iter()
                     .map(|&(_, result)| result.map(|result| &entries[result]))
                     .collect(),
+                thinking: thinking.iter().map(|&index| &entries[index]).collect(),
             }
             .render(pane, &mut rows, width);
             rows
@@ -979,6 +1043,30 @@ fn entry_rows(pane: &Pane, root: bool, entry: &Entry, width: u16) -> Vec<Row> {
                 }
                 vec![Line::from(spans)]
             }
+            None if entry.text.starts_with("Owned agent work requires recovery")
+                || entry.text.starts_with("Waiting for interrupted agents") =>
+            {
+                vec![Line::from(vec![
+                    Span::styled("• ", Style::default().fg(Palette::WARN())),
+                    Span::styled("Interrupted agents", bold()),
+                    Span::styled(
+                        " · send a message or /resume to continue",
+                        Style::default().fg(Palette::WARN()),
+                    ),
+                ])]
+            }
+            None if entry.text.starts_with("Background shell ")
+                && entry.text.contains(" has an unknown outcome") =>
+            {
+                vec![Line::from(vec![
+                    Span::styled("• ", Style::default().fg(Palette::WARN())),
+                    Span::styled("Background shell interrupted", bold()),
+                    Span::styled(
+                        " · inspect job output, then send a message or /resume",
+                        Style::default().fg(Palette::WARN()),
+                    ),
+                ])]
+            }
             None => vec![Line::styled(safe(&entry.text), text().fg(Palette::WARN()))],
         },
         _ => safe(&entry.text)
@@ -1099,7 +1187,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
     let controls_height = if has_permission {
         0
     } else {
-        control_render::prompt_height(app, main.width)
+        control_render::prompt_height(app, main.width, main.height)
     };
     let has_prompt = has_permission || controls_height > 0;
     let composer_height = if has_prompt && main.height < 12 {
@@ -1968,24 +2056,30 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
         let bg = Style::default().bg(Palette::INPUT_BG());
         frame.render_widget(ratatui::widgets::Clear, sidebar);
         frame.render_widget(Block::default().style(bg), sidebar);
+        let visible_threads = app.visible_threads();
+        let running = visible_threads
+            .iter()
+            .filter(|thread| {
+                thread.parent_thread.is_some()
+                    && matches!(thread.state, ThreadState::Active | ThreadState::Stopping)
+            })
+            .count();
+        let held = visible_threads
+            .iter()
+            .filter(|thread| thread.parent_thread.is_some() && thread.state == ThreadState::Held)
+            .count();
         let mut lines = vec![
             Line::default(),
             Line::styled(
-                format!(
-                    "  AGENTS · {} running",
-                    app.visible_threads()
-                        .iter()
-                        .filter(|thread| thread.parent_thread.is_some()
-                            && matches!(
-                                thread.state,
-                                ThreadState::Active | ThreadState::Held | ThreadState::Stopping
-                            ))
-                        .count()
-                ),
+                if held > 0 {
+                    format!("  AGENTS · {running} running · {held} stopped")
+                } else {
+                    format!("  AGENTS · {running} running")
+                },
                 bg.fg(Palette::DIM()),
             ),
         ];
-        let threads = app.visible_threads();
+        let threads = visible_threads;
         let selected = threads
             .iter()
             .position(|t| Some(&t.id) == app.selected.as_ref())
@@ -2028,12 +2122,13 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
                 },
                 |details| details.depth,
             );
+            let safe_name = if thread.parent_thread.is_none() {
+                None
+            } else {
+                Some(safe(&thread.name))
+            };
             let line = bob_ui::sidebar::row(
-                if thread.parent_thread.is_none() {
-                    "main"
-                } else {
-                    &thread.name
-                },
+                safe_name.as_deref().unwrap_or("main"),
                 depth,
                 color,
                 done,
@@ -2078,6 +2173,16 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
         );
         frame.render_widget(ratatui::widgets::Clear, menu);
         frame.render_widget(Block::default().style(text().bg(Palette::POPUP_BG())), menu);
+        let label_width = app
+            .completion
+            .items
+            .iter()
+            .skip(start)
+            .take(height as usize)
+            .map(|item| safe(&item.label).chars().count())
+            .max()
+            .unwrap_or(8)
+            .max(8);
         for (row, (index, item)) in app
             .completion
             .items
@@ -2106,7 +2211,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
                 spans.push(Span::styled(safe(&item.label), command_style));
             } else {
                 spans.push(Span::styled(
-                    format!("{:<8}", safe(&item.label)),
+                    format!("{:<width$}", safe(&item.label), width = label_width),
                     command_style,
                 ));
                 spans.push(Span::styled(

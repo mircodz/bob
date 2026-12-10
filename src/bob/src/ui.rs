@@ -63,6 +63,7 @@ mod output_parity_tests;
 mod output_style;
 #[cfg(test)]
 mod parity_tests;
+mod paste_burst;
 #[cfg(test)]
 mod regressions;
 mod render;
@@ -199,6 +200,7 @@ pub(crate) async fn run(options: Options, terminal_titles: bool) -> Result<()> {
     let now = tokio::time::Instant::now();
     let mut scheduler = visual::Scheduler::new(now, app.animation_deadline(now));
     let mut held = None;
+    let mut paste_burst = paste_burst::PasteBurst::default();
     let kitty = notify::is_kitty();
     let mut focused = true;
     let mut notified = 0u64;
@@ -211,10 +213,14 @@ pub(crate) async fn run(options: Options, terminal_titles: bool) -> Result<()> {
                 tick = housekeeping(period);
             }
             let prefetch = app.pane().is_some_and(render::prefetching);
+            let wake_deadline = [held.or(scheduler.deadline()), paste_burst.deadline()]
+                .into_iter()
+                .flatten()
+                .min();
             let event = tokio::select! {
                 biased;
                 event = next_event_or_draw(
-                    &mut events, &mut jobs, &mut tick, &mut app.live_receiver, held.or(scheduler.deadline()),
+                    &mut events, &mut jobs, &mut tick, &mut app.live_receiver, wake_deadline,
                 ) => Some(event),
                 () = std::future::ready(()), if prefetch => None,
             };
@@ -232,10 +238,42 @@ pub(crate) async fn run(options: Options, terminal_titles: bool) -> Result<()> {
                     input = true;
                     match event? {
                         Event::Key(key) if key.kind != KeyEventKind::Release => {
-                            if app.key(key, &mut jobs) { break; }
-                            urgency = Some(visual::Urgency::Immediate);
+                            if cfg!(windows) {
+                                let mut quit = false;
+                                for output in paste_burst.on_key(key, tokio::time::Instant::now()) {
+                                    match output {
+                                        paste_burst::Output::Key(key) => {
+                                            if app.key(key, &mut jobs) {
+                                                quit = true;
+                                                break;
+                                            }
+                                            urgency = Some(visual::Urgency::Immediate);
+                                        }
+                                        paste_burst::Output::Paste(text) => {
+                                            app.paste(&text);
+                                            urgency = Some(visual::Urgency::Immediate);
+                                        }
+                                    }
+                                }
+                                if quit {
+                                    break;
+                                }
+                            } else {
+                                if app.key(key, &mut jobs) { break; }
+                                urgency = Some(visual::Urgency::Immediate);
+                            }
                         }
                         Event::Paste(text) => {
+                            if let Some(flushed) = paste_burst.flush() {
+                                match flushed {
+                                    paste_burst::Output::Key(key) => {
+                                        if app.key(key, &mut jobs) {
+                                            break;
+                                        }
+                                    }
+                                    paste_burst::Output::Paste(prefix) => app.paste(&prefix),
+                                }
+                            }
                             app.paste(&text);
                             urgency = Some(visual::Urgency::Immediate);
                         }
@@ -303,6 +341,18 @@ pub(crate) async fn run(options: Options, terminal_titles: bool) -> Result<()> {
                     }
                 }
                 None => {}
+            }
+            if let Some(flushed) = paste_burst.flush_if_due(tokio::time::Instant::now()) {
+                match flushed {
+                    paste_burst::Output::Key(key) => {
+                        if app.key(key, &mut jobs) {
+                            break;
+                        }
+                    }
+                    paste_burst::Output::Paste(text) => app.paste(&text),
+                }
+                urgency = Some(visual::Urgency::Immediate);
+                app.refresh(&mut jobs);
             }
             guard.record_mode()?;
             if let Some(root) = app.threads.iter().find(|thread| thread.parent_thread.is_none()) {
@@ -446,9 +496,16 @@ fn clipped(text: &str, limit: usize) -> String {
 
 fn sanitize_buffer(buffer: &mut ratatui::buffer::Buffer) {
     for cell in &mut buffer.content {
-        if cell.symbol().chars().any(char::is_control) {
-            let clean: String = cell
-                .symbol()
+        let symbol = cell.symbol();
+        if symbol
+            .as_bytes()
+            .iter()
+            .all(|&byte| (0x20..0x7f).contains(&byte))
+        {
+            continue;
+        }
+        if symbol.chars().any(char::is_control) {
+            let clean: String = symbol
                 .chars()
                 .filter(|character| !character.is_control())
                 .collect();

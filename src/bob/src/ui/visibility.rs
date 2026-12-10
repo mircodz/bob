@@ -35,3 +35,20 @@ pub(super) fn hidden_tool(entry: &Entry) -> bool {
         _ => false,
     }
 }
+
+pub(super) fn superseded_waiting_notice(entries: &[Entry], index: usize) -> bool {
+    let entry = &entries[index];
+    entry.kind == EntryKind::Notice
+        && index + 1 < entries.len()
+        && (entry.text.contains(" is waiting for a running ")
+            || entry
+                .text
+                .contains(" is waiting for an earlier tool call to finish."))
+}
+
+pub(super) fn thinking_only(entry: &Entry) -> bool {
+    entry.kind == EntryKind::Assistant
+        && entry.text.trim().is_empty()
+        && entry.thinking.is_some()
+        && !entry.is_preview
+}

@@ -89,7 +89,7 @@ pub(super) async fn wait(deadline: Option<Instant>) {
 
 pub(super) fn refresh_reply(reply: &Reply) -> bool {
     match reply {
-        Reply::View { .. } | Reply::Workflow(_) | Reply::Inline(_) => true,
+        Reply::View { .. } | Reply::Metadata { .. } | Reply::Workflow(_) | Reply::Inline(_) => true,
         Reply::Runtime { reply, .. } => refresh_reply(reply),
         _ => false,
     }
@@ -133,27 +133,54 @@ impl App {
         let mut hash = DefaultHasher::new();
         self.runtime_epoch.hash(&mut hash);
         self.selected.hash(&mut hash);
+        self.sidebar.hash(&mut hash);
+        self.show_todos.hash(&mut hash);
         std::mem::discriminant(&self.focus).hash(&mut hash);
         self.workflows.visual_revision().hash(&mut hash);
         self.stats
             .as_ref()
             .map(super::stats::StatsView::visual_revision)
             .hash(&mut hash);
+        if let Some(picker) = &self.picker {
+            picker.title.hash(&mut hash);
+            picker.selected.hash(&mut hash);
+            picker.query.hash(&mut hash);
+        }
+        let mut has_child_agents = false;
         for thread in &self.threads {
-            thread.id.hash(&mut hash);
-            thread.parent_thread.hash(&mut hash);
-            thread.name.hash(&mut hash);
-            thread.model.hash(&mut hash);
-            thread.state.hash(&mut hash);
-            thread.needs_approval.hash(&mut hash);
-            thread.run.hash(&mut hash);
-            thread
-                .activity
-                .as_ref()
-                .map(std::mem::discriminant)
-                .hash(&mut hash);
-            if let Some(ThreadActivity::Tool { name }) = &thread.activity {
-                name.hash(&mut hash);
+            let selected = self.selected.as_ref() == Some(&thread.id);
+            if thread.parent_thread.is_some() {
+                has_child_agents = true;
+            }
+            if selected {
+                thread.id.hash(&mut hash);
+                thread.parent_thread.hash(&mut hash);
+                thread.name.hash(&mut hash);
+                thread.model.hash(&mut hash);
+                thread.state.hash(&mut hash);
+                thread.needs_approval.hash(&mut hash);
+                thread.run.hash(&mut hash);
+                thread
+                    .activity
+                    .as_ref()
+                    .map(std::mem::discriminant)
+                    .hash(&mut hash);
+                if let Some(ThreadActivity::Tool { name }) = &thread.activity {
+                    name.hash(&mut hash);
+                }
+            } else if self.sidebar {
+                thread.id.hash(&mut hash);
+                thread.parent_thread.hash(&mut hash);
+                thread.name.hash(&mut hash);
+                thread.state.hash(&mut hash);
+                thread.needs_approval.hash(&mut hash);
+            }
+        }
+        has_child_agents.hash(&mut hash);
+        if self.sidebar {
+            for details in &self.thread_details {
+                details.thread.hash(&mut hash);
+                details.depth.hash(&mut hash);
             }
         }
         if let Some(pane) = self.pane() {
@@ -220,6 +247,36 @@ impl App {
                 .as_ref()
                 .map(|prompt| (&prompt.plan.operation, prompt.plan.revision, prompt.pending))
                 .hash(&mut hash);
+            for job in &pane.jobs {
+                if job.kind == bob_kernel::JobKind::Shell
+                    && job.background
+                    && matches!(
+                        job.state,
+                        bob_kernel::JobState::Running | bob_kernel::JobState::Stopping
+                    )
+                {
+                    job.id.hash(&mut hash);
+                    std::mem::discriminant(&job.state).hash(&mut hash);
+                    job.title.hash(&mut hash);
+                }
+            }
+            if let Some(context) = &pane.context {
+                context.budget.estimated_input_tokens.hash(&mut hash);
+                context.budget.input_limit.hash(&mut hash);
+                context.budget.measured_input_tokens.hash(&mut hash);
+            }
+            if let Some(session) = &pane.session {
+                session.title.hash(&mut hash);
+                session.title_revision.hash(&mut hash);
+            }
+            if let Some(controls) = &pane.controls {
+                controls.todos.len().hash(&mut hash);
+                for todo in &controls.todos {
+                    todo.content.hash(&mut hash);
+                    todo.active_form.hash(&mut hash);
+                    std::mem::discriminant(&todo.status).hash(&mut hash);
+                }
+            }
         }
         hash.finish()
     }

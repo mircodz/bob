@@ -27,7 +27,18 @@ impl Completion {
         *self = Self::default();
     }
 
+    #[cfg(test)]
     pub fn refresh(&mut self, draft: &Draft, custom: &[CustomCommand], files: &[String]) {
+        self.refresh_with_jobs(draft, custom, files, &[]);
+    }
+
+    pub fn refresh_with_jobs(
+        &mut self,
+        draft: &Draft,
+        custom: &[CustomCommand],
+        files: &[String],
+        jobs: &[bob_kernel::JobSummary],
+    ) {
         if let Some((at, query)) = at_token(draft) {
             self.kind = Some(Kind::File);
             self.at = Some(at);
@@ -53,6 +64,15 @@ impl Completion {
                 }))
                 .filter(|item| item.label.starts_with(&draft.text))
                 .collect();
+            if !jobs.is_empty() && draft.text.len() >= 2 && "/jobs".starts_with(&draft.text) {
+                if let Some(job_items) = slash_argument_items("/jobs ", jobs) {
+                    self.items.extend(job_items);
+                }
+            }
+        } else if let Some(items) = slash_argument_items(&draft.text, jobs) {
+            self.kind = Some(Kind::Slash);
+            self.at = None;
+            self.items = items;
         } else {
             self.clear();
         }
@@ -72,6 +92,104 @@ impl Completion {
         self.clear();
         Some(kind)
     }
+}
+
+fn slash_argument_items(text: &str, jobs: &[bob_kernel::JobSummary]) -> Option<Vec<Item>> {
+    use bob_kernel::{JobKind, JobState};
+    let (verb, _) = text.split_once(char::is_whitespace)?;
+    let candidates: Vec<Item> = match verb {
+        "/jobs" => {
+            let mut items = Vec::new();
+            for job in jobs {
+                let kind = match job.kind {
+                    JobKind::Shell => "bash",
+                    JobKind::Task => "task",
+                    JobKind::Workflow => "workflow",
+                    JobKind::Turn => "turn",
+                };
+                let title: String = job
+                    .title
+                    .replace(['\r', '\n'], " ")
+                    .chars()
+                    .take(48)
+                    .collect();
+                if matches!(
+                    job.state,
+                    JobState::Running | JobState::Stopping | JobState::Queued
+                ) {
+                    items.push(Item {
+                        label: format!("/jobs stop {}", job.id),
+                        description: format!("stop {kind}: {title}"),
+                    });
+                }
+            }
+            for job in jobs {
+                let kind = match job.kind {
+                    JobKind::Shell => "bash",
+                    JobKind::Task => "task",
+                    JobKind::Workflow => "workflow",
+                    JobKind::Turn => "turn",
+                };
+                let state = match job.state {
+                    JobState::Queued => "queued",
+                    JobState::Running => "running",
+                    JobState::Stopping => "stopping",
+                    JobState::Completed => "done",
+                    JobState::Failed => "failed",
+                    JobState::Cancelled => "cancelled",
+                    JobState::Unknown => "unknown",
+                };
+                let title: String = job
+                    .title
+                    .replace(['\r', '\n'], " ")
+                    .chars()
+                    .take(48)
+                    .collect();
+                items.push(Item {
+                    label: format!("/jobs {}", job.id),
+                    description: format!("inspect {kind} ({state}): {title}"),
+                });
+            }
+            items
+        }
+        "/stats" => [
+            ("/stats 7d", "usage over the last 7 days"),
+            ("/stats 30d", "usage over the last 30 days"),
+            ("/stats all", "all-time usage statistics"),
+        ]
+        .into_iter()
+        .map(|(label, description)| Item {
+            label: label.into(),
+            description: description.into(),
+        })
+        .collect(),
+        "/reasoning" => [
+            ("/reasoning off", "disable extended thinking"),
+            ("/reasoning low", "light reasoning effort"),
+            ("/reasoning medium", "balanced reasoning effort"),
+            ("/reasoning high", "deep reasoning effort"),
+            ("/reasoning max", "maximum reasoning effort"),
+        ]
+        .into_iter()
+        .map(|(label, description)| Item {
+            label: label.into(),
+            description: description.into(),
+        })
+        .collect(),
+        "/theme" => bob_ui::theme::Theme::NAMES
+            .iter()
+            .map(|name| Item {
+                label: format!("/theme {name}"),
+                description: format!("switch to {name} theme"),
+            })
+            .collect(),
+        _ => return None,
+    };
+    let filtered: Vec<Item> = candidates
+        .into_iter()
+        .filter(|item| item.label.starts_with(text) && item.label != text)
+        .collect();
+    (!filtered.is_empty()).then_some(filtered)
 }
 
 pub(super) fn at_token(draft: &Draft) -> Option<(usize, &str)> {
@@ -262,6 +380,68 @@ mod tests {
         completion.selected = 2;
         assert_eq!(completion.accept(&mut draft), Some(Kind::Slash));
         assert_eq!(draft.text, "/compact");
+    }
+
+    #[test]
+    fn jobs_command_completes_stop_and_inspect_job_ids() {
+        use bob_kernel::{JobId, JobKind, JobState, JobSummary, SessionId, ThreadId};
+        let jobs = [
+            JobSummary {
+                id: JobId("job-running".into()),
+                session: SessionId::new(),
+                thread: ThreadId::new(),
+                operation: None,
+                run: None,
+                kind: JobKind::Shell,
+                state: JobState::Running,
+                title: "cargo test --workspace".into(),
+                result: None,
+                started_at: 0,
+                background: true,
+            },
+            JobSummary {
+                id: JobId("job-done".into()),
+                session: SessionId::new(),
+                thread: ThreadId::new(),
+                operation: None,
+                run: None,
+                kind: JobKind::Shell,
+                state: JobState::Completed,
+                title: "cargo build".into(),
+                result: None,
+                started_at: 0,
+                background: true,
+            },
+        ];
+        let mut completion = Completion::default();
+        let mut draft = Draft::default();
+        draft.insert("/jobs");
+        completion.refresh_with_jobs(&draft, &[], &[], &jobs);
+        assert_eq!(
+            completion
+                .items
+                .iter()
+                .map(|item| item.label.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "/jobs",
+                "/jobs stop job-running",
+                "/jobs job-running",
+                "/jobs job-done",
+            ]
+        );
+        draft.insert(" stop ");
+        completion.refresh_with_jobs(&draft, &[], &[], &jobs);
+        assert_eq!(
+            completion
+                .items
+                .iter()
+                .map(|item| item.label.as_str())
+                .collect::<Vec<_>>(),
+            ["/jobs stop job-running"]
+        );
+        assert_eq!(completion.accept(&mut draft), Some(Kind::Slash));
+        assert_eq!(draft.text, "/jobs stop job-running");
     }
 
     #[test]

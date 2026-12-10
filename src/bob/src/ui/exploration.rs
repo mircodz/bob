@@ -12,6 +12,8 @@ pub(super) struct Group<'a> {
     pub entries: Vec<&'a Entry>,
     /// Each tool's result entry, when the caller has looked them up.
     pub results: Vec<Option<&'a Entry>>,
+    /// Thinking-only assistant turns folded between exploration calls in this group.
+    pub thinking: Vec<&'a Entry>,
 }
 
 /// Runs of three or more exploration tools, as indices into `entries`.
@@ -27,7 +29,9 @@ pub(super) fn group_indices(entries: &[Entry]) -> Vec<Vec<usize>> {
         }
     };
     for (index, entry) in entries.iter().enumerate() {
-        if super::visibility::hidden_tool(entry) {
+        if super::visibility::hidden_tool(entry)
+            || super::visibility::superseded_waiting_notice(entries, index)
+        {
             continue;
         }
         if let Some(tool) = &entry.tool {
@@ -40,7 +44,7 @@ pub(super) fn group_indices(entries: &[Entry]) -> Vec<Vec<usize>> {
             }
         } else if !(entry.kind == EntryKind::Assistant
             && entry.text.trim().is_empty()
-            && entry.thinking.is_none())
+            && !entry.is_preview)
         {
             finish(&mut run, &mut groups);
         }
@@ -52,9 +56,18 @@ pub(super) fn group_indices(entries: &[Entry]) -> Vec<Vec<usize>> {
 pub(super) fn groups(entries: &[Entry]) -> Vec<Group<'_>> {
     group_indices(entries)
         .into_iter()
-        .map(|run| Group {
-            entries: run.into_iter().map(|index| &entries[index]).collect(),
-            results: Vec::new(),
+        .map(|run| {
+            let first = run[0];
+            let last = *run.last().unwrap();
+            let thinking = entries[first + 1..last]
+                .iter()
+                .filter(|entry| super::visibility::thinking_only(entry))
+                .collect();
+            Group {
+                entries: run.into_iter().map(|index| &entries[index]).collect(),
+                results: Vec::new(),
+                thinking,
+            }
         })
         .collect()
 }
@@ -137,7 +150,25 @@ impl Group<'_> {
             width,
         );
         let expanded = pane.expanded.contains(self.first());
+        let mut next_thinking = 0;
+        let render_thinking = |rows: &mut Vec<Row>, entry: &Entry| {
+            let Some(thinking) = entry.thinking.as_deref() else {
+                return;
+            };
+            let thinking_expanded = pane.expanded_thinking.contains(&entry.sequence);
+            if !expanded && !thinking_expanded {
+                return;
+            }
+            render::thinking_rows_nested(rows, entry.sequence, thinking, thinking_expanded, width);
+        };
         for (index, entry) in self.entries.iter().enumerate() {
+            while let Some(&thought) = self.thinking.get(next_thinking) {
+                if thought.sequence >= entry.sequence {
+                    break;
+                }
+                render_thinking(rows, thought);
+                next_thinking += 1;
+            }
             let tool = entry.tool.as_ref().unwrap();
             let failed = matches!(
                 tool.state,
@@ -170,6 +201,9 @@ impl Group<'_> {
                 ]);
                 render::append(rows, entry.sequence, vec![line], false, hit.clone(), width);
             }
+        }
+        for &thought in &self.thinking[next_thinking..] {
+            render_thinking(rows, thought);
         }
         render::append(
             rows,

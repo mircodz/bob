@@ -57,91 +57,10 @@ pub(super) fn terminal_thread(state: &ThreadState) -> bool {
     )
 }
 
-#[derive(Default)]
-enum ControlState {
-    #[default]
-    Text,
-    Escape,
-    EscapeIntermediate,
-    Csi,
-    String {
-        osc: bool,
-        escape: bool,
-    },
-}
-
-impl ControlState {
-    fn visible(&mut self, c: char) -> bool {
-        if let Self::String { osc, escape } = *self {
-            *self = if matches!(c, '\u{9c}' | '\u{18}' | '\u{1a}')
-                || (osc && c == '\u{7}')
-                || (escape && c == '\\')
-            {
-                Self::Text
-            } else {
-                Self::String {
-                    osc,
-                    escape: c == '\u{1b}',
-                }
-            };
-            return false;
-        }
-        match c {
-            '\u{1b}' => *self = Self::Escape,
-            '\u{9b}' => *self = Self::Csi,
-            '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => {
-                *self = Self::String {
-                    osc: c == '\u{9d}',
-                    escape: false,
-                };
-            }
-            '\u{18}' | '\u{1a}' | '\u{9c}' => *self = Self::Text,
-            '\n' | '\t' => return true,
-            c if c.is_control() => {}
-            _ => match self {
-                Self::Text => return true,
-                Self::Escape => {
-                    *self = match c {
-                        '[' => Self::Csi,
-                        ']' | 'P' | 'X' | '^' | '_' => Self::String {
-                            osc: c == ']',
-                            escape: false,
-                        },
-                        '\u{20}'..='\u{2f}' => Self::EscapeIntermediate,
-                        '\u{30}'..='\u{7e}' => Self::Text,
-                        _ => {
-                            *self = Self::Text;
-                            return true;
-                        }
-                    };
-                }
-                Self::EscapeIntermediate => match c {
-                    '\u{20}'..='\u{2f}' => {}
-                    '\u{30}'..='\u{7e}' => *self = Self::Text,
-                    _ => {
-                        *self = Self::Text;
-                        return true;
-                    }
-                },
-                Self::Csi => match c {
-                    '\u{20}'..='\u{3f}' => {}
-                    '\u{40}'..='\u{7e}' => *self = Self::Text,
-                    _ => {
-                        *self = Self::Text;
-                        return true;
-                    }
-                },
-                Self::String { .. } => unreachable!(),
-            },
-        }
-        false
-    }
-}
-
 pub(super) fn safe(text: &str) -> String {
-    let mut state = ControlState::default();
+    let mut state = bob_ui::sanitize::ControlState::default();
     let mut clean = String::with_capacity(text.len());
-    for c in text.chars().filter(|&c| state.visible(c)) {
+    for c in text.chars().filter_map(|c| state.accept(c)) {
         if c == '\t' {
             clean.push_str("    ");
         } else {
@@ -178,11 +97,11 @@ fn wrap_styled(line: &Line<'_>, width: usize, prose: bool) -> Vec<(usize, Line<'
     let width = width.max(1);
     let mut clean = String::new();
     let mut chars = Vec::new();
-    let mut state = ControlState::default();
+    let mut state = bob_ui::sanitize::ControlState::default();
     let mut source = 0;
     for span in &line.spans {
         for (offset, c) in span.content.char_indices() {
-            if !state.visible(c) {
+            if state.accept(c).is_none() {
                 continue;
             }
             for _ in 0..if c == '\t' { 4 } else { 1 } {

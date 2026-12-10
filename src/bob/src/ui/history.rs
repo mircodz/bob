@@ -449,32 +449,6 @@ mod tests {
         assert!(pane.before.is_none());
     }
 
-    #[allow(dead_code)]
-    fn _unused_newer_walk(mut pane: Pane) {
-        for _ in 0..30 {
-            let last = pane.view.as_ref().unwrap().entries.last().unwrap().sequence;
-            if last == 1999 {
-                break;
-            }
-            pane.viewport.anchor = Some(anchor(last - 30));
-            layout(&mut pane, 20);
-            let previous = pane.viewport.anchor.clone();
-            accept(
-                &mut pane,
-                view(last + 1, (last + 101).min(2000)),
-                Query::Newer(last),
-                100,
-            );
-            layout(&mut pane, 20);
-            assert_eq!(pane.viewport.anchor, previous);
-        }
-        assert_eq!(
-            pane.view.as_ref().unwrap().entries.last().unwrap().sequence,
-            1999
-        );
-        assert!(!pane.history.older_exhausted);
-    }
-
     #[test]
     fn evicted_pane_requests_surrounding_anchor_not_old_window_tail() {
         let mut pane = Pane::default();
@@ -736,6 +710,37 @@ mod tests {
 
     #[test]
     fn thinking_before_a_tool_call_stays_between_the_calls() {
+        let mut view = tools(10, 14);
+        view.entries[0].tool.as_mut().unwrap().name = "bash".into();
+        view.entries[3].tool.as_mut().unwrap().name = "edit_file".into();
+        for entry in &mut view.entries[1..3] {
+            entry.kind = EntryKind::Assistant;
+            entry.tool = None;
+            entry.text = String::new();
+        }
+        view.entries[1].thinking = Some("Checking the parser first".into());
+        let mut pane = Pane::default();
+        accept(&mut pane, view, Query::Replace(None), 100);
+        let entries = &pane.view.as_ref().unwrap().entries;
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.sequence)
+                .collect::<Vec<_>>(),
+            [10, 11, 13]
+        );
+        let screen = crate::ui::render::transcript(&pane, false, 120)
+            .iter()
+            .map(|row| row.line.to_string())
+            .collect::<Vec<_>>();
+        assert!(screen.iter().any(|line| line.trim() == "Thinking"));
+        assert!(!screen
+            .iter()
+            .any(|line| line.contains("Checking the parser")));
+    }
+
+    #[test]
+    fn thinking_inside_exploration_folds_into_group_and_expands_for_inspection() {
         let mut view = tools(10, 18);
         for entry in &mut view.entries[3..5] {
             entry.kind = EntryKind::Assistant;
@@ -759,16 +764,41 @@ mod tests {
                 .iter()
                 .map(|group| group.entries.len())
                 .collect::<Vec<_>>(),
-            [3, 3]
+            [6]
         );
-        let screen = crate::ui::render::transcript(&pane, false, 120)
+        assert_eq!(groups[0].thinking.len(), 1);
+        assert_eq!(groups[0].thinking[0].sequence, 13);
+
+        // Collapsed: intermediate thinking folds into the exploration group.
+        let collapsed = crate::ui::render::transcript(&pane, false, 120);
+        assert!(!collapsed
             .iter()
-            .map(|row| row.line.to_string())
-            .collect::<Vec<_>>();
-        assert!(screen.iter().any(|line| line.trim() == "Thinking"));
-        assert!(!screen
+            .any(|row| row.line.to_string().trim() == "Thinking"));
+        assert!(collapsed
             .iter()
-            .any(|line| line.contains("Checking the parser")));
+            .any(|row| row.line.to_string().contains("Explored")));
+
+        // Expanding the exploration group reveals the clickable Thinking step in place.
+        pane.expanded.insert(OperationId("tool-10".into()));
+        let expanded = crate::ui::render::transcript(&pane, false, 120);
+        let thinking_row = expanded
+            .iter()
+            .find(|row| row.line.to_string().trim() == "Thinking")
+            .expect("nested thinking header");
+        assert!(matches!(
+            thinking_row.hit,
+            crate::ui::state::HitAction::Thinking(13)
+        ));
+        assert!(!expanded
+            .iter()
+            .any(|row| row.line.to_string().contains("Checking the parser")));
+
+        // Clicking the nested Thinking row expands its full reasoning inline.
+        pane.expanded_thinking.insert(13);
+        let inspected = crate::ui::render::transcript(&pane, false, 120);
+        assert!(inspected
+            .iter()
+            .any(|row| row.line.to_string().contains("Checking the parser first")));
     }
 
     #[test]

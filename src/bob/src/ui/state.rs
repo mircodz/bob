@@ -1069,7 +1069,8 @@ impl App {
     pub fn refresh_completion(&mut self) {
         let mut completion = std::mem::take(&mut self.completion);
         let draft = self.pane().map_or(&self.loading_draft, |pane| &pane.draft);
-        completion.refresh(draft, &self.custom_commands, &self.files);
+        let jobs = self.pane().map_or(&[][..], |pane| pane.jobs.as_slice());
+        completion.refresh_with_jobs(draft, &self.custom_commands, &self.files, jobs);
         self.completion = completion;
     }
     fn complete(&mut self) -> Option<completion::Kind> {
@@ -1181,7 +1182,7 @@ impl App {
                 question.selected = None;
             }
             if let Some(plan) = &mut pane.plan {
-                plan.choice = None;
+                plan.choice = Some(true);
             }
         }
         self.evict();
@@ -1341,24 +1342,18 @@ impl App {
         pane.metadata_epoch += 1;
         let epoch = pane.metadata_epoch;
         spawn_reply(jobs, runtime, async move {
-            let result = async {
-                let context = handle.context(thread.clone()).await?;
-                let controls = handle.controls(thread.clone()).await?;
-                let details = handle.thread_details(session.clone()).await?;
-                let jobs = handle.jobs(session.clone()).await?;
-                let queue = handle.queue_snapshot(thread.clone(), tracked).await?;
-                let session = handle.session(session).await?;
-                Ok::<_, anyhow::Error>(Metadata {
-                    context,
-                    controls,
-                    session,
-                    details,
-                    jobs,
-                    queue,
+            let result = handle
+                .metadata_snapshot(session, thread.clone(), tracked)
+                .await
+                .map(|snapshot| Metadata {
+                    context: snapshot.context,
+                    controls: snapshot.controls,
+                    session: snapshot.session,
+                    details: snapshot.threads,
+                    jobs: snapshot.jobs,
+                    queue: snapshot.queue,
                 })
-            }
-            .await
-            .map_err(|error| format!("{error:#}"));
+                .map_err(|error| format!("{error:#}"));
             Reply::Metadata {
                 thread,
                 key,
@@ -1965,6 +1960,20 @@ impl App {
             {
                 continue;
             }
+            if tool.name == "bash"
+                && tool
+                    .presentation
+                    .as_ref()
+                    .and_then(|presentation| presentation.body_preview.as_ref())
+                    .is_none()
+                && view.entries.iter().any(|entry| {
+                    matches!(entry.kind, EntryKind::ToolResult | EntryKind::ToolError)
+                        && entry.operation.as_ref() == Some(id)
+                        && !entry.is_preview
+                })
+            {
+                continue;
+            }
             self.output_epoch += 1;
             let epoch = self.output_epoch;
             pane.pending_outputs.insert(id.clone(), epoch);
@@ -2252,7 +2261,7 @@ impl App {
             if let Some(prompt) = self
                 .pane_mut()
                 .and_then(|pane| pane.plan.as_mut())
-                .filter(|prompt| !prompt.pending)
+                .filter(|prompt| !prompt.pending && prompt.choice == Some(false))
             {
                 prompt.feedback.paste(text);
             }
@@ -2375,23 +2384,50 @@ impl App {
         if self.focus == Focus::Composer && self.picker.is_some() {
             let picker = self.picker.as_mut().unwrap();
             match key.code {
-                KeyCode::Up | KeyCode::Char('k') => {
-                    picker.selected = picker.selected.saturating_sub(1);
+                KeyCode::Up => {
+                    picker.move_selection(-1);
                     self.preview_theme();
                 }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    picker.selected =
-                        (picker.selected + 1).min(picker.items.len().saturating_sub(1));
+                KeyCode::Down => {
+                    picker.move_selection(1);
                     self.preview_theme();
                 }
-                KeyCode::Esc => self.dismiss_picker(),
+                KeyCode::Char('k') if !picker.searchable => {
+                    picker.move_selection(-1);
+                    self.preview_theme();
+                }
+                KeyCode::Char('j') if !picker.searchable => {
+                    picker.move_selection(1);
+                    self.preview_theme();
+                }
+                KeyCode::Backspace if picker.searchable => {
+                    picker.query.pop();
+                    picker.update_query();
+                }
+                KeyCode::Esc => {
+                    if picker.searchable && !picker.query.is_empty() {
+                        picker.query.clear();
+                        picker.update_query();
+                    } else {
+                        self.dismiss_picker();
+                    }
+                }
                 KeyCode::Enter => return self.confirm_picker(jobs),
-                KeyCode::Char(ch @ '1'..='9') => {
+                KeyCode::Char(ch @ '1'..='9') if !picker.searchable => {
                     let index = ch as usize - '1' as usize;
                     if index < picker.items.len() {
                         picker.selected = index;
                         return self.confirm_picker(jobs);
                     }
+                }
+                KeyCode::Char(ch)
+                    if picker.searchable
+                        && !control
+                        && !key.modifiers.contains(KeyModifiers::ALT)
+                        && !ch.is_control() =>
+                {
+                    picker.query.push(ch);
+                    picker.update_query();
                 }
                 _ => {}
             }
@@ -2550,13 +2586,32 @@ impl App {
                     .and_then(|pane| pane.plan.as_mut())
                     .filter(|prompt| !prompt.pending)
                 {
+                    let refining = prompt.choice == Some(false);
                     match key.code {
-                        KeyCode::Left => prompt.choice = Some(true),
-                        KeyCode::Right => prompt.choice = Some(false),
-                        KeyCode::Enter => confirm = prompt.choice.is_some(),
                         KeyCode::PageUp => prompt.scroll = prompt.scroll.saturating_sub(10),
                         KeyCode::PageDown => prompt.scroll = prompt.scroll.saturating_add(10),
-                        _ => prompt.feedback.key(key),
+                        KeyCode::Up if !refining => prompt.choice = Some(true),
+                        KeyCode::Up
+                            if !prompt.feedback.text[..prompt.feedback.cursor].contains('\n') =>
+                        {
+                            prompt.choice = Some(true);
+                        }
+                        KeyCode::Down if !refining => prompt.choice = Some(false),
+                        KeyCode::Left if !refining || prompt.feedback.text.is_empty() => {
+                            prompt.choice = Some(true);
+                        }
+                        KeyCode::Right if !refining => prompt.choice = Some(false),
+                        KeyCode::Char('1') if !refining => prompt.choice = Some(true),
+                        KeyCode::Char('2') if !refining => prompt.choice = Some(false),
+                        KeyCode::Enter
+                            if !key
+                                .modifiers
+                                .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+                        {
+                            confirm = prompt.choice.is_some();
+                        }
+                        _ if refining => prompt.feedback.key(key),
+                        _ => {}
                     }
                 }
                 if confirm {
@@ -2852,6 +2907,10 @@ impl App {
                     if let Some(p) = self.pane_mut().and_then(|p| p.permission.as_mut()) {
                         p.scroll = p.scroll.saturating_add_signed(delta);
                     }
+                } else if matches!(action, Some(HitAction::Plan)) {
+                    if let Some(plan) = self.pane_mut().and_then(|p| p.plan.as_mut()) {
+                        plan.scroll = plan.scroll.saturating_add_signed(delta);
+                    }
                 } else if matches!(action, Some(HitAction::WorkflowSidebar(_))) {
                     self.workflow_sidebar_scroll(delta as isize);
                 } else if self.focus == Focus::Inspector {
@@ -3017,10 +3076,29 @@ impl App {
                 self.apply_theme(&self.theme_name.clone());
                 let thread = session.thread.clone();
                 let sequence = view.sequence;
+                let held_children = view
+                    .threads
+                    .iter()
+                    .filter(|candidate| {
+                        candidate.id != thread && candidate.state == ThreadState::Held
+                    })
+                    .count();
                 self.reply(Reply::Ready(Ok((application.handle, view, thread.clone()))));
                 if let Some(notice) = self.startup_notice.take() {
                     if let Some(pane) = self.pane_mut() {
                         pane.notify_current(notice);
+                    }
+                }
+                if held_children > 0 {
+                    if let Some(pane) = self.pane_mut() {
+                        pane.notify_current(format!(
+                            "{held_children} interrupted {} held · press Ctrl+T or run /diagnose to inspect",
+                            if held_children == 1 {
+                                "agent is"
+                            } else {
+                                "agents are"
+                            }
+                        ));
                     }
                 }
                 self.titles.accept(&session, (self.runtime_epoch, sequence));
@@ -3103,7 +3181,7 @@ impl App {
                         if old_plan != new_plan {
                             pane.plan = plan.cloned().map(|plan| PlanPrompt {
                                 plan,
-                                choice: None,
+                                choice: Some(true),
                                 feedback: Draft::default(),
                                 pending: false,
                                 scroll: 0,
@@ -4069,7 +4147,7 @@ mod input_control_tests {
                     } else {
                         assert_eq!(app.focus, Focus::Composer);
                         assert_eq!(
-                            crate::ui::control_render::prompt_height(&app, 80),
+                            crate::ui::control_render::prompt_height(&app, 80, 40),
                             0,
                             "a confirmed answer must not leave a prompt banner"
                         );
@@ -4127,6 +4205,60 @@ mod input_control_tests {
         );
         assert_eq!(follow_up.selected, None);
         assert_eq!(app.focus, Focus::ControlInvalidated);
+    }
+
+    #[test]
+    fn plan_prompt_defaults_to_approve_and_scales_to_tall_viewports() {
+        let mut app = App::new(80);
+        let thread = ThreadId("root".into());
+        app.select(thread);
+        let mut reply = metadata(&mut app, 1);
+        let Reply::Metadata {
+            result: Ok(metadata),
+            ..
+        } = &mut reply
+        else {
+            unreachable!()
+        };
+        metadata.controls.questions.clear();
+        let long_plan = (1..=40)
+            .map(|step| format!("{step}. Detailed implementation step {step}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        metadata.controls.plans.push(bob_kernel::PlanProposal {
+            operation: OperationId("plan".into()),
+            revision: 1,
+            plan: long_plan,
+        });
+        app.reply(reply);
+
+        assert_eq!(app.focus, Focus::Plan);
+        assert_eq!(
+            app.pane().unwrap().plan.as_ref().unwrap().choice,
+            Some(true),
+            "plan prompt should select option 1 (approve) by default"
+        );
+        assert!(
+            crate::ui::control_render::prompt_height(&app, 100, 60) > 24,
+            "long plan prompt should grow past 24 rows on a tall viewport"
+        );
+
+        let mut jobs = JoinSet::new();
+        app.key(KeyEvent::from(KeyCode::Char('2')), &mut jobs);
+        assert_eq!(
+            app.pane().unwrap().plan.as_ref().unwrap().choice,
+            Some(false)
+        );
+        app.key(KeyEvent::from(KeyCode::Char('x')), &mut jobs);
+        assert_eq!(
+            app.pane().unwrap().plan.as_ref().unwrap().feedback.text,
+            "x"
+        );
+        app.key(KeyEvent::from(KeyCode::Up), &mut jobs);
+        assert_eq!(
+            app.pane().unwrap().plan.as_ref().unwrap().choice,
+            Some(true)
+        );
     }
 
     #[test]

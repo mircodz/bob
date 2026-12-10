@@ -183,7 +183,7 @@ async fn handoff_through_composer(steer: bool) {
     }
     let screen = render(&mut app).1;
     assert!(
-        screen.contains("background shell commands · 1 running"),
+        screen.contains("Background Shell Commands · 1 running"),
         "{screen}"
     );
     assert_eq!(

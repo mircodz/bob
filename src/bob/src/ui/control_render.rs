@@ -295,6 +295,7 @@ fn prompt(app: &App, width: usize) -> Option<Prompt> {
             HitAction::Plan,
         );
         prompt.inspection_end = Some(prompt.lines.len());
+        let refining = plan.choice == Some(false);
         prompt.option(
             "Yes, implement this plan",
             0,
@@ -303,32 +304,29 @@ fn prompt(app: &App, width: usize) -> Option<Prompt> {
             false,
             width,
         );
-        prompt.option(
-            "Refine the plan",
-            1,
-            2,
-            plan.choice == Some(false),
-            false,
-            width,
-        );
-        prompt.lines.push(Line::default());
-        prompt.lines.push(Line::styled(
-            "Refinement feedback",
-            text().fg(Palette::DIM()),
-        ));
-        prompt.editor(
-            &plan.feedback,
-            app.focus == Focus::Plan && !plan.pending,
-            width,
-        );
+        prompt.option("Refine the plan", 1, 2, refining, false, width);
+        if refining {
+            prompt.lines.push(Line::default());
+            prompt.lines.push(Line::styled(
+                "Refinement feedback",
+                text().fg(Palette::DIM()),
+            ));
+            prompt.editor(
+                &plan.feedback,
+                app.focus == Focus::Plan && !plan.pending,
+                width,
+            );
+        }
         prompt.scroll = plan.scroll as usize;
         prompt.hint(
             if plan.pending {
                 "Sending plan decision…"
             } else if app.focus != Focus::Plan {
                 "Tab or click to focus plan · no decision sent"
+            } else if refining {
+                "type feedback · enter refine · ↑ back · PgUp/PgDn scroll · esc back"
             } else {
-                "PgUp/PgDn inspect · ← approve · → refine · enter confirm · esc back"
+                "↑↓/1-2 choose · PgUp/PgDn scroll · enter approve · esc back"
             },
             width,
         );
@@ -342,12 +340,17 @@ fn prompt(app: &App, width: usize) -> Option<Prompt> {
     None
 }
 
-pub(super) fn prompt_height(app: &App, width: u16) -> u16 {
+pub(super) fn prompt_height(app: &App, width: u16, max_height: u16) -> u16 {
     if width <= BAND_INSET * 2 {
         return 0;
     }
     prompt(app, width.saturating_sub(BAND_INSET * 2) as usize).map_or(0, |prompt| {
-        prompt.lines.len().saturating_add(1).min(24) as u16
+        let cap = if matches!(prompt.action, HitAction::Plan) {
+            (max_height as usize * 4 / 5).max(24)
+        } else {
+            24
+        };
+        prompt.lines.len().saturating_add(1).min(cap) as u16
     })
 }
 
@@ -395,11 +398,12 @@ pub(super) fn draw_picker(
     let Some(picker) = &app.picker else {
         return;
     };
+    let filtered = picker.filtered_items();
     let area = area.intersection(frame.area());
     let bottom = composer.y.min(area.bottom()).max(area.y);
-    let height = picker
-        .items
+    let height = filtered
         .len()
+        .max(1)
         .saturating_add(3)
         .min(24)
         .min(bottom.saturating_sub(area.y) as usize) as u16;
@@ -419,69 +423,145 @@ pub(super) fn draw_picker(
         u16::from(height >= 3)
     };
     if top_pad > 0 {
+        let mut header_spans = vec![Span::styled(
+            fit_text(&safe(&picker.title), inner.width as usize),
+            bold().bg(Palette::POPUP_BG()),
+        )];
+        if picker.searchable {
+            if picker.query.is_empty() {
+                header_spans.push(Span::styled(
+                    "  ·  type to filter",
+                    text().fg(Palette::DIM()).bg(Palette::POPUP_BG()),
+                ));
+            } else {
+                header_spans.push(Span::styled(
+                    "  ·  filter: ",
+                    text().fg(Palette::DIM()).bg(Palette::POPUP_BG()),
+                ));
+                header_spans.push(Span::styled(
+                    safe(&picker.query),
+                    bold().fg(Palette::ACCENT()).bg(Palette::POPUP_BG()),
+                ));
+                header_spans.push(Span::styled(
+                    "▌",
+                    text().fg(Palette::ACCENT()).bg(Palette::POPUP_BG()),
+                ));
+            }
+        }
         frame.render_widget(
-            Paragraph::new(fit_text(&safe(&picker.title), inner.width as usize))
-                .style(bold().bg(Palette::POPUP_BG())),
+            Paragraph::new(Line::from(header_spans)).style(text().bg(Palette::POPUP_BG())),
             Rect { height: 1, ..inner },
         );
     }
     let rows = height.saturating_sub(top_pad + u16::from(height > 1)) as usize;
-    let start = bob_ui::widgets::keep_visible(0, picker.selected, rows, picker.items.len());
-    let label_width = picker
-        .items
-        .iter()
-        .map(|item| Line::raw(safe(&item.label)).width())
-        .max()
-        .unwrap_or(0)
-        .min(inner.width.saturating_sub(3) as usize);
-    for (row, (index, item)) in picker
-        .items
-        .iter()
-        .enumerate()
-        .skip(start)
-        .take(rows)
-        .enumerate()
-    {
-        let selected = index == picker.selected;
-        let bg = if selected {
-            Palette::SELECTED_BG()
-        } else {
-            Palette::POPUP_BG()
-        };
-        let label = fit_text(&safe(&item.label), label_width);
-        let pad = label_width.saturating_sub(Line::raw(label.clone()).width());
-        let line = Line::from(vec![
-            Span::styled(
+    if filtered.is_empty() {
+        if rows > 0 {
+            frame.render_widget(
+                Paragraph::new(Line::styled(
+                    "   No matching models",
+                    text().fg(Palette::DIM()).bg(Palette::POPUP_BG()),
+                )),
+                Rect::new(inner.x, inner.y + top_pad, inner.width, 1),
+            );
+        }
+    } else {
+        let selected_pos = filtered
+            .iter()
+            .position(|(idx, _)| *idx == picker.selected)
+            .unwrap_or(0);
+        let start = bob_ui::widgets::keep_visible(0, selected_pos, rows, filtered.len());
+        let label_width = filtered
+            .iter()
+            .map(|(_, item)| Line::raw(safe(&item.label)).width())
+            .max()
+            .unwrap_or(0)
+            .min(inner.width.saturating_sub(3) as usize);
+        for (row, &(index, item)) in filtered.iter().skip(start).take(rows).enumerate() {
+            let selected = index == picker.selected;
+            let bg = if selected {
+                Palette::SELECTED_BG()
+            } else {
+                Palette::POPUP_BG()
+            };
+            let label = fit_text(&safe(&item.label), label_width);
+            let pad = label_width.saturating_sub(Line::raw(label.clone()).width());
+            let mut spans = vec![Span::styled(
                 format!(" {} ", if selected { "❯" } else { " " }),
                 text().fg(Palette::ACCENT()).bg(bg),
-            ),
-            Span::styled(
-                label,
-                if selected {
-                    bold().fg(Palette::ACCENT()).bg(bg)
+            )];
+            if let Some((provider, model)) = label.split_once(':') {
+                spans.push(Span::styled(
+                    format!("{provider}:"),
+                    text()
+                        .fg(if selected {
+                            Palette::ACCENT()
+                        } else {
+                            Palette::DIM()
+                        })
+                        .bg(bg),
+                ));
+                spans.push(Span::styled(
+                    model.to_owned(),
+                    if selected {
+                        bold().fg(Palette::ACCENT()).bg(bg)
+                    } else {
+                        text().fg(Palette::TEXT()).bg(bg)
+                    },
+                ));
+            } else {
+                spans.push(Span::styled(
+                    label,
+                    if selected {
+                        bold().fg(Palette::ACCENT()).bg(bg)
+                    } else {
+                        text().bg(bg)
+                    },
+                ));
+            }
+            if !item.description.is_empty() {
+                spans.push(Span::styled(
+                    format!("{}  ", " ".repeat(pad)),
+                    text().bg(bg),
+                ));
+                let desc = safe(&item.description);
+                let (window, active) = desc
+                    .strip_suffix(" · current")
+                    .map_or((desc.as_str(), false), |w| (w, true));
+                let window_color = if window.ends_with("M ctx") {
+                    Palette::OK()
+                } else if window.starts_with("400k") || window.starts_with("384k") {
+                    Palette::LINK()
+                } else if window.ends_with("ctx") {
+                    Palette::DIM()
                 } else {
-                    text().bg(bg)
-                },
-            ),
-            Span::styled(
-                format!("{}  {}", " ".repeat(pad), safe(&item.description)),
-                text().fg(Palette::FAINT()).bg(bg),
-            ),
-        ]);
-        let rect = Rect::new(inner.x, inner.y + row as u16 + top_pad, inner.width, 1);
-        frame.render_widget(Paragraph::new(line).style(text().bg(bg)), rect);
-        hits.push(Hit {
-            area: rect,
-            action: HitAction::Picker(index),
-        });
+                    Palette::FAINT()
+                };
+                spans.push(Span::styled(
+                    window.to_owned(),
+                    text().fg(window_color).bg(bg),
+                ));
+                if active {
+                    spans.push(Span::styled(" · current", bold().fg(Palette::OK()).bg(bg)));
+                }
+            }
+            let line = Line::from(spans);
+            let rect = Rect::new(inner.x, inner.y + row as u16 + top_pad, inner.width, 1);
+            frame.render_widget(Paragraph::new(line).style(text().bg(bg)), rect);
+            hits.push(Hit {
+                area: rect,
+                action: HitAction::Picker(index),
+            });
+        }
     }
     if height > 1 {
+        let hint = if picker.searchable {
+            "↑↓ move · type to filter · enter select · esc cancel"
+        } else {
+            "↑↓ move · enter select · esc cancel"
+        };
         frame.render_widget(
-            Paragraph::new(fit_text(
-                "↑↓ move · enter select · esc cancel",
-                inner.width as usize,
-            ))
-            .style(text().fg(Palette::DIM()).bg(Palette::POPUP_BG())),
+            Paragraph::new(fit_text(hint, inner.width as usize))
+                .style(text().fg(Palette::DIM()).bg(Palette::POPUP_BG())),
             Rect::new(inner.x, menu.bottom() - 1, inner.width, 1),
         );
     }

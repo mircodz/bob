@@ -133,7 +133,7 @@ pub(super) fn panel_lines(jobs: &[JobSummary], width: usize) -> Vec<Line<'static
         .filter(|job| job.state == JobState::Running)
         .count();
     let stopping = jobs.len() - running;
-    let mut heading = format!("background shell commands · {running} running");
+    let mut heading = format!("Background Shell Commands · {running} running");
     if stopping > 0 {
         heading.push_str(&format!(" · {stopping} stopping"));
     }
@@ -146,18 +146,14 @@ pub(super) fn panel_lines(jobs: &[JobSummary], width: usize) -> Vec<Line<'static
         };
         let id = format!("{} ", job.id);
         let remaining = width.saturating_sub(2 + id.width() + "[bash] ".width());
-        lines.push(clipped(
-            vec![
-                Span::styled("• ", Style::default().fg(color)),
-                Span::styled(id, Style::default().fg(Palette::DIM())),
-                Span::styled("[bash] ", Style::default().fg(Palette::FAINT())),
-                Span::styled(
-                    truncate_mid(&single_line(&job.title), remaining.min(width / 2)),
-                    Style::default().fg(Palette::TEXT()),
-                ),
-            ],
-            width,
-        ));
+        let command = truncate_mid(&single_line(&job.title), remaining);
+        let mut spans = vec![
+            Span::styled("• ", Style::default().fg(color)),
+            Span::styled(id, Style::default().fg(Palette::DIM())),
+            Span::styled("[bash] ", Style::default().fg(Palette::FAINT())),
+        ];
+        spans.extend(bob_ui::highlight::highlight_line(&command, "sh"));
+        lines.push(clipped(spans, width));
     }
     lines
 }
@@ -339,7 +335,7 @@ mod tests {
         assert_eq!(lines.len(), 3);
         assert_eq!(
             lines[0].to_string(),
-            "background shell commands · 1 running · 1 stopping"
+            "Background Shell Commands · 1 running · 1 stopping"
         );
         assert_eq!(lines[1].to_string(), "• running [bash] cargo check");
         assert_eq!(lines[2].to_string(), "• stopping [bash] cargo check");

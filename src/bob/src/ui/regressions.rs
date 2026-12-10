@@ -2070,7 +2070,7 @@ fn jobs_and_queue_panels_filter_work_and_preserve_composer_geometry() {
     for (width, height) in [(40, 20), (80, 24), (100, 30), (120, 40)] {
         let buffer = render(&mut app, width, height);
         let text = screen(&buffer);
-        assert!(text.contains("background shell"));
+        assert!(text.contains("Background Shell"));
         assert!(text.contains("queued · 1"));
         assert!(text.contains("next prompt"));
         assert_eq!(buffer[(5, height - 3)].symbol(), "›");
@@ -2084,14 +2084,14 @@ fn jobs_and_queue_panels_filter_work_and_preserve_composer_geometry() {
         JobState::Unknown,
     ] {
         app.pane_mut().unwrap().jobs[0].state = state;
-        assert!(!screen(&render(&mut app, 100, 30)).contains("background shell"));
+        assert!(!screen(&render(&mut app, 100, 30)).contains("Background Shell"));
     }
     for kind in [JobKind::Task, JobKind::Workflow, JobKind::Turn] {
         app.pane_mut().unwrap().jobs[0] = JobSummary {
             kind,
             ..job.clone()
         };
-        assert!(!screen(&render(&mut app, 100, 30)).contains("background shell"));
+        assert!(!screen(&render(&mut app, 100, 30)).contains("Background Shell"));
     }
     app.pane_mut().unwrap().queue.clear();
     assert!(!screen(&render(&mut app, 100, 30)).contains("queued ·"));

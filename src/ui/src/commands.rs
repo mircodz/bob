@@ -26,7 +26,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ),
     ("/theme", "switch color theme (dark/light/terminal)"),
     ("/voice", "switch the voice dictation model"),
-    ("/jobs", "list background jobs"),
+    ("/jobs", "list, inspect, or stop background jobs"),
     (
         "/stop",
         "stop the agent you are viewing (or main) and its agents",

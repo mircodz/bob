@@ -316,10 +316,10 @@ impl Services {
                         ServiceAction::Memory(_) | ServiceAction::Lsp(_) => unreachable!(),
                     }
                 };
-                let cancellation = cancel.clone();
+                let mut cancellation = cancel.clone();
                 tokio::select! {
                     biased;
-                    _ = cancelled(cancellation) => return Ok(interrupted()),
+                    _ = bob_kernel::cancelled(&mut cancellation) => return Ok(interrupted()),
                     result = tokio::time::timeout(REQUEST_TIMEOUT, work) => result.context("integration request timed out; external effect may be uncertain")??,
                 }
             }
@@ -377,7 +377,7 @@ fn invocation_digest(invocation: &Invocation) -> Result<String> {
 }
 
 async fn cancelled(mut cancel: watch::Receiver<bool>) {
-    let _ = cancel.wait_for(|cancelled| *cancelled).await;
+    bob_kernel::cancelled(&mut cancel).await;
 }
 
 fn text_preview(text: &str, max_bytes: usize) -> String {

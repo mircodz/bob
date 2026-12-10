@@ -643,17 +643,27 @@ pub(super) fn prepare_with_context(
         }
         parent = directory.ancestor(&child)?;
     }
-    let mut pending = vec![(directory, ignores, 0)];
+    struct Frame {
+        directory: Directory,
+        ignores: IgnoreRules,
+        depth: usize,
+        children: std::vec::IntoIter<std::ffi::OsString>,
+    }
     let mut visited = 0;
-    while let Some((directory, mut ignores, depth)) = pending.pop() {
+    let mut enter = |directory: Directory,
+                     mut ignores: IgnoreRules,
+                     depth: usize,
+                     visited: &mut usize|
+     -> Result<Frame> {
         inspect(&directory, &mut ignores)?;
         let entries =
-            directory.entries(ENTRY_LIMIT - visited, || started.elapsed() >= TIME_LIMIT)?;
+            directory.entries(ENTRY_LIMIT - *visited, || started.elapsed() >= TIME_LIMIT)?;
         ensure!(
             !entries.truncated,
             "Git metadata discovery exceeds traversal limit; narrow search scope"
         );
-        visited += entries.entries.len();
+        *visited += entries.entries.len();
+        let mut children = Vec::new();
         for entry in entries.entries {
             if entry.kind != EntryKind::Directory
                 || entry.name.to_str().is_none()
@@ -668,16 +678,30 @@ pub(super) fn prepare_with_context(
                 continue;
             }
             ensure!(
-                depth < DEPTH_LIMIT && visited < ENTRY_LIMIT,
+                depth < DEPTH_LIMIT && *visited < ENTRY_LIMIT,
                 "Git metadata discovery exceeds traversal limit; narrow search scope"
             );
-            pending.push((
-                directory.open_child(&entry.name)?,
-                ignores.clone(),
-                depth + 1,
-            ));
+            children.push(entry.name);
         }
-        directory.verify()?;
+        Ok(Frame {
+            directory,
+            ignores,
+            depth,
+            children: children.into_iter(),
+        })
+    };
+    let mut stack = vec![enter(directory, ignores, 0, &mut visited)?];
+    while let Some(frame) = stack.last_mut() {
+        if let Some(name) = frame.children.next() {
+            let child = frame.directory.open_child(&name)?;
+            let child_ignores = frame.ignores.clone();
+            let child_depth = frame.depth + 1;
+            let next = enter(child, child_ignores, child_depth, &mut visited)?;
+            stack.push(next);
+        } else {
+            let frame = stack.pop().unwrap();
+            frame.directory.verify()?;
+        }
     }
     for prepared in metadata.iter() {
         prepared.verify()?;

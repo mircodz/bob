@@ -42,6 +42,8 @@ pub(super) struct Picker {
     pub title: String,
     pub items: Vec<Item>,
     pub selected: usize,
+    pub searchable: bool,
+    pub query: String,
     command: &'static str,
 }
 impl Picker {
@@ -59,16 +61,75 @@ impl Picker {
                 .iter()
                 .position(|name| *name == current)
                 .unwrap_or(0),
+            searchable: false,
+            query: String::new(),
             command: "/theme",
         }
     }
     pub fn is_theme(&self) -> bool {
         self.command == "/theme"
     }
+    pub fn filtered_items(&self) -> Vec<(usize, &Item)> {
+        let query = self.query.trim().to_lowercase();
+        if !self.searchable || query.is_empty() {
+            return self.items.iter().enumerate().collect();
+        }
+        let terms: Vec<&str> = query.split_whitespace().collect();
+        self.items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                let label = item.label.to_lowercase();
+                let desc = item.description.to_lowercase();
+                terms
+                    .iter()
+                    .all(|term| label.contains(term) || desc.contains(term))
+            })
+            .collect()
+    }
+    pub fn move_selection(&mut self, delta: isize) {
+        let filtered = self.filtered_items();
+        if filtered.is_empty() {
+            return;
+        }
+        let pos = filtered
+            .iter()
+            .position(|(idx, _)| *idx == self.selected)
+            .unwrap_or(0);
+        let next = pos.saturating_add_signed(delta).min(filtered.len() - 1);
+        self.selected = filtered[next].0;
+    }
+    pub fn update_query(&mut self) {
+        let filtered = self.filtered_items();
+        if !filtered.iter().any(|(idx, _)| *idx == self.selected) {
+            self.selected = filtered.first().map_or(0, |(idx, _)| *idx);
+        }
+    }
     pub fn command(&self) -> Option<String> {
+        if self.searchable
+            && !self.query.trim().is_empty()
+            && !self
+                .filtered_items()
+                .iter()
+                .any(|(idx, _)| *idx == self.selected)
+        {
+            return None;
+        }
         self.items
             .get(self.selected)
             .map(|item| format!("{} {}", self.command, item.label))
+    }
+}
+
+fn format_context_window(tokens: usize) -> String {
+    if tokens >= 1_000_000 && tokens.is_multiple_of(1_000_000) {
+        format!("{}M ctx", tokens / 1_000_000)
+    } else if tokens >= 1_000_000 {
+        format!("{:.1}M ctx", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{}k ctx", tokens / 1_000)
+    } else {
+        format!("{tokens} ctx")
     }
 }
 
@@ -317,9 +378,17 @@ pub(super) async fn execute_with_defaults(
                 .refresh_models()
                 .await?
                 .into_iter()
-                .map(|entry| Item {
-                    label: entry.model.id,
-                    description: format!("{} context tokens", entry.model.context_window),
+                .map(|entry| {
+                    let window = format_context_window(entry.model.context_window);
+                    let description = if entry.model.id == current {
+                        format!("{window} · current")
+                    } else {
+                        window
+                    };
+                    Item {
+                        label: entry.model.id,
+                        description,
+                    }
                 })
                 .collect();
             let selected = items
@@ -330,6 +399,8 @@ pub(super) async fn execute_with_defaults(
                 title: format!("Select a model (current: {current})"),
                 items,
                 selected,
+                searchable: true,
+                query: String::new(),
                 command: "/model",
             }));
         }
@@ -360,6 +431,8 @@ pub(super) async fn execute_with_defaults(
                         })
                         .collect(),
                     selected,
+                    searchable: false,
+                    query: String::new(),
                     command: "/reasoning",
                 }));
             };
@@ -600,6 +673,8 @@ async fn voice_model(name: Option<String>, workspace: Option<PathBuf>) -> Result
                 })
                 .collect(),
             selected,
+            searchable: false,
+            query: String::new(),
             command: "/voice",
         }));
     };

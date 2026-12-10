@@ -7,8 +7,8 @@ pub fn safe_display_text(text: &str) -> Cow<'_, str> {
     DisplaySanitizer::default().text(text)
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum ControlState {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ControlState {
     #[default]
     Text,
     Escape,
@@ -18,6 +18,74 @@ enum ControlState {
         osc: bool,
         escape: bool,
     },
+}
+
+impl ControlState {
+    pub fn accept(&mut self, c: char) -> Option<char> {
+        if let Self::String { osc, escape } = *self {
+            *self = if matches!(c, '\u{9c}' | '\u{18}' | '\u{1a}')
+                || (osc && c == '\u{7}')
+                || (escape && c == '\\')
+            {
+                Self::Text
+            } else {
+                Self::String {
+                    osc,
+                    escape: c == '\u{1b}',
+                }
+            };
+            return None;
+        }
+        match c {
+            '\u{1b}' => *self = Self::Escape,
+            '\u{9b}' => *self = Self::Csi,
+            '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => {
+                *self = Self::String {
+                    osc: c == '\u{9d}',
+                    escape: false,
+                };
+            }
+            '\u{18}' | '\u{1a}' | '\u{9c}' => *self = Self::Text,
+            '\n' | '\t' => return Some(c),
+            c if c.is_control() => {}
+            _ => match *self {
+                Self::Text => return Some(c),
+                Self::Escape => {
+                    *self = match c {
+                        '[' => Self::Csi,
+                        ']' | 'P' | 'X' | '^' | '_' => Self::String {
+                            osc: c == ']',
+                            escape: false,
+                        },
+                        '\u{20}'..='\u{2f}' => Self::EscapeIntermediate,
+                        '\u{30}'..='\u{7e}' => Self::Text,
+                        _ => {
+                            *self = Self::Text;
+                            return Some(c);
+                        }
+                    };
+                }
+                Self::EscapeIntermediate => match c {
+                    '\u{20}'..='\u{2f}' => {}
+                    '\u{30}'..='\u{7e}' => *self = Self::Text,
+                    _ => {
+                        *self = Self::Text;
+                        return Some(c);
+                    }
+                },
+                Self::Csi => match c {
+                    '\u{20}'..='\u{3f}' => {}
+                    '\u{40}'..='\u{7e}' => *self = Self::Text,
+                    _ => {
+                        *self = Self::Text;
+                        return Some(c);
+                    }
+                },
+                Self::String { .. } => unreachable!(),
+            },
+        }
+        None
+    }
 }
 
 #[derive(Default)]
@@ -36,67 +104,8 @@ impl DisplaySanitizer {
         }
         let mut clean = String::with_capacity(text.len());
         for c in text.chars() {
-            if let ControlState::String { osc, escape } = self.state {
-                self.state = if matches!(c, '\u{9c}' | '\u{18}' | '\u{1a}')
-                    || (osc && c == '\u{7}')
-                    || (escape && c == '\\')
-                {
-                    ControlState::Text
-                } else {
-                    ControlState::String {
-                        osc,
-                        escape: c == '\u{1b}',
-                    }
-                };
-                continue;
-            }
-            match c {
-                '\u{1b}' => self.state = ControlState::Escape,
-                '\u{9b}' => self.state = ControlState::Csi,
-                '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => {
-                    self.state = ControlState::String {
-                        osc: c == '\u{9d}',
-                        escape: false,
-                    };
-                }
-                '\u{18}' | '\u{1a}' | '\u{9c}' => self.state = ControlState::Text,
-                '\n' | '\t' => clean.push(c),
-                c if c.is_control() => {}
-                _ => match self.state {
-                    ControlState::Text => clean.push(c),
-                    ControlState::Escape => {
-                        self.state = match c {
-                            '[' => ControlState::Csi,
-                            ']' | 'P' | 'X' | '^' | '_' => ControlState::String {
-                                osc: c == ']',
-                                escape: false,
-                            },
-                            '\u{20}'..='\u{2f}' => ControlState::EscapeIntermediate,
-                            '\u{30}'..='\u{7e}' => ControlState::Text,
-                            _ => {
-                                clean.push(c);
-                                ControlState::Text
-                            }
-                        };
-                    }
-                    ControlState::EscapeIntermediate => match c {
-                        '\u{20}'..='\u{2f}' => {}
-                        '\u{30}'..='\u{7e}' => self.state = ControlState::Text,
-                        _ => {
-                            self.state = ControlState::Text;
-                            clean.push(c);
-                        }
-                    },
-                    ControlState::Csi => match c {
-                        '\u{20}'..='\u{3f}' => {}
-                        '\u{40}'..='\u{7e}' => self.state = ControlState::Text,
-                        _ => {
-                            self.state = ControlState::Text;
-                            clean.push(c);
-                        }
-                    },
-                    ControlState::String { .. } => unreachable!(),
-                },
+            if let Some(ch) = self.state.accept(c) {
+                clean.push(ch);
             }
         }
         Cow::Owned(clean)

@@ -212,6 +212,67 @@ fn fallback_watermark_only_views_do_not_redraw_but_errors_and_sidebar_changes_do
 }
 
 #[test]
+fn other_thread_internal_activity_does_not_redraw_frame() {
+    let mut app = app();
+    let child = |state: ThreadState, activity: Option<ThreadActivity>| ThreadSummary {
+        id: ThreadId("child".into()),
+        session: SessionId("session".into()),
+        parent_run: Some(RunId("run".into())),
+        parent_thread: Some(ThreadId("root".into())),
+        needs_approval: false,
+        activity,
+        name: "Scan codebase".into(),
+        model: "fixture".into(),
+        state,
+        run: Some(RunId("child-run".into())),
+    };
+    let mut initial = view(2);
+    initial.threads.push(child(ThreadState::Active, None));
+    assert!(app.reply_visual(Reply::View {
+        thread: ThreadId("root".into()),
+        generation: 0,
+        result: Ok(initial),
+    }));
+
+    // With sidebar closed, child state and internal tool transitions do not redraw the main view.
+    let mut child_tool = view(3);
+    child_tool.threads.push(child(
+        ThreadState::Active,
+        Some(ThreadActivity::Tool {
+            name: "read_file".into(),
+        }),
+    ));
+    assert!(!app.reply_visual(Reply::View {
+        thread: ThreadId("root".into()),
+        generation: 0,
+        result: Ok(child_tool),
+    }));
+
+    // With sidebar open, child internal tool activity still doesn't redraw, but state changes do.
+    app.sidebar = true;
+    let mut child_other_tool = view(4);
+    child_other_tool.threads.push(child(
+        ThreadState::Active,
+        Some(ThreadActivity::Tool {
+            name: "grep".into(),
+        }),
+    ));
+    assert!(!app.reply_visual(Reply::View {
+        thread: ThreadId("root".into()),
+        generation: 0,
+        result: Ok(child_other_tool),
+    }));
+
+    let mut child_done = view(5);
+    child_done.threads.push(child(ThreadState::Completed, None));
+    assert!(app.reply_visual(Reply::View {
+        thread: ThreadId("root".into()),
+        generation: 0,
+        result: Ok(child_done),
+    }));
+}
+
+#[test]
 fn live_content_coalesces_but_new_errors_are_immediate() {
     let mut app = app();
     app.accept_live(snapshot(1));

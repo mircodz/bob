@@ -193,6 +193,27 @@ impl WorkResult {
         }
     }
 
+    fn markdown(&mut self, label: &str, value: &str) {
+        let bounded: String = safe(value)
+            .lines()
+            .take(EXPANDED_MAX + 2)
+            .collect::<Vec<_>>()
+            .join("\n");
+        for (index, mut line) in super::markdown::markdown(&bounded).into_iter().enumerate() {
+            if self.lines.len() > EXPANDED_MAX {
+                break;
+            }
+            line.spans.insert(
+                0,
+                Span::styled(
+                    if index == 0 { safe(label) } else { "  ".into() },
+                    Style::default().fg(Palette::DIM()),
+                ),
+            );
+            self.lines.push(line);
+        }
+    }
+
     fn value(&mut self, label: &str, value: &Value, depth: usize) {
         if self.lines.len() > EXPANDED_MAX || value.is_null() {
             return;
@@ -300,7 +321,14 @@ impl WorkResult {
             ),
         ]));
         if output {
-            self.value("  ", &agent["output"], 0);
+            if let Some(markdown) = agent["output"].as_str().filter(|value| {
+                serde_json::from_str::<Value>(value)
+                    .map_or(true, |nested| !nested.is_object() && !nested.is_array())
+            }) {
+                self.markdown("  ", markdown);
+            } else {
+                self.value("  ", &agent["output"], 0);
+            }
         }
         if agent["output_omitted"] == true {
             self.line(
@@ -315,7 +343,7 @@ impl WorkResult {
     }
 }
 
-fn work_result(name: &str, source: &str) -> Option<WorkResult> {
+fn work_result(name: &str, source: &str, body_preview: Option<&str>) -> Option<WorkResult> {
     if !matches!(
         name,
         "task"
@@ -347,6 +375,13 @@ fn work_result(name: &str, source: &str) -> Option<WorkResult> {
                 {
                     result.failed = matches!(status, "failed" | "cancelled");
                     result.line("", source, work_style(status));
+                    return Some(result);
+                }
+            }
+            if matches!(name, "task" | "explore") {
+                if let Some(preview) = body_preview.filter(|preview| !preview.trim().is_empty()) {
+                    result.structured = true;
+                    result.markdown("", preview);
                     return Some(result);
                 }
             }
@@ -648,7 +683,13 @@ pub(super) fn tool_with_input_state(
                 || entry.kind == EntryKind::ToolError
                 || tool.state == OperationState::Failed,
         )
-        .or_else(|| work_result(&tool.name, &result.text))
+        .or_else(|| {
+            work_result(
+                &tool.name,
+                &result.text,
+                presentation.and_then(|p| p.body_preview.as_deref()),
+            )
+        })
     });
     let failed = work.as_ref().is_some_and(|work| work.failed)
         || result.is_some_and(|result| result.kind == EntryKind::ToolError)
