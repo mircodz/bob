@@ -1,8 +1,13 @@
 use super::*;
 
+pub(super) enum ScheduledStep {
+    Busy,
+    Ready(Box<Op>),
+}
+
 impl Actor {
-    pub(super) fn scheduled_operation(&self, run: &RunId) -> anyhow::Result<Option<Op>> {
-        let mut stmt=self.store.db.prepare("SELECT id,name,kind,state FROM operations WHERE run=?1 AND state IN ('pending','preparing','started','approval','ready','waiting') ORDER BY rowid LIMIT 32")?;
+    fn select_operation(&self, run: &RunId) -> anyhow::Result<Option<(String, String)>> {
+        let mut stmt = self.store.db.prepare_cached("SELECT id,name,kind,state FROM operations WHERE run=?1 AND state IN ('pending','preparing','started','approval','ready','waiting') ORDER BY rowid LIMIT 32")?;
         let rows = stmt
             .query_map([run], |r| {
                 Ok((
@@ -16,7 +21,7 @@ impl Actor {
         let Some(first) = rows.first() else {
             return Ok(None);
         };
-        let mut selected = &first.0;
+        let mut selected = (&first.0, &first.3);
         if first.2 == "tool"
             && matches!(first.3.as_str(), "preparing" | "started")
             && self.independent_read(&first.1)
@@ -29,40 +34,80 @@ impl Actor {
                     break;
                 }
                 if matches!(row.3.as_str(), "pending" | "ready") {
-                    selected = &row.0;
+                    selected = (&row.0, &row.3);
                     break;
                 }
             }
-        } else if first.2 == "tool" && first.1 == "explore" && first.3 == "waiting" {
-            // Explorers are read-only and calls from one reply cannot depend on each
-            // other, so later explores launch while earlier ones are still collecting.
-            // A collecting explore is revisited only after no later explore needs a launch;
-            // if the first explore is still running, collect any sibling explore that has
-            // already finished so fast explorers are not head-of-line blocked.
+        } else if first.2 == "tool"
+            && matches!(first.1.as_str(), "explore" | "task")
+            && first.3 == "waiting"
+        {
+            // Independent delegation calls from one reply cannot depend on each other,
+            // so later siblings of the same tool launch while earlier ones are still
+            // collecting, and finished siblings are collected without head-of-line blocking.
             for row in rows.iter().skip(1) {
-                if row.2 != "tool" || row.1 != "explore" || row.3 == "approval" {
+                if row.2 != "tool" || row.1 != first.1 || row.3 == "approval" {
                     break;
                 }
                 if matches!(row.3.as_str(), "pending" | "ready") {
-                    selected = &row.0;
+                    selected = (&row.0, &row.3);
                     break;
                 }
             }
-            if selected == &first.0 && self.explore_waiting(&first.0)? {
+            if selected.0 == &first.0 && self.explore_waiting(&first.0)? {
                 for row in rows.iter().skip(1) {
-                    if row.2 != "tool" || row.1 != "explore" || row.3 == "approval" {
+                    if row.2 != "tool" || row.1 != first.1 || row.3 == "approval" {
                         break;
                     }
                     if row.3 == "waiting" && self.explore_ready(&row.0)? {
-                        selected = &row.0;
+                        selected = (&row.0, &row.3);
+                        break;
+                    }
+                }
+            }
+        } else if first.2 == "tool" && first.1 == "read_agent" && first.3 == "waiting" {
+            // Sibling read_agent calls in one reply can collect out of order so a slow
+            // agent does not head-of-line block already-settled siblings.
+            for row in rows.iter().skip(1) {
+                if row.2 != "tool" || row.1 != "read_agent" || row.3 == "approval" {
+                    break;
+                }
+                if matches!(row.3.as_str(), "pending" | "ready") {
+                    selected = (&row.0, &row.3);
+                    break;
+                }
+            }
+            if selected.0 == &first.0 && !self.read_agent_ready(&first.0)? {
+                for row in rows.iter().skip(1) {
+                    if row.2 != "tool" || row.1 != "read_agent" || row.3 == "approval" {
+                        break;
+                    }
+                    if row.3 == "waiting" && self.read_agent_ready(&row.0)? {
+                        selected = (&row.0, &row.3);
                         break;
                     }
                 }
             }
         }
-        let (thread,name,kind,input,state,prepared,revision)=self.store.db.query_row("SELECT thread,name,kind,input,state,prepared,policy_revision FROM operations WHERE id=?1",[selected],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,Option<String>>(5)?,r.get::<_,i64>(6)?)))?;
-        Ok(Some(Op {
-            id: OperationId(selected.clone()),
+        Ok(Some((selected.0.clone(), selected.1.clone())))
+    }
+
+    fn load_op(&self, run: &RunId, id: String) -> anyhow::Result<Op> {
+        let mut stmt = self.store.db.prepare_cached("SELECT thread,name,kind,input,state,prepared,policy_revision FROM operations WHERE id=?1")?;
+        let (thread, name, kind, input, state, prepared, revision) =
+            stmt.query_row([&id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, i64>(6)?,
+                ))
+            })?;
+        Ok(Op {
+            id: OperationId(id),
             run: run.clone(),
             thread: ThreadId(thread),
             name,
@@ -71,33 +116,89 @@ impl Actor {
             state,
             prepared,
             revision,
-        }))
+        })
+    }
+
+    pub(super) fn scheduled_step(&self, run: &RunId) -> anyhow::Result<Option<ScheduledStep>> {
+        let Some((id, state)) = self.select_operation(run)? else {
+            return Ok(None);
+        };
+        if self.workers.contains_key(&OperationId(id.clone()))
+            || matches!(state.as_str(), "started" | "preparing" | "approval")
+        {
+            return Ok(Some(ScheduledStep::Busy));
+        }
+        Ok(Some(ScheduledStep::Ready(Box::new(self.load_op(run, id)?))))
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn scheduled_operation(&self, run: &RunId) -> anyhow::Result<Option<Op>> {
+        let Some((id, _)) = self.select_operation(run)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.load_op(run, id)?))
     }
     fn explore_waiting(&self, operation: &str) -> anyhow::Result<bool> {
-        Ok(self.store.db.query_row(
+        let mut stmt = self.store.db.prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM agents WHERE operation=?1 AND state IN ('queued','running'))",
-            [operation],
-            |r| r.get(0),
-        )?)
+        )?;
+        Ok(stmt.query_row([operation], |r| r.get(0))?)
     }
     fn explore_ready(&self, operation: &str) -> anyhow::Result<bool> {
-        Ok(self.store.db.query_row(
+        let mut stmt = self.store.db.prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM agents WHERE operation=?1) AND NOT EXISTS(SELECT 1 FROM agents WHERE operation=?1 AND state IN ('queued','running'))",
-            [operation],
-            |r| r.get(0),
-        )?)
+        )?;
+        Ok(stmt.query_row([operation], |r| r.get(0))?)
+    }
+    fn read_agent_ready(&self, operation: &str) -> anyhow::Result<bool> {
+        let op = OperationId(operation.to_string());
+        if self
+            .deadlines
+            .get(&op)
+            .is_some_and(|deadline| Instant::now() >= *deadline)
+        {
+            return Ok(true);
+        }
+        let mut stmt = self
+            .store
+            .db
+            .prepare_cached("SELECT o.thread, o.input FROM operations o WHERE o.id=?1")?;
+        let (thread, raw): (String, String) =
+            stmt.query_row([operation], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let input: Value = decode(raw)?;
+        let session = thread_session(&self.store.db, &ThreadId(thread))?;
+        let targets: Vec<&str> = if let Some(single) = input["agent"].as_str() {
+            vec![single]
+        } else if let Some(list) = input["agents"].as_array() {
+            list.iter().filter_map(Value::as_str).collect()
+        } else {
+            return Ok(true);
+        };
+        if targets.is_empty() {
+            return Ok(true);
+        }
+        for name in targets {
+            let Ok(target) = crate::coordination::resolve(&self.store.db, &session, name) else {
+                return Ok(true);
+            };
+            let settled_or_interrupted: bool = self.store.db.query_row(
+                "SELECT (t.held=1 AND NOT EXISTS(SELECT 1 FROM runs WHERE thread=t.id AND state='stopping'))
+                    OR (a.outcome IS NOT NULL
+                        AND a.state NOT IN ('queued','running')
+                        AND NOT EXISTS(SELECT 1 FROM runs WHERE thread=t.id AND state IN ('active','interrupted','stopping'))
+                        AND NOT EXISTS(SELECT 1 FROM submissions WHERE thread=t.id AND state='queued'))
+                 FROM threads t LEFT JOIN agents a ON a.thread=t.id WHERE t.id=?1",
+                [&target],
+                |r| r.get(0),
+            )?;
+            if !settled_or_interrupted {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
     pub(super) fn independent_read(&self, name: &str) -> bool {
-        if crate::policy::internal_capabilities(name).is_some() {
-            return false;
-        }
-        let caps = self.executor.tool_capabilities(name);
-        self.tools
-            .get(name)
-            .is_some_and(|t| t.effect == EffectClass::Read)
-            && !caps.mutates_workspace
-            && !caps.executes_process
-            && !caps.mutates_state
+        is_independent_read_tool(self.executor.as_ref(), &self.tools, name)
     }
     #[cfg(test)]
     pub(super) fn execution_blocked(
@@ -119,6 +220,23 @@ impl Actor {
             &SessionId(session),
         )
     }
+}
+
+pub(super) fn is_independent_read_tool(
+    executor: &dyn Executor,
+    tools: &HashMap<String, ToolDescriptor>,
+    name: &str,
+) -> bool {
+    if crate::policy::internal_capabilities(name).is_some() {
+        return false;
+    }
+    let caps = executor.tool_capabilities(name);
+    tools
+        .get(name)
+        .is_some_and(|t| t.effect == EffectClass::Read)
+        && !caps.mutates_workspace
+        && !caps.executes_process
+        && !caps.mutates_state
 }
 
 pub(super) fn execution_blocked(

@@ -152,12 +152,14 @@ struct Agent {
     stopping: bool,
     queued: bool,
     approval: bool,
+    human_input: bool,
     waiting: bool,
     joining: bool,
     unknown: bool,
     task: Option<String>,
     outcome: Option<String>,
     user_stopped: bool,
+    current_op: Option<String>,
 }
 
 const PROJECTION: &str = "SELECT t.id,substr(t.name,1,160),COALESCE(a.role,'root'),a.state,p.thread,
@@ -166,13 +168,15 @@ const PROJECTION: &str = "SELECT t.id,substr(t.name,1,160),COALESCE(a.role,'root
     EXISTS(SELECT 1 FROM runs WHERE thread=t.id AND state='stopping'),
     EXISTS(SELECT 1 FROM submissions WHERE thread=t.id AND state='queued'),
     EXISTS(SELECT 1 FROM operations WHERE run=r.id AND state='approval'),
+    EXISTS(SELECT 1 FROM human_controls h JOIN operations o ON o.id=h.operation JOIN contexts c ON c.thread=o.thread WHERE o.thread=t.id AND h.state='pending' AND o.state='waiting' AND r.state IN ('active','interrupted') AND h.epoch=c.epoch),
     EXISTS(SELECT 1 FROM operations WHERE run=r.id AND state='waiting' AND kind='tool'),
     EXISTS(SELECT 1 FROM operations WHERE run=r.id AND state='waiting' AND kind='model'),
     EXISTS(SELECT 1 FROM operations WHERE thread=t.id AND state='unknown'),
     CASE WHEN t.parent_run IS NOT NULL THEN
         (SELECT substr(text,1,240) FROM submissions WHERE thread=t.id AND source='coordination' ORDER BY rowid LIMIT 1) END,
     a.outcome,
-    EXISTS(SELECT 1 FROM coordination WHERE destination=t.id AND kind='user_stop')
+    EXISTS(SELECT 1 FROM coordination WHERE destination=t.id AND kind='user_stop'),
+    (SELECT CASE WHEN o.kind='model' THEN 'thinking' ELSE o.name END FROM operations o WHERE o.run=r.id AND r.state='active' AND o.state IN ('started','approval','waiting') ORDER BY o.rowid DESC LIMIT 1)
     FROM threads t LEFT JOIN agents a ON a.thread=t.id
     LEFT JOIN runs p ON p.id=t.parent_run
     LEFT JOIN runs r ON r.id=(SELECT id FROM runs WHERE thread=t.id ORDER BY ordinal DESC LIMIT 1)";
@@ -192,12 +196,14 @@ impl Agent {
             stopping: r.get(9)?,
             queued: r.get(10)?,
             approval: r.get(11)?,
-            waiting: r.get(12)?,
-            joining: r.get(13)?,
-            unknown: r.get(14)?,
-            task: r.get(15)?,
-            outcome: r.get(16)?,
-            user_stopped: r.get(17)?,
+            human_input: r.get(12)?,
+            waiting: r.get(13)?,
+            joining: r.get(14)?,
+            unknown: r.get(15)?,
+            task: r.get(16)?,
+            outcome: r.get(17)?,
+            user_stopped: r.get(18)?,
+            current_op: r.get(19)?,
         })
     }
 
@@ -249,6 +255,8 @@ impl Agent {
             "held"
         } else if self.approval {
             "approval"
+        } else if self.human_input {
+            "human_input"
         } else if self.joining {
             "joining"
         } else if self.waiting {
@@ -291,6 +299,20 @@ pub(crate) fn list(db: &Connection, source: &ThreadId, input: &Value) -> anyhow:
             .context("cursor is not in this session")?
         }
     };
+    let state_filter = match input.get("state") {
+        None => "all",
+        Some(value) => {
+            let filter = value.as_str().context("state must be a string")?;
+            ensure!(
+                matches!(
+                    filter,
+                    "all" | "active" | "completed" | "failed" | "attention"
+                ),
+                "state must be one of: all, active, completed, failed, attention"
+            );
+            filter
+        }
+    };
     let root: String = db.query_row(
         "SELECT id FROM threads WHERE session=?1 AND parent_run IS NULL ORDER BY rowid LIMIT 1",
         [&caller.session],
@@ -301,15 +323,57 @@ pub(crate) fn list(db: &Connection, source: &ThreadId, input: &Value) -> anyhow:
         .filter(|id| id != source)
         .collect();
     let ancestors = ancestors(db, source)?;
-    let mut stmt = db.prepare(&format!(
-        "{PROJECTION} WHERE t.session=?1 AND t.rowid>?2 ORDER BY t.rowid LIMIT ?3"
-    ))?;
-    let mut agents = stmt
-        .query_map(params![caller.session, after, limit + 1], Agent::row)?
-        .collect::<Result<Vec<_>, _>>()?;
-    let more = agents.len() > limit as usize;
-    agents.truncate(limit as usize);
-    let next = more.then(|| agents.last().unwrap().thread.0.clone());
+    let (agents, next) = if state_filter == "all" {
+        let mut stmt = db.prepare(&format!(
+            "{PROJECTION} WHERE t.session=?1 AND t.rowid>?2 ORDER BY t.rowid LIMIT ?3"
+        ))?;
+        let mut rows = stmt
+            .query_map(params![caller.session, after, limit + 1], Agent::row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        let more = rows.len() > limit as usize;
+        rows.truncate(limit as usize);
+        let next = more.then(|| rows.last().unwrap().thread.0.clone());
+        (rows, next)
+    } else {
+        let mut stmt = db.prepare(&format!(
+            "{PROJECTION} WHERE t.session=?1 AND t.rowid>?2 ORDER BY t.rowid"
+        ))?;
+        let rows = stmt.query_map(params![caller.session, after], Agent::row)?;
+        let mut matched = Vec::with_capacity(limit as usize + 1);
+        for row in rows {
+            let agent = row?;
+            let include = match state_filter {
+                "active" => {
+                    agent.terminal_state().is_none()
+                        && (agent.active
+                            || agent.queued
+                            || agent.stopping
+                            || agent.waiting
+                            || agent.joining)
+                }
+                "completed" => agent.terminal_state() == Some("completed"),
+                "failed" => matches!(agent.terminal_state(), Some("failed" | "cancelled")),
+                "attention" => {
+                    agent.approval
+                        || agent.human_input
+                        || agent.unknown
+                        || (agent.held && agent.terminal_state().is_none())
+                        || agent.run_state.as_deref() == Some("interrupted")
+                }
+                _ => true,
+            };
+            if include {
+                matched.push(agent);
+                if matched.len() > limit as usize {
+                    break;
+                }
+            }
+        }
+        let more = matched.len() > limit as usize;
+        matched.truncate(limit as usize);
+        let next = more.then(|| matched.last().unwrap().thread.0.clone());
+        (matched, next)
+    };
     let agents: Vec<_> = agents.into_iter().map(|agent| {
         let descendant = descendants.contains(&agent.thread);
         let relationship = if agent.thread == *source { "self" }
@@ -327,7 +391,8 @@ pub(crate) fn list(db: &Connection, source: &ThreadId, input: &Value) -> anyhow:
             "parent_thread_id":agent.parent,"root_thread_id":root,"is_root":agent.thread.0==root,
             "is_self":agent.thread==*source,"relationship":relationship,
             "state":agent.state(),"agent_state":agent.agent_state,"run_id":agent.run,"run_state":agent.run_state,
-            "held":agent.held,"queued":agent.queued,"approval_waiting":agent.approval,
+            "current_activity":agent.current_op,
+            "held":agent.held,"queued":agent.queued,"approval_waiting":agent.approval,"human_input_waiting":agent.human_input,
             "waiting":agent.waiting,"joining":agent.joining,"recovery_required":(agent.held && agent.terminal_state().is_none())||agent.unknown||agent.run_state.as_deref()==Some("interrupted"),
             "result_artifact":agent.outcome,
             "can_message":message.is_ok(),"message_reason":message.err(),"message_resumes":message == Ok(true),
@@ -466,9 +531,9 @@ pub(crate) fn execute(
     Ok(format!("Message durably queued for {target}; this acknowledges enqueue, not that the recipient read it."))
 }
 
-/// `read_agent`: a descendant's report once it settles, or its state and
-/// latest progress when the wait times out, yields to coordination, or the
-/// agent is interrupted and needs a message to continue.
+/// `read_agent`: a descendant's report (or multiple descendants' reports) once settled,
+/// or their state, activity, and latest progress when the wait times out, yields to
+/// coordination, or an agent is interrupted and needs a message to continue.
 pub(crate) fn read(
     tx: &Transaction<'_>,
     run: &RunId,
@@ -477,10 +542,77 @@ pub(crate) fn read(
     expired: bool,
 ) -> anyhow::Result<Option<String>> {
     let session = thread_session(tx, source)?;
+    let single = input.get("agent");
+    let multiple = input.get("agents");
+    ensure!(
+        !(single.is_some() && multiple.is_some()),
+        "supply either agent or agents, not both"
+    );
+    if let Some(list) = multiple {
+        ensure!(
+            input.get("offset").is_none(),
+            "offset is only supported when reading a single agent"
+        );
+        let names = list
+            .as_array()
+            .context("agents must be an array of agent IDs or names")?;
+        ensure!(
+            !names.is_empty() && names.len() <= 64,
+            "agents must contain 1..=64 targets"
+        );
+        let mut resolved = Vec::with_capacity(names.len());
+        let mut seen = HashSet::with_capacity(names.len());
+        for item in names {
+            let name = item
+                .as_str()
+                .context("each entry in agents must be a string")?;
+            let target = resolve(tx, &session, name)?;
+            ensure!(
+                is_descendant(tx, source, &target)?,
+                "can only read your own agents and their descendants"
+            );
+            if seen.insert(target.clone()) {
+                resolved.push(target);
+            }
+        }
+        let mut agents = Vec::with_capacity(resolved.len());
+        let mut all_settled = true;
+        let mut any_interrupted = false;
+        for target in &resolved {
+            let agent = tx.query_row(
+                &format!("{PROJECTION} WHERE t.id=?1 AND t.session=?2"),
+                params![target, session],
+                Agent::row,
+            )?;
+            let settled = is_settled(&agent);
+            all_settled &= settled;
+            any_interrupted |= !settled && agent.held && !agent.stopping;
+            agents.push((target.clone(), agent, settled));
+        }
+        if !all_settled && !expired && !any_interrupted && !crate::lifecycle::guidance(tx, run)? {
+            return Ok(None);
+        }
+        let mut sections = Vec::with_capacity(agents.len());
+        for (target, agent, settled) in agents {
+            if settled {
+                if agent.parent.as_ref() == Some(source) {
+                    tx.execute("UPDATE agents SET reported=1 WHERE thread=?1", [&target])?;
+                }
+                let report = crate::lifecycle::report_page(tx, &target, 0)?
+                    .unwrap_or_else(|| format!("Agent {target} ({}) settled.", agent.name));
+                sections.push(format!("=== {} ({target}) ===\n{report}", agent.name));
+            } else {
+                sections.push(format_live_status(tx, source, &target, &agent, expired)?);
+            }
+        }
+        return Ok(Some(sections.join("\n\n")));
+    }
     let target = resolve(
         tx,
         &session,
-        input["agent"].as_str().context("agent is required")?,
+        single
+            .and_then(Value::as_str)
+            .context("agent or agents is required")?,
     )?;
     ensure!(
         is_descendant(tx, source, &target)?,
@@ -491,12 +623,7 @@ pub(crate) fn read(
         params![target, session],
         Agent::row,
     )?;
-    let settled = agent.outcome.is_some()
-        && !agent.active
-        && !agent.queued
-        && !agent.stopping
-        && !matches!(agent.agent_state.as_deref(), Some("queued" | "running"));
-    if settled {
+    if is_settled(&agent) {
         // The owner collected the report, so it is not delivered again.
         if agent.parent.as_ref() == Some(source) {
             tx.execute("UPDATE agents SET reported=1 WHERE thread=?1", [&target])?;
@@ -508,6 +635,34 @@ pub(crate) fn read(
     if !expired && !interrupted && !crate::lifecycle::guidance(tx, run)? {
         return Ok(None);
     }
+    Ok(Some(format_live_status(
+        tx, source, &target, &agent, expired,
+    )?))
+}
+
+fn is_settled(agent: &Agent) -> bool {
+    agent.outcome.is_some()
+        && !agent.active
+        && !agent.queued
+        && !agent.stopping
+        && !matches!(agent.agent_state.as_deref(), Some("queued" | "running"))
+}
+
+fn format_live_status(
+    tx: &Transaction<'_>,
+    source: &ThreadId,
+    target: &ThreadId,
+    agent: &Agent,
+    expired: bool,
+) -> anyhow::Result<String> {
+    let interrupted = agent.held && !agent.stopping;
+    let activity_detail = if agent.approval {
+        " (waiting for tool approval)"
+    } else if agent.human_input {
+        " (waiting for human input)"
+    } else {
+        ""
+    };
     let status = if interrupted && agent.parent.as_ref() == Some(source) {
         "is interrupted; send it a message to resume it"
     } else if interrupted {
@@ -517,13 +672,53 @@ pub(crate) fn read(
     } else {
         "is still working; the wait yielded to new coordination, so read it again after handling that"
     };
-    let progress = crate::delegation::latest_progress(tx, &target)?
+    let op_detail = match agent.current_op.as_deref() {
+        Some(op) if !interrupted && activity_detail.is_empty() => format!(" [currently: {op}]"),
+        _ => String::new(),
+    };
+    let progress = crate::delegation::latest_progress(tx, target)?
         .map(|text| format!("\n\nLatest progress:\n{text}"))
         .unwrap_or_default();
-    Ok(Some(format!(
-        "Agent {target} ({}) {status}.{progress}",
+    Ok(format!(
+        "Agent {target} ({}) {status}{activity_detail}{op_detail}.{progress}",
         agent.name
-    )))
+    ))
+}
+
+/// Detect whether `target` (directly or transitively) is already suspended in
+/// `wait_message` waiting for `source`, which would deadlock both threads.
+fn has_wait_cycle(
+    tx: &Transaction<'_>,
+    session: &SessionId,
+    source: &ThreadId,
+    target: &ThreadId,
+) -> anyhow::Result<bool> {
+    let mut visited = HashSet::new();
+    let mut current = target.clone();
+    for _ in 0..64 {
+        if !visited.insert(current.clone()) {
+            break;
+        }
+        let waited: Option<String> = tx
+            .query_row(
+                "SELECT json_extract(o.input,'$.from') FROM operations o JOIN runs r ON r.id=o.run WHERE o.thread=?1 AND r.state='active' AND o.name='wait_message' AND o.state='waiting' ORDER BY o.rowid DESC LIMIT 1",
+                [&current],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(next_raw) = waited else {
+            return Ok(false);
+        };
+        let Ok(next) = resolve(tx, session, &next_raw) else {
+            return Ok(false);
+        };
+        if next == *source {
+            return Ok(true);
+        }
+        current = next;
+    }
+    Ok(false)
 }
 
 pub(crate) fn wait(
@@ -574,6 +769,12 @@ pub(crate) fn wait(
             "message":"No pending reply from this sender. Inspect retained history or report the blocker; this does not acknowledge a reply or resume the sender."
         })).map(Some);
     }
+    if has_wait_cycle(tx, &session, source, &target)? {
+        return encode(&json!({
+            "status":"deadlock","from":target,"state":agent.state(),
+            "message":"Deadlock detected: this sender is also waiting for a message from you. Send the information it needs with send_message or report the blocker instead of waiting."
+        })).map(Some);
+    }
     if expired {
         return encode(&json!({
             "status":"timeout","from":target,"state":agent.state(),
@@ -588,14 +789,14 @@ pub(crate) fn tools() -> Vec<ToolDescriptor> {
     let text = json!({"type":"string","minLength":1,"maxLength":MAX_TEXT});
     let timeout = json!({"type":"integer","minimum":0,"maximum":3600});
     [
-        ("list_agents", "List this session, including root and self, topology, live state and caller-relative message/stop eligibility. Follow next_cursor to retrieve more pages. Eligibility does not bypass normal approval rules.",
-            json!({"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":100},"cursor":target},"additionalProperties":false})),
+        ("list_agents", "List this session, including root and self, topology, live state and caller-relative message/stop eligibility. Optional state filter: all (default), active, completed, failed, or attention. Follow next_cursor to retrieve more pages. Eligibility does not bypass normal approval rules.",
+            json!({"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":100},"cursor":target,"state":{"type":"string","enum":["all","active","completed","failed","attention"]}},"additionalProperties":false})),
         ("send_message", "Durably enqueue coordination for a same-session agent, peer or parent. Supply to or thread_id and message or text; conflicting aliases are rejected. Exact IDs take precedence over names. Messaging a stopped, finished or interrupted child of yours resumes it with the message, and its next report returns to your current turn; a child the user stopped stays stopped until the user resumes it. Self and stopping recipients, and held or finished agents that are not your children, are rejected. Enqueue acknowledgement is not proof of reading; messages are not human instructions.",
             json!({"type":"object","properties":{"to":target,"thread_id":target,"message":text,"text":text},"allOf":[{"anyOf":[{"required":["to"]},{"required":["thread_id"]}]},{"anyOf":[{"required":["message"]},{"required":["text"]}]}],"additionalProperties":false})),
-        ("wait_message", "Suspend this turn without polling until coordination is queued from a same-session parent or peer, for at most timeout seconds (default 600). Supply from as an exact thread ID or unambiguous name. Other guidance or steering can interrupt the wait; inspect it and wait again if your reply is still missing. Returns unavailable if the sender is held, stopping or finished, without resuming it. Use after asking a question; a final answer ends your run and cannot wait for replies.",
+        ("wait_message", "Suspend this turn without polling until coordination is queued from a same-session parent or peer, for at most timeout seconds (default 600). Supply from as an exact thread ID or unambiguous name. Other guidance or steering can interrupt the wait; inspect it and wait again if your reply is still missing. Returns unavailable if the sender is held, stopping or finished, without resuming it, or deadlock if the sender is already waiting on you. Use after asking a question; a final answer ends your run and cannot wait for replies.",
             json!({"type":"object","properties":{"from":target,"timeout":timeout},"required":["from"],"additionalProperties":false})),
-        ("read_agent", "Read one of your agents or their descendants by exact thread ID or unambiguous name, including agents launched in earlier turns. Waits until the agent finishes and returns its report; page a long report with offset. If timeout seconds pass first (default 600; 0 returns at once), returns its state and latest progress so you can message it, stop it, or read it again. An interrupted agent returns at once; message it to resume it.",
-            json!({"type":"object","properties":{"agent":target,"timeout":timeout,"offset":{"type":"integer","minimum":0}},"required":["agent"],"additionalProperties":false})),
+        ("read_agent", "Read one or more of your agents or their descendants by exact thread ID or unambiguous name, including agents launched in earlier turns. Supply agent for one agent or agents (array) for multiple. Waits until finished and returns reports; page a long single-agent report with offset. If timeout seconds pass first (default 600; 0 returns at once), returns state, activity, and latest progress so you can message, stop, or read again. An interrupted agent returns at once; message it to resume it.",
+            json!({"type":"object","properties":{"agent":target,"agents":{"type":"array","items":target,"minItems":1,"maxItems":64},"timeout":timeout,"offset":{"type":"integer","minimum":0}},"additionalProperties":false})),
         ("stop_agent", "Stop an owned descendant subtree by exact ID or unambiguous name, including live descendants beneath a finished parent. Cannot stop self, peers or ancestors; grants no permission-approval authority.",
             json!({"type":"object","properties":{"name":target},"required":["name"],"additionalProperties":false})),
     ].into_iter().map(|(name, description, input_schema)| ToolDescriptor {

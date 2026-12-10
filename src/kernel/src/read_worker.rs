@@ -123,6 +123,7 @@ impl Reader {
                 Err(error) => { let _ = ready.send(Err(anyhow::Error::from(error))); return; }
             };
             let _ = db.busy_timeout(Duration::from_secs(2));
+            let _ = db.execute_batch("PRAGMA cache_size=-16000; PRAGMA temp_store=MEMORY;");
             let store = crate::store::Store::read_only(db);
             let mut cache = crate::visible_text::Cache::default();
             let _ = ready.send(Ok(()));

@@ -12,6 +12,8 @@ pub struct SessionCatalog {
 impl SessionCatalog {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.busy_timeout(std::time::Duration::from_millis(500))?;
+        let _ = db.execute_batch("PRAGMA cache_size=-16000; PRAGMA temp_store=MEMORY;");
         let application: i64 = db.query_row("PRAGMA application_id", [], |r| r.get(0))?;
         let schema: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         ensure!(

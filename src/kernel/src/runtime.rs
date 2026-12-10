@@ -48,7 +48,7 @@ pub struct RuntimeOptions {
 }
 
 const WAIT_NOTICE_AFTER: Duration = Duration::from_secs(5);
-pub(super) const MAX_ACTIVE_WORKERS: usize = 256;
+pub(super) const MAX_ACTIVE_WORKERS: usize = 512;
 
 /// Checked on every scheduler tick. The CROSS JOINs make SQLite start from the
 /// small partial indexes of running groups and unsettled workflows; joining
@@ -147,10 +147,21 @@ impl Runtime {
                     .build()?;
                 store.db.busy_timeout(Duration::ZERO)?;
                 if let Some(claim) = claim {
+                    let read_check_tools: HashMap<String, ToolDescriptor> = executor
+                        .tools()
+                        .into_iter()
+                        .map(|t| (t.spec.name.clone(), t))
+                        .collect();
                     let adoption = runtime.block_on(async {
                         let start = Instant::now();
                         loop {
-                            match store.adopt_claim_ref(&claim, true) {
+                            match store.adopt_claim_ref_with_read_check(&claim, true, |name| {
+                                scheduling::is_independent_read_tool(
+                                    executor.as_ref(),
+                                    &read_check_tools,
+                                    name,
+                                )
+                            }) {
                                 Err(error)
                                     if crate::ownership::busy(&error)
                                         && start.elapsed() < Duration::from_secs(2) =>
@@ -670,6 +681,9 @@ impl Actor {
         let mut tick = tokio::time::interval(Duration::from_millis(25));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_publish = Instant::now();
+        let mut last_schedule = Instant::now();
+        let mut schedule_needed = true;
+        let mut schedule_data_version: i64 = 0;
         let mut closing: Option<Instant> = None;
         let mut shutdown: Vec<oneshot::Sender<anyhow::Result<()>>> = Vec::new();
         let mut inputs_open = true;
@@ -683,16 +697,25 @@ impl Actor {
         loop {
             tokio::select! {
                 input = inputs.recv(), if inputs_open => match input {
-                    Some(input) => self.handle_input(input, &mut closing, &mut shutdown, &mut pending_commands),
+                    Some(input) => {
+                        schedule_needed = true;
+                        self.handle_input(input, &mut closing, &mut shutdown, &mut pending_commands);
+                    }
                     None => {
                         inputs_open = false;
                         closing.get_or_insert_with(Instant::now);
                     }
                 },
                 Some(finished) = done_rx.recv() => {
-                    if self.workers.contains_key(&finished.id) { pending_results.push_back(finished); }
+                    if self.workers.contains_key(&finished.id) {
+                        pending_results.push_back(finished);
+                        schedule_needed = true;
+                    }
                 }
-                Some(finished) = self.title_rx.recv() => { pending_title = Some(finished); }
+                Some(finished) = self.title_rx.recv() => {
+                    pending_title = Some(finished);
+                    schedule_needed = true;
+                }
                 Some(progress) = self.progress_rx.recv(), if pending_progress.len() < 512 => {
                     pending_progress.push_back(progress);
                 }
@@ -701,12 +724,15 @@ impl Actor {
             if inputs_open {
                 for _ in 0..64 {
                     match inputs.try_recv() {
-                        Ok(input) => self.handle_input(
-                            input,
-                            &mut closing,
-                            &mut shutdown,
-                            &mut pending_commands,
-                        ),
+                        Ok(input) => {
+                            schedule_needed = true;
+                            self.handle_input(
+                                input,
+                                &mut closing,
+                                &mut shutdown,
+                                &mut pending_commands,
+                            );
+                        }
                         Err(mpsc::error::TryRecvError::Empty) => break,
                         Err(mpsc::error::TryRecvError::Disconnected) => {
                             inputs_open = false;
@@ -722,6 +748,7 @@ impl Actor {
                 };
                 if self.workers.contains_key(&finished.id) {
                     pending_results.push_back(finished);
+                    schedule_needed = true;
                 }
             }
             if pending_title.is_none() {
@@ -866,7 +893,9 @@ impl Actor {
                 self.live.fail(error);
             }
             if last_publish.elapsed() >= Duration::from_millis(50) {
-                self.live.collect();
+                if self.live.has_active() {
+                    self.live.collect();
+                }
                 last_publish = Instant::now();
             }
             if let Err(error) = self.publish_live() {
@@ -894,10 +923,64 @@ impl Actor {
                     }
                 }
             } else if !self.paused && self.error.is_none() {
-                if let Err(error) = self.schedule(&done_tx).and_then(|()| self.schedule_title()) {
-                    if !crate::ownership::busy(&error) {
-                        self.set_error(format!("{error:#}"));
+                let now = Instant::now();
+                let deadline_due = self.deadlines.values().any(|deadline| *deadline <= now)
+                    || self
+                        .waiting
+                        .values()
+                        .any(|(since, notified)| !notified && since.elapsed() >= WAIT_NOTICE_AFTER);
+                let data_version = self.db_data_version().unwrap_or(schedule_data_version);
+                if schedule_needed
+                    || deadline_due
+                    || data_version != schedule_data_version
+                    || last_schedule.elapsed() >= Duration::from_millis(200)
+                {
+                    schedule_needed = false;
+                    let mut failed_busy = false;
+                    for _ in 0..4 {
+                        let before_seq = self
+                            .selected_session
+                            .as_ref()
+                            .and_then(|s| crate::ownership::sequence(&self.store.db, s).ok())
+                            .unwrap_or(0);
+                        let before_workers = self.workers.len();
+                        match self.schedule(&done_tx) {
+                            Ok(()) => {
+                                let after_seq = self
+                                    .selected_session
+                                    .as_ref()
+                                    .and_then(|s| {
+                                        crate::ownership::sequence(&self.store.db, s).ok()
+                                    })
+                                    .unwrap_or(before_seq);
+                                if after_seq == before_seq && self.workers.len() == before_workers {
+                                    break;
+                                }
+                            }
+                            Err(error) if crate::ownership::busy(&error) => {
+                                failed_busy = true;
+                                break;
+                            }
+                            Err(error) => {
+                                self.set_error(format!("{error:#}"));
+                                break;
+                            }
+                        }
                     }
+                    if self.error.is_none() && !failed_busy {
+                        if let Err(error) = self.schedule_title() {
+                            if crate::ownership::busy(&error) {
+                                failed_busy = true;
+                            } else {
+                                self.set_error(format!("{error:#}"));
+                            }
+                        }
+                    }
+                    if failed_busy {
+                        schedule_needed = true;
+                    }
+                    schedule_data_version = self.db_data_version().unwrap_or(schedule_data_version);
+                    last_schedule = Instant::now();
                 }
                 if !command_replies.is_empty() || !activate_replies.is_empty() {
                     if let Err(error) = self.publish_live() {
@@ -922,7 +1005,19 @@ impl Actor {
         for (reply, result) in activate_replies.drain(..) {
             let _ = reply.send(result);
         }
-        self.publish_live()?;
+        let mut publish_attempts = 0;
+        loop {
+            match self.publish_live() {
+                Err(error) if crate::ownership::busy(&error) && publish_attempts < 20 => {
+                    publish_attempts += 1;
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                result => {
+                    result?;
+                    break;
+                }
+            }
+        }
         // Reopening distinguishes unfinished dispatch from committed outcomes.
         drop(self.store);
         for reply in shutdown {
@@ -1068,41 +1163,47 @@ impl Actor {
         let runnable: bool = self
             .store
             .db
-            .query_row(RUNNABLE_SQL, [session], |r| r.get(0))?;
+            .prepare_cached(RUNNABLE_SQL)?
+            .query_row([session], |r| r.get(0))?;
         if !runnable {
             return Ok(());
         }
-        let tx = self
-            .store
-            .db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        crate::delegation::advance_groups(&tx, session)?;
-        crate::workflow::cleanup(&tx, session, &self.models)?;
-        let ready: Vec<(String, String)> = {
-            let mut stmt=tx.prepare("SELECT t.id,s.id FROM threads t JOIN submissions s ON s.rowid=(SELECT MIN(x.rowid) FROM submissions x WHERE x.thread=t.id AND x.state='queued') WHERE t.held=0 AND (?1 IS NOT NULL AND t.session=?1) AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.thread=t.id AND o.state='unknown') AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.thread=t.id AND r.state IN ('active','interrupted','stopping')) ORDER BY s.rowid LIMIT 128")?;
-            let rows = stmt.query_map([self.selected_session.as_ref()], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })?;
-            rows.collect::<Result<_, _>>()?
-        };
-        for (thread, submission) in ready {
-            let run = RunId::new();
-            let thread = ThreadId(thread);
-            tx.execute(
-                "INSERT INTO runs(id,thread,state) VALUES(?1,?2,'active')",
-                params![run, thread],
-            )?;
-            tx.execute("UPDATE submissions SET state='queued',owner_run=?1 WHERE thread=?2 AND state='retained' AND source='coordination' AND EXISTS(SELECT 1 FROM submissions WHERE id=?3 AND source='human')", params![run,thread,submission])?;
-            consume(&tx, &CommandId(submission), &run)?;
-            tx.execute(
-                "UPDATE agents SET state='running',reported=0,outcome=NULL WHERE thread=?1",
-                [&thread],
-            )?;
-            change(&tx, Some(&thread), "run_started", &run.0)?;
+        let needs_housekeeping: bool = self.store.db.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM task_groups g CROSS JOIN operations o ON o.id=g.operation CROSS JOIN threads t ON t.id=o.thread WHERE g.state='running' AND t.session=?1 AND (NOT EXISTS(SELECT 1 FROM agents a WHERE a.operation=g.operation AND a.state IN ('queued','running')) OR (g.job IS NOT NULL AND EXISTS(SELECT 1 FROM jobs j WHERE j.id=g.job AND j.state='stopping')))) OR EXISTS(SELECT 1 FROM workflows w CROSS JOIN operations o ON o.id=w.operation CROSS JOIN threads t ON t.id=o.thread WHERE w.result IS NULL AND t.session=?1) OR EXISTS(SELECT 1 FROM submissions s JOIN threads t ON t.id=s.thread WHERE t.session=?1 AND t.held=0 AND s.state='queued' AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.thread=t.id AND o.state='unknown') AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.thread=t.id AND r.state IN ('active','interrupted','stopping')))"
+        )?.query_row([session], |r| r.get(0))?;
+        if needs_housekeeping {
+            let tx = self
+                .store
+                .db
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            crate::delegation::advance_groups(&tx, session)?;
+            crate::workflow::cleanup(&tx, session, &self.models)?;
+            let ready: Vec<(String, String)> = {
+                let mut stmt = tx.prepare_cached("SELECT t.id,s.id FROM threads t JOIN submissions s ON s.rowid=(SELECT MIN(x.rowid) FROM submissions x WHERE x.thread=t.id AND x.state='queued') WHERE t.held=0 AND (?1 IS NOT NULL AND t.session=?1) AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.thread=t.id AND o.state='unknown') AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.thread=t.id AND r.state IN ('active','interrupted','stopping')) ORDER BY s.rowid LIMIT 256")?;
+                let rows = stmt.query_map([self.selected_session.as_ref()], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
+                rows.collect::<Result<_, _>>()?
+            };
+            for (thread, submission) in ready {
+                let run = RunId::new();
+                let thread = ThreadId(thread);
+                tx.execute(
+                    "INSERT INTO runs(id,thread,state) VALUES(?1,?2,'active')",
+                    params![run, thread],
+                )?;
+                tx.execute("UPDATE submissions SET state='queued',owner_run=?1 WHERE thread=?2 AND state='retained' AND source='coordination' AND EXISTS(SELECT 1 FROM submissions WHERE id=?3 AND source='human')", params![run,thread,submission])?;
+                consume(&tx, &CommandId(submission), &run)?;
+                tx.execute(
+                    "UPDATE agents SET state='running',reported=0,outcome=NULL WHERE thread=?1",
+                    [&thread],
+                )?;
+                change(&tx, Some(&thread), "run_started", &run.0)?;
+            }
+            tx.commit()?;
         }
-        tx.commit()?;
         let runs: Vec<(i64, String, String)> = {
-            let mut stmt=self.store.db.prepare("SELECT ordinal,id,thread FROM runs WHERE state IN ('active','stopping') AND ordinal>?1 AND (?2 IS NOT NULL AND thread IN (SELECT id FROM threads WHERE session=?2)) ORDER BY ordinal LIMIT 256")?;
+            let mut stmt = self.store.db.prepare_cached("SELECT ordinal,id,thread FROM runs WHERE state IN ('active','stopping') AND ordinal>?1 AND (?2 IS NOT NULL AND thread IN (SELECT id FROM threads WHERE session=?2)) ORDER BY ordinal LIMIT 512")?;
             let rows = stmt.query_map(params![self.run_cursor, self.selected_session], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })?;
@@ -1115,12 +1216,11 @@ impl Actor {
             self.run_cursor = ordinal;
             let run = RunId(run);
             let thread = ThreadId(thread);
-            let state: String =
-                self.store
-                    .db
-                    .query_row("SELECT state FROM runs WHERE id=?1", [&run], |row| {
-                        row.get(0)
-                    })?;
+            let state: String = self
+                .store
+                .db
+                .prepare_cached("SELECT state FROM runs WHERE id=?1")?
+                .query_row([&run], |row| row.get(0))?;
             if !matches!(state.as_str(), "active" | "stopping") {
                 continue;
             }
@@ -1190,77 +1290,89 @@ impl Actor {
             if self.workers.len() >= MAX_ACTIVE_WORKERS {
                 break;
             }
-            if let Some(op) = self.next_operation(&run)? {
-                if self.workers.contains_key(&op.id)
-                    || matches!(op.state.as_str(), "started" | "preparing" | "approval")
-                {
-                    continue;
+            match self.scheduled_step(&run)? {
+                Some(scheduling::ScheduledStep::Busy) => continue,
+                Some(scheduling::ScheduledStep::Ready(op)) => {
+                    let op = *op;
+                    if op.kind == "model" && op.state == "waiting" {
+                        let has_uncollected: bool = self.store.db.prepare_cached(
+                            "SELECT EXISTS(SELECT 1 FROM agents a JOIN threads t ON t.id=a.thread WHERE t.parent_run=?1 AND a.reported=0 AND a.state NOT IN ('queued','running'))",
+                        )?.query_row([&run], |r| r.get(0))?;
+                        if !has_uncollected
+                            && crate::lifecycle::pending(&self.store.db, &run)?
+                            && !crate::lifecycle::guidance(&self.store.db, &run)?
+                            && !crate::lifecycle::blocked(&self.store.db, &run)?
+                        {
+                            continue;
+                        }
+                        let tx = self
+                            .store
+                            .db
+                            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                        crate::lifecycle::collect(&tx, &run)?;
+                        if !crate::lifecycle::guidance(&tx, &run)?
+                            && crate::lifecycle::blocked(&tx, &run)?
+                        {
+                            crate::lifecycle::hold_join(&tx, &run, &thread)?;
+                            tx.commit()?;
+                            continue;
+                        }
+                        if crate::lifecycle::pending(&tx, &run)?
+                            && !crate::lifecycle::guidance(&tx, &run)?
+                        {
+                            tx.commit()?;
+                            continue;
+                        }
+                        tx.execute("UPDATE operations SET state='done' WHERE id=?1", [&op.id])?;
+                        change(&tx, Some(&thread), "operation_updated", &op.id.0)?;
+                        tx.commit()?;
+                    } else if op.kind == "tool" {
+                        let (operation, owner) = (op.id.clone(), op.thread.clone());
+                        if let Err(error) = self.dispatch_tool(op, done) {
+                            self.fail_dispatch(&operation, &owner, contained(error)?)?;
+                        }
+                    }
                 }
-                if op.kind == "model" && op.state == "waiting" {
-                    let tx = self
+                None => {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis()
+                        .min(i64::MAX as u128) as i64;
+                    let retry_at: i64 = self
                         .store
                         .db
-                        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                    crate::lifecycle::collect(&tx, &run)?;
-                    if !crate::lifecycle::guidance(&tx, &run)?
-                        && crate::lifecycle::blocked(&tx, &run)?
-                    {
-                        crate::lifecycle::hold_join(&tx, &run, &thread)?;
+                        .prepare_cached("SELECT retry_at FROM runs WHERE id=?1")?
+                        .query_row([&run], |r| r.get(0))?;
+                    if retry_at > now {
+                        continue;
+                    }
+                    let configured: String = self
+                        .store
+                        .db
+                        .prepare_cached(
+                            "SELECT json_extract(profile,'$.model') FROM threads WHERE id=?1",
+                        )?
+                        .query_row([&thread], |r| r.get(0))?;
+                    if !self.models.iter().any(|model| model.id == configured) {
+                        let tx = self
+                            .store
+                            .db
+                            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                        tx.execute("UPDATE threads SET held=1 WHERE id=?1", [&thread])?;
+                        crate::lifecycle::fail(&tx, &run, "Configured model is unavailable; load or select a model before resuming this thread.")?;
                         tx.commit()?;
                         continue;
                     }
-                    if crate::lifecycle::pending(&tx, &run)?
-                        && !crate::lifecycle::guidance(&tx, &run)?
-                    {
+                    if let Err(error) = self.request(&run, &thread, done) {
+                        let text = format!("Turn stopped: {:#}", contained(error)?);
+                        let tx = self
+                            .store
+                            .db
+                            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                        model_runtime::fail_turn(&tx, &run, &thread, &text)?;
                         tx.commit()?;
-                        continue;
                     }
-                    tx.execute("UPDATE operations SET state='done' WHERE id=?1", [&op.id])?;
-                    change(&tx, Some(&thread), "operation_updated", &op.id.0)?;
-                    tx.commit()?;
-                } else if op.kind == "tool" {
-                    let (operation, owner) = (op.id.clone(), op.thread.clone());
-                    if let Err(error) = self.dispatch_tool(op, done) {
-                        self.fail_dispatch(&operation, &owner, contained(error)?)?;
-                    }
-                }
-            } else {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis()
-                    .min(i64::MAX as u128) as i64;
-                let retry_at: i64 = self.store.db.query_row(
-                    "SELECT retry_at FROM runs WHERE id=?1",
-                    [&run],
-                    |r| r.get(0),
-                )?;
-                if retry_at > now {
-                    continue;
-                }
-                let configured: String = self.store.db.query_row(
-                    "SELECT json_extract(profile,'$.model') FROM threads WHERE id=?1",
-                    [&thread],
-                    |r| r.get(0),
-                )?;
-                if !self.models.iter().any(|model| model.id == configured) {
-                    let tx = self
-                        .store
-                        .db
-                        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                    tx.execute("UPDATE threads SET held=1 WHERE id=?1", [&thread])?;
-                    crate::lifecycle::fail(&tx, &run, "Configured model is unavailable; load or select a model before resuming this thread.")?;
-                    tx.commit()?;
-                    continue;
-                }
-                if let Err(error) = self.request(&run, &thread, done) {
-                    let text = format!("Turn stopped: {:#}", contained(error)?);
-                    let tx = self
-                        .store
-                        .db
-                        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                    model_runtime::fail_turn(&tx, &run, &thread, &text)?;
-                    tx.commit()?;
                 }
             }
         }
@@ -1288,6 +1400,7 @@ impl Actor {
         Ok(())
     }
 
+    #[cfg(test)]
     fn next_operation(&self, run: &RunId) -> anyhow::Result<Option<Op>> {
         self.scheduled_operation(run)
     }
@@ -1978,6 +2091,12 @@ impl Actor {
                         presentation
                     ],
                 )?;
+                if name == "memory" && !result.is_error && !result.interrupted {
+                    tx.execute(
+                        "DELETE FROM model_context WHERE thread IN (SELECT id FROM threads WHERE session=(SELECT session FROM threads WHERE id=?1))",
+                        [&thread],
+                    )?;
+                }
                 if result.interrupted {
                     if active {
                         tx.execute("UPDATE runs SET state='interrupted' WHERE id=?1", [&run])?;
@@ -2122,14 +2241,16 @@ impl Actor {
                         "UPDATE operations SET state=?1 WHERE id=?2",
                         params![if uncertain { "unknown" } else { "failed" }, opid],
                     )?;
+                    let retry_after_ms = model_runtime::parse_retry_after_ms(&text);
                     let retry = active
                         && kind == "model"
-                        && model_runtime::retry_model(
+                        && model_runtime::retry_model_with_hint(
                             &tx,
                             opid,
                             retry_kind.unwrap_or(ModelFailureKind::Fatal),
                             max_output,
                             false,
+                            retry_after_ms,
                         )?;
                     if kind != "tool" && (name != "compact" || !active) {
                         // One line: what happened and what comes next; the full error follows it.

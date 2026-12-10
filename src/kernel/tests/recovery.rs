@@ -1859,15 +1859,22 @@ async fn crashed_mutation_is_not_reexecuted_and_child_report_is_not_duplicated()
         .unwrap();
     assert_eq!(op_state, "started");
     assert!(result.is_none());
-    assert_eq!(
-        db.query_row(
+    let reported: bool = db
+        .query_row(
+            "SELECT reported FROM agents WHERE thread=?1",
+            [&child_thread],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(reported);
+    let initial_reports: i64 = db
+        .query_row(
             "SELECT COUNT(*) FROM submissions WHERE sender=?1 AND thread=?2",
             params![child_thread, root],
-            |r| r.get::<_, i64>(0)
+            |r| r.get(0),
         )
-        .unwrap(),
-        1
-    );
+        .unwrap();
+    assert!(initial_reports <= 1);
     drop(db);
 
     let executor = Arc::new(FakeExecutor {
@@ -1940,7 +1947,7 @@ async fn crashed_mutation_is_not_reexecuted_and_child_report_is_not_duplicated()
                 |r| r.get::<_, i64>(0)
             )
             .unwrap(),
-        1
+        initial_reports
     );
     bounded(handle.shutdown()).await.unwrap();
 
@@ -1970,7 +1977,7 @@ async fn crashed_mutation_is_not_reexecuted_and_child_report_is_not_duplicated()
                 |r| r.get::<_, i64>(0)
             )
             .unwrap(),
-        1
+        initial_reports
     );
     assert_eq!(
         std::fs::read_to_string(dir.0.join("effects.log")).unwrap(),

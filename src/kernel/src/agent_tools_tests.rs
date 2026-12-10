@@ -295,3 +295,199 @@ async fn wait_message_gives_up_after_its_timeout() {
     drop(parent);
     handle.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn read_agent_accepts_multiple_agents_and_collects_together() {
+    let (dir, store, root, models) = fixture();
+    drop(store);
+    let path = dir.0.join("lab.db");
+    let (handle, mut requests) = gated(models, &path).await;
+    begin(&handle, &root).await;
+    requests
+        .next("root-owned-fixture")
+        .await
+        .finish(Completion {
+            message: Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::ToolUse {
+                        id: "call-a".into(),
+                        name: "spawn_agent".into(),
+                        input: json!({"name":"alpha","task":"alpha-multi-fixture"}),
+                    },
+                    ContentBlock::ToolUse {
+                        id: "call-b".into(),
+                        name: "spawn_agent".into(),
+                        input: json!({"name":"beta","task":"beta-multi-fixture"}),
+                    },
+                ],
+            },
+            stop_reason: StopReason::ToolUse,
+            usage: Default::default(),
+        });
+    let alpha = requests.next("alpha-multi-fixture").await;
+    let beta = requests.next("beta-multi-fixture").await;
+    requests
+        .next("root-owned-fixture")
+        .await
+        .finish(tool_call("read_agent", json!({"agents":["alpha","beta"]})));
+    alpha.finish(answer("alpha finished report"));
+    beta.finish(answer("beta finished report"));
+    let collected = requests.next("root-owned-fixture").await;
+    let output = tool_result(&collected, "call-read_agent");
+    assert!(output.contains("alpha finished report"), "{output}");
+    assert!(output.contains("beta finished report"), "{output}");
+    collected.finish(answer("synthesized"));
+    all_completed(&handle, &root.thread).await;
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn wait_message_detects_mutual_deadlock_immediately() {
+    let (dir, store, root, models) = fixture();
+    drop(store);
+    let path = dir.0.join("lab.db");
+    let (handle, mut requests) = gated(models, &path).await;
+    begin(&handle, &root).await;
+    requests
+        .next("root-owned-fixture")
+        .await
+        .finish(Completion {
+            message: Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::ToolUse {
+                        id: "call-a".into(),
+                        name: "spawn_agent".into(),
+                        input: json!({"name":"peer-a","task":"deadlock-peer-a"}),
+                    },
+                    ContentBlock::ToolUse {
+                        id: "call-b".into(),
+                        name: "spawn_agent".into(),
+                        input: json!({"name":"peer-b","task":"deadlock-peer-b"}),
+                    },
+                ],
+            },
+            stop_reason: StopReason::ToolUse,
+            usage: Default::default(),
+        });
+    let peer_a = requests.next("deadlock-peer-a").await;
+    let peer_b = requests.next("deadlock-peer-b").await;
+    let parent = requests.next("root-owned-fixture").await;
+    peer_a.finish(tool_call(
+        "wait_message",
+        json!({"from":"peer-b","timeout":600}),
+    ));
+    wait_view(&handle, &root.thread, |view| {
+        view.threads
+            .iter()
+            .any(|t| t.name == "peer-a" && t.state == ThreadState::Active)
+    })
+    .await;
+    // Wait until peer-a's wait_message is actually in waiting state.
+    let db = readonly_db(&path);
+    let a_id = thread_named(&db, "peer-a");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let waiting: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM operations WHERE thread=?1 AND name='wait_message' AND state='waiting')",
+                [&a_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if waiting {
+            break;
+        }
+        assert!(Instant::now() < deadline, "peer-a did not enter waiting");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    peer_b.finish(tool_call(
+        "wait_message",
+        json!({"from":"peer-a","timeout":600}),
+    ));
+    let deadlock_reply = requests.next("deadlock-peer-b").await;
+    let output: Value =
+        serde_json::from_str(&tool_result(&deadlock_reply, "call-wait_message")).unwrap();
+    assert_eq!(output["status"], "deadlock", "{output}");
+    handle
+        .command(Command::StopThread {
+            id: CommandId::new(),
+            thread: root.thread.clone(),
+        })
+        .await
+        .unwrap();
+    drop(deadlock_reply);
+    drop(parent);
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn list_agents_filters_by_state_and_surfaces_human_input_attention() {
+    let (dir, store, root, models) = fixture();
+    drop(store);
+    let path = dir.0.join("lab.db");
+    let (handle, mut requests) = gated(models, &path).await;
+    begin(&handle, &root).await;
+    requests
+        .next("root-owned-fixture")
+        .await
+        .finish(Completion {
+            message: Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::ToolUse {
+                        id: "call-done".into(),
+                        name: "spawn_agent".into(),
+                        input: json!({"name":"finisher","task":"filter-done-fixture"}),
+                    },
+                    ContentBlock::ToolUse {
+                        id: "call-ask".into(),
+                        name: "spawn_agent".into(),
+                        input: json!({"name":"asker","task":"filter-ask-fixture"}),
+                    },
+                ],
+            },
+            stop_reason: StopReason::ToolUse,
+            usage: Default::default(),
+        });
+    let finisher = requests.next("filter-done-fixture").await;
+    let asker = requests.next("filter-ask-fixture").await;
+    let parent = requests.next("root-owned-fixture").await;
+    finisher.finish(answer("all done"));
+    reach_state(&handle, &root.thread, "finisher", ThreadState::Completed).await;
+    asker.finish(tool_call(
+        "ask_user",
+        json!({"question":"Proceed?","options":["Yes","No"]}),
+    ));
+    let view = wait_view(&handle, &root.thread, |view| {
+        view.threads
+            .iter()
+            .any(|t| t.name == "asker" && t.needs_approval)
+    })
+    .await;
+    assert!(view
+        .threads
+        .iter()
+        .any(|t| t.name == "asker" && t.needs_approval));
+    parent.finish(tool_call("list_agents", json!({"state":"attention"})));
+    let listed = requests.next("root-owned-fixture").await;
+    let payload: Value = serde_json::from_str(&tool_result(&listed, "call-list_agents")).unwrap();
+    let names: Vec<&str> = payload["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a["name"].as_str())
+        .collect();
+    assert_eq!(names, vec!["asker"]);
+    assert_eq!(payload["agents"][0]["human_input_waiting"], json!(true));
+    handle
+        .command(Command::StopThread {
+            id: CommandId::new(),
+            thread: root.thread.clone(),
+        })
+        .await
+        .unwrap();
+    drop(listed);
+    handle.shutdown().await.unwrap();
+}

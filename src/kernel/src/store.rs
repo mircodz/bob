@@ -10,7 +10,19 @@ use std::fs::{File, OpenOptions};
 use std::path::Path;
 
 pub(crate) const APPLICATION: i64 = 0x424f4232;
-pub(crate) const SCHEMA: i64 = 11;
+pub(crate) const SCHEMA: i64 = 12;
+/// Schema 12 adds targeted indexes for hot-path settlement, submission delivery,
+/// coordination lookups, root thread discovery, and last-measurement queries.
+const PERF_INDEXES_SQL: &str = "
+CREATE INDEX IF NOT EXISTS submissions_run ON submissions(run) WHERE run IS NOT NULL;
+CREATE INDEX IF NOT EXISTS submissions_owner_run ON submissions(owner_run) WHERE owner_run IS NOT NULL;
+CREATE INDEX IF NOT EXISTS entries_submission ON entries(submission) WHERE submission IS NOT NULL;
+CREATE INDEX IF NOT EXISTS entries_operation ON entries(operation) WHERE operation IS NOT NULL;
+CREATE INDEX IF NOT EXISTS coordination_submission_kind ON coordination(submission, kind);
+CREATE INDEX IF NOT EXISTS coordination_destination_kind ON coordination(destination, kind);
+CREATE INDEX IF NOT EXISTS threads_session_parent ON threads(session, parent_run);
+CREATE INDEX IF NOT EXISTS operations_thread_name_state ON operations(thread, name, state);
+";
 /// Schema 11 records when each operation was created, started, first streamed output and
 /// finished, and when each transcript entry was written (milliseconds since the epoch).
 const TIMING_COLUMNS: [(&str, &str); 5] = [
@@ -400,7 +412,7 @@ impl Store {
         // WAL with synchronous=NORMAL survives process crashes; only an OS crash or
         // power loss can drop the latest commits. FULL flushes the disk on every
         // commit, which made each streamed progress chunk slow on Windows.
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=25;")?;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=25; PRAGMA cache_size=-16000; PRAGMA temp_store=MEMORY;")?;
         if tables == 0 {
             db.execute_batch(&format!("BEGIN IMMEDIATE;
                 PRAGMA application_id={APPLICATION}; PRAGMA user_version=9;
@@ -478,6 +490,7 @@ impl Store {
                 }
             }
             tx.execute_batch(TIMING_SQL)?;
+            tx.execute_batch(PERF_INDEXES_SQL)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
         }
@@ -500,15 +513,25 @@ impl Store {
         claim: crate::SessionClaim,
         recover: bool,
     ) -> anyhow::Result<()> {
-        self.adopt_claim_ref(&claim, recover)?;
+        self.adopt_claim_with_read_check(claim, recover, |_| false)
+    }
+
+    pub(crate) fn adopt_claim_with_read_check(
+        &mut self,
+        claim: crate::SessionClaim,
+        recover: bool,
+        is_read_only: impl Fn(&str) -> bool,
+    ) -> anyhow::Result<()> {
+        self.adopt_claim_ref_with_read_check(&claim, recover, is_read_only)?;
         self.claim = Some(claim);
         Ok(())
     }
 
-    pub(crate) fn adopt_claim_ref(
+    pub(crate) fn adopt_claim_ref_with_read_check(
         &mut self,
         claim: &crate::SessionClaim,
         recover: bool,
+        is_read_only: impl Fn(&str) -> bool,
     ) -> anyhow::Result<()> {
         ensure!(
             self.path.as_deref() == Some(claim.database_path()),
@@ -522,16 +545,22 @@ impl Store {
         if recover {
             crate::jobs::recover(&tx, session)?;
             crate::titles::recover(&tx, session)?;
-            let rows: Vec<(String, String, String, String)> = {
+            let rows: Vec<(String, String, String, String, bool)> = {
                 let mut stmt = tx.prepare(
-                "SELECT id,thread,kind,name FROM operations WHERE state IN ('started','preparing') AND thread IN (SELECT id FROM threads WHERE session=?1)",
+                "SELECT id,thread,kind,name,effect_write FROM operations WHERE state IN ('started','preparing') AND thread IN (SELECT id FROM threads WHERE session=?1)",
             )?;
                 let mapped = stmt.query_map([session], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
                 })?;
                 mapped.collect::<Result<_, _>>()?
             };
-            for (id, thread, kind, name) in rows {
+            for (id, thread, kind, name, effect_write) in rows {
                 let state: String =
                     tx.query_row("SELECT state FROM operations WHERE id=?1", [&id], |r| {
                         r.get(0)
@@ -552,6 +581,14 @@ impl Store {
                             operation: Some(&OperationId(id.clone())),
                             ..Default::default()
                         },
+                    )?;
+                } else if kind == "tool" && !effect_write && is_read_only(&name) {
+                    tx.execute("UPDATE operations SET state='failed' WHERE id=?1", [&id])?;
+                    finish_tool_entry(
+                        &tx,
+                        &OperationId(id.clone()),
+                        &format!("Interrupted read {name}; nothing changed."),
+                        true,
                     )?;
                 } else {
                     tx.execute("UPDATE operations SET state='unknown' WHERE id=?1", [&id])?;
@@ -909,7 +946,7 @@ impl Store {
             })
         });
         let threads = {
-            let mut stmt=self.db.prepare("SELECT t.id,t.session,t.parent_run,t.name,json_extract(t.profile,'$.model'),COALESCE(r.state,(SELECT CASE WHEN a.state IN ('completed','failed','cancelled') THEN a.state END FROM agents a WHERE a.thread=t.id),CASE WHEN t.held=1 THEN 'held' ELSE 'idle' END),r.id,parent.thread,EXISTS(SELECT 1 FROM operations o JOIN decisions d ON d.operation=o.id WHERE o.run=r.id AND r.state='active' AND o.state='approval' AND d.state='pending' AND d.revision=o.policy_revision AND d.revision=(SELECT revision FROM sessions WHERE id=t.session)),(SELECT json_object('name',a.name,'kind',a.kind,'state',a.state) FROM operations a WHERE a.run=r.id AND r.state='active' AND a.state IN ('pending','preparing','started','approval','ready','waiting') ORDER BY a.rowid LIMIT 1) FROM threads t LEFT JOIN runs r ON r.rowid=(SELECT MAX(x.rowid) FROM runs x WHERE x.thread=t.id) LEFT JOIN runs parent ON parent.id=t.parent_run WHERE t.session=COALESCE((SELECT session FROM threads WHERE id=?1),(SELECT session FROM threads WHERE parent_run IS NULL ORDER BY rowid DESC LIMIT 1)) AND t.rowid IN (
+            let mut stmt=self.db.prepare("SELECT t.id,t.session,t.parent_run,t.name,json_extract(t.profile,'$.model'),COALESCE(r.state,(SELECT CASE WHEN a.state IN ('completed','failed','cancelled') THEN a.state END FROM agents a WHERE a.thread=t.id),CASE WHEN t.held=1 THEN 'held' ELSE 'idle' END),r.id,parent.thread,(EXISTS(SELECT 1 FROM operations o JOIN decisions d ON d.operation=o.id WHERE o.run=r.id AND r.state='active' AND o.state='approval' AND d.state='pending' AND d.revision=o.policy_revision AND d.revision=(SELECT revision FROM sessions WHERE id=t.session)) OR EXISTS(SELECT 1 FROM human_controls h JOIN operations o ON o.id=h.operation JOIN contexts c ON c.thread=o.thread WHERE o.thread=t.id AND h.state='pending' AND o.state='waiting' AND r.state IN ('active','interrupted') AND h.epoch=c.epoch)),(SELECT json_object('name',a.name,'kind',a.kind,'state',a.state) FROM operations a WHERE a.run=r.id AND r.state='active' AND a.state IN ('pending','preparing','started','approval','ready','waiting') ORDER BY a.rowid LIMIT 1) FROM threads t LEFT JOIN runs r ON r.rowid=(SELECT MAX(x.rowid) FROM runs x WHERE x.thread=t.id) LEFT JOIN runs parent ON parent.id=t.parent_run WHERE t.session=COALESCE((SELECT session FROM threads WHERE id=?1),(SELECT session FROM threads WHERE parent_run IS NULL ORDER BY rowid DESC LIMIT 1)) AND t.rowid IN (
                 SELECT rowid FROM (SELECT rowid FROM threads WHERE session=COALESCE((SELECT session FROM threads WHERE id=?1),(SELECT session FROM threads WHERE parent_run IS NULL ORDER BY rowid DESC LIMIT 1)) ORDER BY rowid DESC LIMIT 1000)
                 UNION SELECT rowid FROM threads WHERE id=?1
                 UNION SELECT COALESCE(
@@ -1294,6 +1331,10 @@ pub(crate) fn submit(
     text: &str,
 ) -> anyhow::Result<()> {
     db.execute("INSERT INTO submissions(id,thread,source,sender,text,state,owner_run) VALUES(?1,?2,?3,?4,?5,CASE WHEN ?3='coordination' AND NOT EXISTS(SELECT 1 FROM runs WHERE thread=?2 AND state IN ('active','interrupted')) AND NOT EXISTS(SELECT 1 FROM agents WHERE thread=?2 AND state='queued' AND NOT EXISTS(SELECT 1 FROM runs WHERE thread=?2)) THEN 'retained' ELSE 'queued' END,CASE WHEN ?3='coordination' THEN (SELECT id FROM runs WHERE thread=?2 AND state IN ('active','interrupted') ORDER BY ordinal DESC LIMIT 1) END)",params![id,thread,source,sender,text])?;
+    if matches!(source, "human" | "steering") {
+        // Refresh cached memory/system context at each new human turn boundary.
+        db.execute("DELETE FROM model_context WHERE thread=?1", [thread])?;
+    }
     entry(
         db,
         thread,

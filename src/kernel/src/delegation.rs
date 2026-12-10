@@ -38,10 +38,14 @@ pub(crate) fn allowed(role: &str, name: &str) -> bool {
                     | "todo_write"
                     | "bash"
                     | "write_file"
+                    | "create_file"
                     | "edit_file"
                     | "multi_edit"
                     | "rename_symbol"
                     | "code_action"
+                    | "memory"
+                    | "job_status"
+                    | "job_output"
             ))
 }
 pub(crate) fn stop_run(tx: &Transaction<'_>, run: &RunId) -> anyhow::Result<()> {
@@ -83,7 +87,7 @@ pub(crate) fn launch(
 ) -> anyhow::Result<ThreadId> {
     let session = thread_session(tx, parent)?;
     let count:usize=tx.query_row("SELECT COUNT(*) FROM threads t WHERE t.session=?1 AND t.held=0 AND (EXISTS(SELECT 1 FROM runs r WHERE r.thread=t.id AND r.state IN ('active','interrupted','stopping')) OR EXISTS(SELECT 1 FROM submissions s WHERE s.thread=t.id AND s.state='queued'))",[&session],|r|r.get(0))?;
-    ensure!(count < 128, "active agent concurrency limit reached");
+    ensure!(count < 512, "active agent concurrency limit reached");
     let depth:usize=tx.query_row("WITH RECURSIVE ancestors(id,parent_run) AS (SELECT id,parent_run FROM threads WHERE id=?1 UNION ALL SELECT t.id,t.parent_run FROM threads t JOIN runs r ON r.thread=t.id JOIN ancestors a ON a.parent_run=r.id) SELECT COUNT(*) FROM ancestors",[parent],|r|r.get(0))?;
     ensure!(depth < 16, "agent nesting limit reached");
     ensure!(
@@ -277,12 +281,27 @@ pub(crate) fn result_on_stop(
                 |r| r.get(0),
             )?;
             let session = thread_session(db, &ThreadId(thread))?;
-            input["agent"]
-                .as_str()
-                .and_then(|agent| crate::coordination::resolve(db, &session, agent).ok())
-                .map(|target| crate::lifecycle::report_text(db, &target))
-                .transpose()?
-                .flatten()
+            if let Some(single) = input["agent"].as_str() {
+                crate::coordination::resolve(db, &session, single)
+                    .ok()
+                    .map(|target| crate::lifecycle::report_text(db, &target))
+                    .transpose()?
+                    .flatten()
+            } else if let Some(list) = input["agents"].as_array() {
+                let mut reports = Vec::new();
+                for item in list {
+                    let Some(name) = item.as_str() else { continue };
+                    let Ok(target) = crate::coordination::resolve(db, &session, name) else {
+                        continue;
+                    };
+                    if let Some(text) = crate::lifecycle::report_text(db, &target)? {
+                        reports.push(text);
+                    }
+                }
+                (!reports.is_empty()).then(|| reports.join("\n\n"))
+            } else {
+                None
+            }
         }
         _ => None,
     })
@@ -311,8 +330,15 @@ pub(crate) fn readable_reports(text: &str) -> Option<String> {
     }
     (!out.is_empty()).then_some(out)
 }
+pub(crate) fn has_pending(db: &Connection, operation: &OperationId) -> anyhow::Result<bool> {
+    let mut stmt = db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM agents WHERE operation=?1 AND state IN ('queued','running'))",
+    )?;
+    Ok(stmt.query_row([operation], |r| r.get(0))?)
+}
+
 pub(crate) fn reports(db: &Connection, operation: &OperationId) -> anyhow::Result<(bool, Value)> {
-    let mut stmt=db.prepare("SELECT a.thread,t.name,a.state,a.outcome FROM agents a JOIN threads t ON t.id=a.thread WHERE a.operation=?1 ORDER BY t.rowid")?;
+    let mut stmt = db.prepare_cached("SELECT a.thread,t.name,a.state,a.outcome FROM agents a JOIN threads t ON t.id=a.thread WHERE a.operation=?1 ORDER BY t.rowid")?;
     let rows = stmt
         .query_map([operation], |r| {
             Ok((
@@ -381,12 +407,11 @@ pub(crate) fn launch_group(
         |r| r.get(0),
     )?;
     if exists {
-        let (pending, reports) = reports(tx, operation)?;
-        return if pending {
-            Ok(None)
-        } else {
-            Ok(Some(encode(&reports)?))
-        };
+        if has_pending(tx, operation)? {
+            return Ok(None);
+        }
+        let (_, reports) = reports(tx, operation)?;
+        return Ok(Some(encode(&reports)?));
     }
     let background = name == "task" && input["background"].as_bool().unwrap_or(false);
     let tasks = if name == "explore" {
@@ -490,10 +515,10 @@ pub(crate) fn advance_groups(tx: &Transaction<'_>, session: &SessionId) -> anyho
                 }
             }
         }
-        let (pending, reports) = reports(tx, &operation)?;
-        if pending {
+        if has_pending(tx, &operation)? {
             continue;
         }
+        let (_, reports) = reports(tx, &operation)?;
         let failed = reports["agents"]
             .as_array()
             .unwrap()

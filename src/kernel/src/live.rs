@@ -193,7 +193,9 @@ impl ModelProgress {
 }
 
 struct ActiveAttempt {
-    draft: Arc<LiveAttempt>,
+    draft: LiveAttempt,
+    published: Option<Arc<LiveAttempt>>,
+    dirty: bool,
     rx: mpsc::Receiver<ModelUpdate>,
     accepting: watch::Sender<bool>,
     truncated: Arc<AtomicBool>,
@@ -208,7 +210,7 @@ impl ActiveAttempt {
         }
         let mut changed = false;
         if self.truncated.swap(false, Ordering::AcqRel) {
-            Arc::make_mut(&mut self.draft).truncated = true;
+            self.draft.truncated = true;
             changed = true;
         }
         // A finite batch keeps a continuously replenished stream from owning the actor.
@@ -226,56 +228,57 @@ impl ActiveAttempt {
                         .as_millis() as i64,
                 );
             }
-            let draft = Arc::make_mut(&mut self.draft);
             let available = PREVIEW_BYTES - self.bytes;
             match update {
                 ModelUpdate::Text(text) => {
-                    draft.activity = ModelActivity::Answering;
+                    self.draft.activity = ModelActivity::Answering;
                     let prefix = prefix(&text, available);
-                    draft.text.push_str(prefix);
+                    self.draft.text.push_str(prefix);
                     self.bytes += prefix.len();
-                    draft.truncated |= prefix.len() < text.len();
+                    self.draft.truncated |= prefix.len() < text.len();
                 }
                 ModelUpdate::Reasoning {
                     block_id,
                     kind,
                     text,
                 } => {
-                    draft.activity = ModelActivity::Thinking;
-                    let index = draft
+                    self.draft.activity = ModelActivity::Thinking;
+                    let index = self
+                        .draft
                         .reasoning
                         .iter()
                         .position(|r| r.block_id == block_id && r.kind == kind);
                     let index = match index {
                         Some(index) => index,
-                        None if draft.reasoning.len() < REASONING_BLOCKS
+                        None if self.draft.reasoning.len() < REASONING_BLOCKS
                             && block_id.len() <= available =>
                         {
                             self.bytes += block_id.len();
-                            draft.reasoning.push(ReasoningPreview {
+                            self.draft.reasoning.push(ReasoningPreview {
                                 block_id,
                                 kind,
                                 text: String::new(),
                             });
-                            draft.reasoning.len() - 1
+                            self.draft.reasoning.len() - 1
                         }
                         None => {
-                            draft.truncated = true;
+                            self.draft.truncated = true;
                             changed = true;
                             continue;
                         }
                     };
                     let prefix = prefix(&text, PREVIEW_BYTES - self.bytes);
-                    draft.reasoning[index].text.push_str(prefix);
+                    self.draft.reasoning[index].text.push_str(prefix);
                     self.bytes += prefix.len();
-                    draft.truncated |= prefix.len() < text.len();
+                    self.draft.truncated |= prefix.len() < text.len();
                 }
-                ModelUpdate::Activity(activity) => draft.activity = activity,
+                ModelUpdate::Activity(activity) => self.draft.activity = activity,
             }
             changed = true;
         }
         if changed {
-            Arc::make_mut(&mut self.draft).revision += 1;
+            self.draft.revision += 1;
+            self.dirty = true;
         }
         changed
     }
@@ -288,8 +291,17 @@ impl ActiveAttempt {
             discarded = true;
         }
         if discarded {
-            Arc::make_mut(&mut self.draft).truncated = true;
+            self.draft.truncated = true;
+            self.dirty = true;
         }
+    }
+
+    fn snapshot(&mut self) -> Arc<LiveAttempt> {
+        if self.dirty || self.published.is_none() {
+            self.dirty = false;
+            self.published = Some(Arc::new(self.draft.clone()));
+        }
+        self.published.as_ref().unwrap().clone()
     }
 }
 
@@ -337,7 +349,7 @@ impl LiveProjection {
         self.active.insert(
             operation.clone(),
             ActiveAttempt {
-                draft: Arc::new(LiveAttempt {
+                draft: LiveAttempt {
                     thread,
                     run,
                     operation,
@@ -351,7 +363,9 @@ impl LiveProjection {
                     stopping: false,
                     settled_sequence: None,
                     error: None,
-                }),
+                },
+                published: None,
+                dirty: true,
                 rx,
                 accepting,
                 truncated: truncated.clone(),
@@ -367,6 +381,10 @@ impl LiveProjection {
             sink: None,
             quiet: compacting,
         }
+    }
+
+    pub(crate) fn has_active(&self) -> bool {
+        !self.active.is_empty()
     }
 
     pub(crate) fn collect(&mut self) {
@@ -401,9 +419,9 @@ impl LiveProjection {
         if let Some(attempt) = self.active.get_mut(operation) {
             if !attempt.draft.stopping {
                 attempt.close();
-                let draft = Arc::make_mut(&mut attempt.draft);
-                draft.stopping = true;
-                draft.revision += 1;
+                attempt.draft.stopping = true;
+                attempt.draft.revision += 1;
+                attempt.dirty = true;
                 self.dirty = true;
             }
         }
@@ -413,11 +431,10 @@ impl LiveProjection {
         if let Some(mut attempt) = self.active.remove(operation) {
             attempt.drain();
             attempt.close();
-            let draft = Arc::make_mut(&mut attempt.draft);
-            draft.settled_sequence = Some(sequence);
-            draft.error = error.map(|e| prefix(&e, 2048).to_owned());
-            draft.revision += 1;
-            self.retired.push_back(attempt.draft);
+            attempt.draft.settled_sequence = Some(sequence);
+            attempt.draft.error = error.map(|e| prefix(&e, 2048).to_owned());
+            attempt.draft.revision += 1;
+            self.retired.push_back(Arc::new(attempt.draft));
             if self.retired.len() > RETIRED_ATTEMPTS {
                 self.retired.pop_front();
             }
@@ -434,10 +451,10 @@ impl LiveProjection {
         for attempt in self.active.values_mut() {
             if attempt.draft.error.is_none() {
                 attempt.close();
-                let draft = Arc::make_mut(&mut attempt.draft);
-                draft.error = Some(prefix(error, 2048).to_owned());
-                draft.stopping = true;
-                draft.revision += 1;
+                attempt.draft.error = Some(prefix(error, 2048).to_owned());
+                attempt.draft.stopping = true;
+                attempt.draft.revision += 1;
+                attempt.dirty = true;
                 self.dirty = true;
             }
         }
@@ -454,7 +471,7 @@ impl LiveProjection {
             .retired
             .iter()
             .cloned()
-            .chain(self.active.values().map(|a| a.draft.clone()))
+            .chain(self.active.values_mut().map(ActiveAttempt::snapshot))
             .collect();
         attempts.sort_by_key(|a| a.started_at);
         self.tx.send_replace(Arc::new(LiveSnapshot {

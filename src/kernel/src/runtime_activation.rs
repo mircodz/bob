@@ -135,7 +135,12 @@ impl Actor {
                 "switching workspaces requires reopening with workspace-bound services"
             );
         }
-        self.store.adopt_claim(claim, true)?;
+        let executor = self.executor.as_ref();
+        let tools = &self.tools;
+        self.store
+            .adopt_claim_with_read_check(claim, true, |name| {
+                super::scheduling::is_independent_read_tool(executor, tools, name)
+            })?;
         self.selected_session = Some(session.clone());
         self.published_session_sequence = -1;
         Ok(())

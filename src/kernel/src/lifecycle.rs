@@ -164,7 +164,7 @@ pub(crate) fn stopped_by_user(db: &Connection, thread: &ThreadId) -> anyhow::Res
 /// the task, explore or workflow call that launched it, or a `read_agent` or
 /// `wait_agent` of its owner.
 fn collected_by_call(db: &Connection, thread: &ThreadId, role: &str) -> anyhow::Result<bool> {
-    let waited: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM operations o JOIN threads t ON t.parent_run=o.run WHERE t.id=?1 AND o.kind='tool' AND o.state IN ('pending','ready','approval','waiting') AND ((o.name='wait_agent' AND json_extract(o.input,'$.thread_id')=?1) OR (o.name='read_agent' AND json_extract(o.input,'$.agent') IN (t.id,t.name))))", [thread], |r| r.get(0))?;
+    let waited: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM operations o JOIN threads t ON t.parent_run=o.run WHERE t.id=?1 AND o.kind='tool' AND o.state IN ('pending','ready','approval','waiting') AND ((o.name='wait_agent' AND json_extract(o.input,'$.thread_id')=?1) OR (o.name='read_agent' AND (json_extract(o.input,'$.agent') IN (t.id,t.name) OR EXISTS(SELECT 1 FROM json_each(o.input,'$.agents') e WHERE e.value IN (t.id,t.name))))))", [thread], |r| r.get(0))?;
     let launcher = match role {
         "task" | "explore" => "SELECT EXISTS(SELECT 1 FROM agents a JOIN operations o ON o.id=a.operation WHERE a.thread=?1 AND (o.state IN ('pending','ready','approval','preparing','started','waiting') OR EXISTS(SELECT 1 FROM task_groups g WHERE g.operation=o.id AND g.state='running' AND g.job IS NOT NULL)))",
         "workflow" => "SELECT EXISTS(SELECT 1 FROM agents a JOIN workflows w ON w.operation=a.operation WHERE a.thread=?1 AND w.result IS NULL)",
