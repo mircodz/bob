@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use transport::RpcConnection;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,7 +59,6 @@ pub struct LspClient {
 }
 
 struct LspInner {
-    name: String,
     connection: Arc<RpcConnection>,
     diagnostics: Mutex<HashMap<String, FileDiagnostics>>,
     generation: AtomicU64,
@@ -68,6 +67,7 @@ struct LspInner {
     pending_sync: Mutex<PendingSync>,
     encoding: Mutex<PositionEncoding>,
     health: Mutex<Health>,
+    stderr: Mutex<String>,
     code_action_kinds: Mutex<Vec<String>>,
 }
 
@@ -88,10 +88,6 @@ enum SyncWork {
 }
 
 impl LspClient {
-    pub fn name(&self) -> &str {
-        &self.inner.name
-    }
-
     pub fn health(&self) -> Health {
         if self.inner.connection.is_closed() {
             return Health::Failed("connection closed".into());
@@ -110,7 +106,7 @@ impl LspClient {
             .current_dir(&server_root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
 
         let mut child = ManagedProcess::spawn(&mut command).map_err(|e| {
             anyhow::anyhow!(
@@ -127,9 +123,9 @@ impl LspClient {
         let stdout = child
             .take_stdout()
             .ok_or_else(|| anyhow::anyhow!("no stdout"))?;
+        let stderr = child.take_stderr();
 
         let inner = Arc::new(LspInner {
-            name: cfg.name.clone(),
             connection: RpcConnection::new(
                 stdin,
                 Some(child),
@@ -143,9 +139,13 @@ impl LspClient {
             pending_sync: Mutex::new(PendingSync::default()),
             encoding: Mutex::new(PositionEncoding::Utf16),
             health: Mutex::new(Health::Starting),
+            stderr: Mutex::new(String::new()),
             code_action_kinds: Mutex::new(Vec::new()),
         });
 
+        if let Some(stderr) = stderr {
+            spawn_stderr(&inner, stderr);
+        }
         spawn_reader(&inner, stdout);
 
         let client = LspClient { inner };
@@ -176,7 +176,14 @@ impl LspClient {
                 "window": { "workDoneProgress": true }
             }
         });
-        let init_result = client.request("initialize", init).await?;
+        let init_result = client.request("initialize", init).await.map_err(|error| {
+            let detail = client.inner.stderr.lock().unwrap().trim().to_owned();
+            if detail.is_empty() {
+                error
+            } else {
+                anyhow::anyhow!("{error}: {detail}")
+            }
+        })?;
         if let Some(kinds) =
             init_result["capabilities"]["codeActionProvider"]["codeActionKinds"].as_array()
         {
@@ -422,6 +429,29 @@ impl LspClient {
     }
 }
 
+/// Drain server stderr so a chatty server never blocks on a full pipe, while
+/// keeping a bounded prefix for startup/crash diagnostics.
+fn spawn_stderr(inner: &Arc<LspInner>, mut stderr: impl AsyncRead + Send + Unpin + 'static) {
+    let weak = Arc::downgrade(inner);
+    tokio::spawn(async move {
+        let mut buf = [0u8; 1024];
+        while let Ok(n) = stderr.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            if let Some(inner) = weak.upgrade() {
+                let mut text = inner.stderr.lock().unwrap();
+                if text.len() < 1024 {
+                    let keep = (1024 - text.len()).min(n);
+                    text.push_str(&String::from_utf8_lossy(&buf[..keep]));
+                }
+            } else {
+                break;
+            }
+        }
+    });
+}
+
 /// Correlate replies and update diagnostic/progress state without owning the client.
 fn spawn_reader(inner: &Arc<LspInner>, stdout: impl AsyncRead + Send + Unpin + 'static) {
     let weak = Arc::downgrade(inner);
@@ -433,7 +463,13 @@ fn spawn_reader(inner: &Arc<LspInner>, stdout: impl AsyncRead + Send + Unpin + '
                 Err(_) => {
                     if let Some(inner) = weak.upgrade() {
                         inner.connection.disconnect();
-                        *inner.health.lock().unwrap() = Health::Failed("server exited".into());
+                        let detail = inner.stderr.lock().unwrap().trim().to_owned();
+                        let reason = if detail.is_empty() {
+                            "server exited".into()
+                        } else {
+                            format!("server exited: {detail}")
+                        };
+                        *inner.health.lock().unwrap() = Health::Failed(reason);
                     }
                     break;
                 }
@@ -504,12 +540,17 @@ async fn read_frame<R: AsyncRead + Unpin>(reader: &mut BufReader<R>) -> anyhow::
     loop {
         line.clear();
         loop {
-            let mut b = [0u8; 1];
-            let n = reader.read(&mut b).await?;
-            if n == 0 {
+            let buf = reader.fill_buf().await?;
+            if buf.is_empty() {
                 anyhow::bail!("server closed stdout");
             }
-            line.push(b[0]);
+            let take = buf
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(buf.len(), |pos| pos + 1);
+            let capped = take.min(8193usize.saturating_sub(line.len()));
+            line.extend_from_slice(&buf[..capped]);
+            reader.consume(capped);
             anyhow::ensure!(line.len() <= 8192, "LSP header too large");
             if line.ends_with(b"\r\n") {
                 break;
@@ -677,7 +718,6 @@ mod tests {
         let (pipe, server) = tokio::io::duplex(64 * 1024);
         let (reader, writer) = tokio::io::split(pipe);
         let inner = Arc::new(LspInner {
-            name: "fixture".into(),
             connection: RpcConnection::new(writer, None, true, Duration::from_secs(1)),
             diagnostics: Mutex::new(HashMap::new()),
             generation: AtomicU64::new(0),
@@ -686,6 +726,7 @@ mod tests {
             pending_sync: Mutex::new(PendingSync::default()),
             encoding: Mutex::new(PositionEncoding::Utf16),
             health: Mutex::new(Health::Ready),
+            stderr: Mutex::new(String::new()),
             code_action_kinds: Mutex::new(Vec::new()),
         });
         spawn_reader(&inner, reader);

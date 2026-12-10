@@ -43,9 +43,9 @@ pub async fn discover(server: &str, url: &str) -> anyhow::Result<McpOAuthConfig>
         .await
         .map_err(|e| {
             anyhow::anyhow!(
-                "failed to read protected-resource metadata at {}: {}",
+                "failed to read protected-resource metadata at {}: {:#}",
                 prm_url,
-                e
+                anyhow::Error::new(e)
             )
         })?;
     let as_base = prm["authorization_servers"]
@@ -64,9 +64,9 @@ pub async fn discover(server: &str, url: &str) -> anyhow::Result<McpOAuthConfig>
         .await
         .map_err(|e| {
             anyhow::anyhow!(
-                "failed to read authorization-server metadata at {}: {}",
+                "failed to read authorization-server metadata at {}: {:#}",
                 asm_url,
-                e
+                anyhow::Error::new(e)
             )
         })?;
     let authorize_url = asm["authorization_endpoint"]

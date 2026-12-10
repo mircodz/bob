@@ -83,7 +83,7 @@ impl McpClient {
                 json!({
                     "protocolVersion": "2024-11-05",
                     "capabilities": {},
-                    "clientInfo": { "name": "bob", "version": "0.0.1" }
+                    "clientInfo": { "name": "bob", "version": env!("CARGO_PKG_VERSION") }
                 }),
             )
             .await?;

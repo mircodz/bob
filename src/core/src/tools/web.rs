@@ -115,7 +115,12 @@ impl WebClient {
                     .await
             }
         }
-        .map_err(|error| anyhow::anyhow!("web request failed: {}", error.without_url()))?;
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "web request failed: {:#}",
+                anyhow::Error::new(error.without_url())
+            )
+        })?;
         anyhow::ensure!(
             response.status().is_success(),
             "web request returned HTTP {}",
@@ -176,11 +181,12 @@ fn decode_web_response(request: &WebRequest, bytes: &[u8], html: bool) -> WebRes
 /// Reads at most `MAX_WEB_BODY_BYTES`; the flag says whether the page went on past that.
 async fn read_bounded_body(mut response: reqwest::Response) -> anyhow::Result<(Vec<u8>, bool)> {
     let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| anyhow::anyhow!("web response failed: {}", error.without_url()))?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        anyhow::anyhow!(
+            "web response failed: {:#}",
+            anyhow::Error::new(error.without_url())
+        )
+    })? {
         let room = MAX_WEB_BODY_BYTES - bytes.len();
         if chunk.len() > room {
             bytes.extend_from_slice(&chunk[..room]);

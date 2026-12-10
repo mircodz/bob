@@ -503,30 +503,6 @@ impl Provider for OpenAiProvider {
         Ok(rx)
     }
 
-    async fn list_models(&self) -> anyhow::Result<Vec<String>> {
-        let req = self.client.get(format!("{}/models", self.base_url));
-        let res = self.authed(req).await?.send().await?;
-        if !res.status().is_success() {
-            anyhow::bail!(
-                "models {}: {}",
-                res.status(),
-                res.text().await.unwrap_or_default()
-            );
-        }
-        let data: Value = res.json().await?;
-        let mut ids: Vec<String> = data["data"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|m| m["id"].as_str().map(|s| s.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        ids.sort();
-        ids.dedup();
-        Ok(ids)
-    }
-
     async fn list_models_detailed(
         &self,
     ) -> anyhow::Result<Vec<crate::providers::provider::ModelEntry>> {

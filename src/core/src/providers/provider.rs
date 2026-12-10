@@ -104,8 +104,15 @@ pub(crate) async fn send_once(
     let res = req.send().await.with_context(|| label.to_owned())?;
     let status = res.status();
     if !status.is_success() {
+        let request_id = ["x-request-id", "x-github-request-id", "request-id"]
+            .iter()
+            .find_map(|name| res.headers().get(*name)?.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| format!(" (request-id: {value})"))
+            .unwrap_or_default();
         let body = String::from_utf8_lossy(&response_bytes(res).await?).into_owned();
-        anyhow::bail!("{label} {status}: {body}");
+        anyhow::bail!("{label} {status}{request_id}: {body}");
     }
     Ok(res)
 }
@@ -195,13 +202,15 @@ pub fn is_transient_error(message: &str) -> bool {
     ]
     .iter()
     .any(|pattern| m.contains(pattern))
-        || ["400", "401", "403", "404", "405", "422"]
+        || (has_status_code(&m, "400") && !is_bare_gateway_400(&m))
+        || ["401", "403", "404", "405", "422"]
             .iter()
             .any(|code| has_status_code(&m, code))
     {
         return false;
     }
-    m.contains("rate limit")
+    is_bare_gateway_400(&m)
+        || m.contains("rate limit")
         || m.contains("rate_limit")
         || m.contains("server_error")
         || m.contains("internal server error")
@@ -224,6 +233,25 @@ pub fn is_transient_error(message: &str) -> bool {
             && ["reset", "refused", "closed", "error", "aborted"]
                 .iter()
                 .any(|pattern| m.contains(pattern)))
+}
+
+/// Edge proxies occasionally reject a request with a bare-text or HTML `400 Bad Request`
+/// before reaching the upstream model API; structured JSON/API 400s remain fatal.
+fn is_bare_gateway_400(hay: &str) -> bool {
+    if !has_status_code(hay, "400") || hay.contains('{') {
+        return false;
+    }
+    let Some((_, body)) = hay.split_once("400 bad request") else {
+        return false;
+    };
+    let body = body
+        .trim_start()
+        .strip_prefix("(request-id:")
+        .and_then(|rest| rest.split_once(')').map(|(_, after)| after))
+        .unwrap_or(body)
+        .trim_start_matches(':')
+        .trim();
+    body.is_empty() || body == "400 bad request" || body == "bad request" || body.starts_with('<')
 }
 
 /// Match HTTP status context, not token counts or parser column numbers.
@@ -395,6 +423,14 @@ mod tests {
                 }
                 let message = format!("{label} 402 Payment Required: Insufficient Balance");
                 assert!(!is_transient_error(&message), "{message}");
+                let bare_400 = format!("{label} 400 Bad Request: 400 Bad Request\n");
+                assert!(is_transient_error(&bare_400), "{bare_400}");
+                let bare_400_req_id =
+                    format!("{label} 400 Bad Request (request-id: req_123): 400 Bad Request\n");
+                assert!(is_transient_error(&bare_400_req_id), "{bare_400_req_id}");
+                let api_400 =
+                    format!("{label} 400 Bad Request: {{\"error\":{{\"message\":\"bad tool\"}}}}");
+                assert!(!is_transient_error(&api_400), "{api_400}");
             }
         }
 

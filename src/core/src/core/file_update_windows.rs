@@ -71,13 +71,41 @@ pub(super) fn create_private(path: &Path) -> io::Result<File> {
     Ok(unsafe { File::from_raw_handle(handle) })
 }
 
+fn is_transient_access(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(5 | 32))
+}
+
+fn retry_transient<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let mut attempt = 0u8;
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(error) if is_transient_access(&error) && attempt < 20 => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis((attempt as u64).min(15)));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn remove_file_retry(path: &Path) -> io::Result<()> {
+    retry_transient(|| match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    })
+}
+
 pub(super) fn ensure_no_recovery(path: &Path) -> io::Result<()> {
     let marker = sibling(path, ".update-recovery");
-    match std::fs::symlink_metadata(&marker) {
+    retry_transient(|| {
+        match std::fs::symlink_metadata(&marker) {
         Ok(_) => Err(io::Error::other(format!("file update requires recovery: inspect {} before changing {}; preserve all listed files and remove the marker only after restoring the intended file", marker.display(), path.display()))),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     }
+    })
 }
 
 fn recovery_error(path: &Path, error: io::Error) -> io::Error {
@@ -100,10 +128,13 @@ pub(super) fn replace(temporary: &mut TemporaryFile, path: &Path) -> io::Result<
     let from = wide(&temporary.0);
     let to = wide(path);
     if !exists {
-        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        return Ok(());
+        return retry_transient(|| {
+            if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
     }
     let backup = sibling(&temporary.0, ".backup");
     match std::fs::symlink_metadata(&backup) {
@@ -117,7 +148,7 @@ pub(super) fn replace(temporary: &mut TemporaryFile, path: &Path) -> io::Result<
         Err(error) => return Err(error),
     }
     let marker = sibling(path, ".update-recovery");
-    let mut record = create_private(&marker)?;
+    let mut record = retry_transient(|| create_private(&marker))?;
     temporary.1 = true;
     writeln!(
         record,
@@ -131,7 +162,8 @@ pub(super) fn replace(temporary: &mut TemporaryFile, path: &Path) -> io::Result<
     drop(record);
     let backup_name = wide(&backup);
     // No ignore flags: failed ACL/metadata preservation must not publish weaker security.
-    if unsafe {
+    let mut attempt = 0u8;
+    while unsafe {
         ReplaceFileW(
             to.as_ptr(),
             from.as_ptr(),
@@ -142,10 +174,16 @@ pub(super) fn replace(temporary: &mut TemporaryFile, path: &Path) -> io::Result<
         )
     } == 0
     {
-        return Err(recovery_error(path, io::Error::last_os_error()));
+        let error = io::Error::last_os_error();
+        let transient = is_transient_access(&error) && !backup.exists();
+        if !transient || attempt >= 20 {
+            return Err(recovery_error(path, error));
+        }
+        attempt += 1;
+        std::thread::sleep(std::time::Duration::from_millis((attempt as u64).min(15)));
     }
-    std::fs::remove_file(&backup).map_err(|error| recovery_error(path, error))?;
-    std::fs::remove_file(&marker).map_err(|error| recovery_error(path, error))?;
+    remove_file_retry(&backup).map_err(|error| recovery_error(path, error))?;
+    remove_file_retry(&marker).map_err(|error| recovery_error(path, error))?;
     temporary.1 = false;
     Ok(())
 }

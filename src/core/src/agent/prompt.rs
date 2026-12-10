@@ -144,11 +144,12 @@ fn environment_block(cwd: &Path, shell: &CommandShell) -> String {
         )),
     }
     s.push_str(&format!("\n- Today's date: {}", today_iso()));
-    if let Some(git) = git_context(cwd) {
-        s.push_str(&git);
+    let (git_branch, git_status) = git_snapshot(cwd);
+    if let Some(branch) = git_branch {
+        s.push_str(&format!("\n- Git branch: {branch}"));
     }
     s.push_str("\n- The user is running you in a terminal UI; output is rendered as Markdown.");
-    if let Some(status) = git_status_block(cwd) {
+    if let Some(status) = git_status {
         s.push_str("\n\n");
         s.push_str(&status);
     }
@@ -175,43 +176,50 @@ fn git_output(cwd: &Path, args: &[&str]) -> Option<String> {
     }
 }
 
-fn git_status_block(cwd: &Path) -> Option<String> {
-    if git_output(cwd, &["rev-parse", "--is-inside-work-tree"]).as_deref() != Some("true") {
+fn parse_branch_header(header: &str) -> Option<&str> {
+    let rest = header.strip_prefix("## ")?;
+    if rest.starts_with("HEAD (no branch)") {
         return None;
     }
+    let rest = rest
+        .strip_prefix("No commits yet on ")
+        .or_else(|| rest.strip_prefix("Initial commit on "))
+        .unwrap_or(rest);
+    let branch = rest.split("...").next().unwrap_or(rest).trim();
+    (!branch.is_empty()).then_some(branch)
+}
+
+fn git_snapshot(cwd: &Path) -> (Option<String>, Option<String>) {
+    let Some(status) = git_output(cwd, &["status", "--porcelain=v1", "--branch"]) else {
+        return (None, None);
+    };
+    let lines: Vec<&str> = status.lines().collect();
+    let branch = lines
+        .first()
+        .and_then(|line| parse_branch_header(line))
+        .map(str::to_owned)
+        .or_else(|| {
+            git_output(cwd, &["rev-parse", "--short", "HEAD"])
+                .map(|sha| format!("detached at {sha}"))
+        });
     let mut s = String::from("# Git status");
-    match git_output(cwd, &["status", "--porcelain=v1", "--branch"]) {
-        Some(status) => {
-            // Cap the file list so a huge dirty tree can't dominate the prompt.
-            let lines: Vec<&str> = status.lines().collect();
-            let shown: Vec<&str> = lines.iter().take(40).copied().collect();
-            s.push_str("\n```\n");
-            s.push_str(&shown.join("\n"));
-            if lines.len() > shown.len() {
-                s.push_str(&format!(
-                    "\n… and {} more changed paths",
-                    lines.len() - shown.len()
-                ));
-            }
-            s.push_str("\n```");
-        }
-        None => s.push_str("\n(clean working tree)"),
+    // Cap the file list so a huge dirty tree can't dominate the prompt.
+    let shown: Vec<&str> = lines.iter().take(40).copied().collect();
+    s.push_str("\n```\n");
+    s.push_str(&shown.join("\n"));
+    if lines.len() > shown.len() {
+        s.push_str(&format!(
+            "\n… and {} more changed paths",
+            lines.len() - shown.len()
+        ));
     }
+    s.push_str("\n```");
     if let Some(log) = git_output(cwd, &["log", "-5", "--oneline", "--no-decorate"]) {
         s.push_str("\n\nRecent commits:\n```\n");
         s.push_str(&log);
         s.push_str("\n```");
     }
-    Some(s)
-}
-
-fn git_context(cwd: &Path) -> Option<String> {
-    let branch =
-        git_output(cwd, &["symbolic-ref", "--quiet", "--short", "HEAD"]).or_else(|| {
-            git_output(cwd, &["rev-parse", "--short", "HEAD"])
-                .map(|sha| format!("detached at {sha}"))
-        })?;
-    Some(format!("\n- Git branch: {}", branch))
+    (branch, Some(s))
 }
 
 fn today_iso() -> String {

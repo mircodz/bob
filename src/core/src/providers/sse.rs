@@ -45,7 +45,6 @@ where
 }
 
 const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
-const MAX_STREAM_FRAMES: usize = 65_536;
 
 #[derive(Default)]
 struct Decoder {
@@ -56,7 +55,6 @@ struct Decoder {
     started: bool,
     frame_bytes: usize,
     total_bytes: usize,
-    frames: usize,
 }
 
 impl Decoder {
@@ -110,10 +108,6 @@ impl Decoder {
         }
         if line.is_empty() {
             self.frame_bytes = 0;
-            self.frames += 1;
-            if self.frames > MAX_STREAM_FRAMES {
-                anyhow::bail!("provider resource limit exceeded: too many SSE frames");
-            }
             if !self.has_data {
                 return Ok(ControlFlow::Continue(()));
             }
@@ -172,14 +166,6 @@ mod tests {
             .push(b"x", &mut |_| panic!("oversized stream dispatched"))
             .is_err());
         assert!(decoder.line.is_empty());
-
-        let mut decoder = Decoder {
-            frames: MAX_STREAM_FRAMES,
-            ..Default::default()
-        };
-        assert!(decoder
-            .push(b"\n", &mut |_| panic!("excess frame dispatched"))
-            .is_err());
     }
 
     #[test]

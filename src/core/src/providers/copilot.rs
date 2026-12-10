@@ -108,6 +108,7 @@ pub(crate) async fn create_with_options(
             .collect();
         Ok(Arc::new(
             ResponsesProvider::with_auth(model, api_base, source)
+                .with_reasoning_summary(true)
                 .with_stream_timeouts(timeouts)
                 .with_context_window(window)
                 .with_model_catalog(model_catalog),

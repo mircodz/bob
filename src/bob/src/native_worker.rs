@@ -801,7 +801,7 @@ async fn run_owned(
         _ = &mut stop => return Ok(not_started()),
         _ = std::future::ready(()) => {}
     }
-    if kind == ShellKind::Pwsh {
+    if kind == ShellKind::Pwsh && !pwsh_verified(&request.executable, &request.executable_sha256) {
         let mut command = executable.command()?;
         let args = invocation_args(
             Path::new(command.as_std().get_program()),
@@ -841,6 +841,7 @@ async fn run_owned(
             output.status,
             output.stderr.text()
         );
+        mark_pwsh_verified(&request.executable, &request.executable_sha256);
     }
     tokio::select! {
         biased;
@@ -904,6 +905,28 @@ async fn run_owned(
             "shell cleanup failed after startup: {error:#}; effects may be partial or unknown"
         ))
     }))
+}
+
+fn verified_pwsh_cache() -> &'static std::sync::Mutex<std::collections::HashSet<(PathBuf, String)>>
+{
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<(PathBuf, String)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn pwsh_verified(executable: &Path, sha256: &str) -> bool {
+    verified_pwsh_cache()
+        .lock()
+        .unwrap()
+        .contains(&(executable.to_path_buf(), sha256.to_owned()))
+}
+
+fn mark_pwsh_verified(executable: &Path, sha256: &str) {
+    verified_pwsh_cache()
+        .lock()
+        .unwrap()
+        .insert((executable.to_path_buf(), sha256.to_owned()));
 }
 
 fn bind_cwd(command: &mut Command, workspace: &filesystem::Directory) -> Result<()> {

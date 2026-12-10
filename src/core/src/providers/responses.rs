@@ -135,14 +135,6 @@ impl Provider for ResponsesProvider {
             .unwrap_or_else(|| crate::providers::provider::context_window_for(&self.model))
     }
 
-    async fn list_models(&self) -> anyhow::Result<Vec<String>> {
-        Ok(self
-            .model_catalog
-            .iter()
-            .map(|entry| entry.id.clone())
-            .collect())
-    }
-
     async fn list_models_detailed(&self) -> anyhow::Result<Vec<ModelEntry>> {
         Ok(self.model_catalog.clone())
     }
