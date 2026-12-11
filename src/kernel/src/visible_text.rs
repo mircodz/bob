@@ -301,6 +301,7 @@ pub(crate) fn page(
 #[serde(rename_all = "snake_case")]
 enum BlockKind {
     Text,
+    Image,
     ToolUse,
     ToolResult,
     Thinking,

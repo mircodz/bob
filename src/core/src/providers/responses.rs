@@ -108,10 +108,15 @@ impl ResponsesProvider {
     #[cfg(test)]
     async fn request(&self, body: Value) -> anyhow::Result<reqwest::RequestBuilder> {
         let token = self.auth.token().await?;
-        Ok(self.request_with_token(&body, &token))
+        Ok(self.request_with_token(&body, &token, false))
     }
 
-    fn request_with_token(&self, body: &Value, token: &str) -> reqwest::RequestBuilder {
+    fn request_with_token(
+        &self,
+        body: &Value,
+        token: &str,
+        has_vision: bool,
+    ) -> reqwest::RequestBuilder {
         let mut req = self
             .client
             .post(format!("{}/responses", self.base_url))
@@ -120,16 +125,27 @@ impl ResponsesProvider {
             // Required by the codex backend.
             .header("openai-beta", "responses=v1")
             .json(body);
-        for (k, v) in self.auth.extra_headers() {
+        let extra = self.auth.extra_headers();
+        let is_copilot = extra
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("copilot-integration-id"));
+        for (k, v) in extra {
             req = req.header(k, v);
+        }
+        if has_vision && is_copilot {
+            req = req.header("copilot-vision-request", "true");
         }
         req
     }
 
-    async fn send_authed(&self, body: &Value) -> anyhow::Result<reqwest::Response> {
+    async fn send_authed(
+        &self,
+        body: &Value,
+        has_vision: bool,
+    ) -> anyhow::Result<reqwest::Response> {
         let token = self.auth.token().await?;
         match crate::providers::provider::send_once(
-            self.request_with_token(body, &token),
+            self.request_with_token(body, &token, has_vision),
             "responses",
         )
         .await
@@ -143,7 +159,7 @@ impl ResponsesProvider {
             {
                 let fresh = self.auth.token().await?;
                 crate::providers::provider::send_once(
-                    self.request_with_token(body, &fresh),
+                    self.request_with_token(body, &fresh, has_vision),
                     "responses",
                 )
                 .await
@@ -171,13 +187,18 @@ impl Provider for ResponsesProvider {
     }
 
     async fn stream(&self, opts: GenerateOptions) -> anyhow::Result<mpsc::Receiver<StreamEvent>> {
+        let has_vision = opts.messages.iter().any(|m| {
+            m.content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::Image { data, .. } if !data.is_empty()))
+        });
         let body = self.build_body(&opts);
         let provider = self.clone();
         let (tx, rx) = crate::providers::provider::stream_channel();
         tokio::spawn(async move {
             let Some(res) =
                 crate::providers::provider::start_stream(&tx, provider.timeouts.startup, async {
-                    provider.send_authed(&body).await
+                    provider.send_authed(&body, has_vision).await
                 })
                 .await
             else {
@@ -643,6 +664,15 @@ fn to_input_items(m: &Message) -> Vec<Value> {
                     ContentBlock::Text { text } => {
                         parts.push(json!({ "type": "input_text", "text": text }));
                     }
+                    ContentBlock::Image {
+                        media_type, data, ..
+                    } if !data.is_empty() => {
+                        parts.push(json!({
+                            "type": "input_image",
+                            "image_url": format!("data:{media_type};base64,{data}"),
+                        }));
+                    }
+                    ContentBlock::Image { .. } => {}
                     ContentBlock::ToolResult {
                         tool_use_id,
                         content,
@@ -679,6 +709,7 @@ fn to_input_items(m: &Message) -> Vec<Value> {
                     "output": content.model_text(),
                 })),
                 ContentBlock::Text { .. }
+                | ContentBlock::Image { .. }
                 | ContentBlock::ToolUse { .. }
                 | ContentBlock::Thinking { .. }
                 | ContentBlock::RedactedThinking { .. }
@@ -784,7 +815,8 @@ mod tests {
                                 "arguments":"{\"path\":\"a.rs\"}"
                             })],
                             ContentBlock::ReasoningItem { .. } => vec![json!({"id":"r1"})],
-                            ContentBlock::ToolResult { .. }
+                            ContentBlock::Image { .. }
+                            | ContentBlock::ToolResult { .. }
                             | ContentBlock::Thinking { .. }
                             | ContentBlock::RedactedThinking { .. } => vec![],
                         },
@@ -792,6 +824,10 @@ mod tests {
                             ContentBlock::Text { .. } => vec![json!({
                                 "type":"message","role":"user",
                                 "content":[{"type":"input_text","text":"hi"}]
+                            })],
+                            ContentBlock::Image { .. } => vec![json!({
+                                "type":"message","role":"user",
+                                "content":[{"type":"input_image","image_url":"data:image/png;base64,aGVsbG8="}]
                             })],
                             ContentBlock::ToolResult { .. } => vec![json!({
                                 "type":"function_call_output","call_id":"t1","output":"ok"
@@ -806,6 +842,7 @@ mod tests {
                                 "type":"function_call_output","call_id":"t1","output":"ok"
                             })],
                             ContentBlock::Text { .. }
+                            | ContentBlock::Image { .. }
                             | ContentBlock::ToolUse { .. }
                             | ContentBlock::Thinking { .. }
                             | ContentBlock::RedactedThinking { .. }

@@ -241,6 +241,33 @@ pub async fn cancelled(signal: &mut watch::Receiver<bool>) {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageAttachment {
+    pub media_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    pub data_base64: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AttachmentSummary {
+    pub artifact: ArtifactId,
+    pub media_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    pub bytes: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentData {
+    pub artifact: ArtifactId,
+    pub media_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    pub bytes: usize,
+    pub data_base64: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum Command {
@@ -266,6 +293,12 @@ pub enum Command {
         id: CommandId,
         thread: ThreadId,
         text: String,
+    },
+    SubmitWithAttachments {
+        id: CommandId,
+        thread: ThreadId,
+        text: String,
+        attachments: Vec<ImageAttachment>,
     },
     StopThread {
         id: CommandId,
@@ -332,6 +365,12 @@ pub enum Command {
         thread: ThreadId,
         text: String,
     },
+    SteerWithAttachments {
+        id: CommandId,
+        thread: ThreadId,
+        text: String,
+        attachments: Vec<ImageAttachment>,
+    },
     SetPermissions {
         id: CommandId,
         session: SessionId,
@@ -365,6 +404,7 @@ impl Command {
             | Self::StopJob { id, .. }
             | Self::CreateSession { id, .. }
             | Self::Submit { id, .. }
+            | Self::SubmitWithAttachments { id, .. }
             | Self::StopThread { id, .. }
             | Self::Stop { id, .. }
             | Self::Resume { id, .. }
@@ -378,6 +418,7 @@ impl Command {
             | Self::Compact { id, .. }
             | Self::Unwind { id, .. }
             | Self::Steer { id, .. }
+            | Self::SteerWithAttachments { id, .. }
             | Self::SetPermissions { id, .. }
             | Self::AnswerQuestion { id, .. }
             | Self::DecidePlan { id, .. } => id,
@@ -453,6 +494,9 @@ pub struct Entry {
     /// Model reasoning shown above an assistant reply; display-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
+    /// Image attachments linked to a human/steering submission; display-only summaries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentSummary>,
 }
 
 impl Entry {

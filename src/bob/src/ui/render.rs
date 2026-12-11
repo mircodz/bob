@@ -324,6 +324,18 @@ fn model_failure(text: &str) -> Option<(&str, &str)> {
     })
 }
 
+fn is_transient_retry(entry: &Entry) -> bool {
+    match entry.kind {
+        EntryKind::Recovery => model_failure(&entry.text).is_some_and(|(summary, _)| {
+            let (title, next) = summary.split_once(" · ").unwrap_or((summary, ""));
+            title == "Model request interrupted"
+                && next.to_ascii_lowercase().starts_with("retrying")
+        }),
+        EntryKind::Notice => entry.text.to_ascii_lowercase().contains("retrying in "),
+        _ => false,
+    }
+}
+
 /// A few words naming why a provider request failed; the full error stays
 /// available in the inspector.
 pub(super) fn failure_cause(detail: &str) -> String {
@@ -431,6 +443,10 @@ pub(super) enum Spec {
         result: Option<usize>,
     },
     Entry(usize),
+    RetryGroup {
+        entry: usize,
+        count: usize,
+    },
     Error,
 }
 
@@ -547,6 +563,21 @@ pub(super) fn specs(pane: &Pane, root: bool) -> Vec<(Spec, i64)> {
                 }
             }
         }
+        if is_transient_retry(entry) {
+            if let Some((Spec::RetryGroup { entry: prev, count }, _)) = specs.last_mut() {
+                *prev = index;
+                *count += 1;
+                continue;
+            }
+            specs.push((
+                Spec::RetryGroup {
+                    entry: index,
+                    count: 1,
+                },
+                entry.sequence,
+            ));
+            continue;
+        }
         specs.push((Spec::Entry(index), entry.sequence));
     }
     for notice in notices {
@@ -601,6 +632,9 @@ pub(super) fn layout(pane: &Pane, root: bool, spec: &Spec, width: u16) -> Vec<Ro
             width,
         ),
         Spec::Entry(index) => entry_rows(pane, root, &entries[*index], width),
+        Spec::RetryGroup { entry, count } => {
+            entry_rows_with_attempt(pane, root, &entries[*entry], *count, width)
+        }
         Spec::Error => view
             .error
             .as_deref()
@@ -833,6 +867,16 @@ fn tool_rows(pane: &Pane, entry: &Entry, result: Option<&Entry>, width: u16) -> 
 }
 
 fn entry_rows(pane: &Pane, root: bool, entry: &Entry, width: u16) -> Vec<Row> {
+    entry_rows_with_attempt(pane, root, entry, 1, width)
+}
+
+fn entry_rows_with_attempt(
+    pane: &Pane,
+    root: bool,
+    entry: &Entry,
+    attempt: usize,
+    width: u16,
+) -> Vec<Row> {
     let mut rows = Vec::new();
     let agent_failure = agent_failure(entry);
     let long_body = if super::inline::long(entry) {
@@ -974,29 +1018,58 @@ fn entry_rows(pane: &Pane, root: bool, entry: &Entry, width: u16) -> Vec<Row> {
                 width,
             );
             let body_width = width.saturating_sub(BAND_INSET * 2 + 4).max(1) as usize;
-            for (line, source) in safe(&entry.text).split('\n').enumerate() {
-                for (offset, mut content) in
-                    prose_wrap(&Line::styled(source.to_owned(), text()), body_width)
-                {
-                    let marker = if line == 0 && offset == 0 {
-                        "› "
-                    } else {
-                        "  "
-                    };
-                    content
-                        .spans
-                        .insert(0, Span::styled(marker, text().fg(Palette::DIM())));
-                    rows.push(Row {
-                        anchor: Anchor {
-                            identity: AnchorId::Entry(entry.sequence),
-                            line: line + 1,
-                            offset,
-                        },
-                        line: content,
-                        band: true,
-                        hit: HitAction::Entry(entry.sequence),
-                    });
+            let mut next_line = 0usize;
+            if !entry.text.is_empty() {
+                for (line, source) in safe(&entry.text).split('\n').enumerate() {
+                    for (offset, mut content) in
+                        prose_wrap(&Line::styled(source.to_owned(), text()), body_width)
+                    {
+                        let marker = if line == 0 && offset == 0 {
+                            "› "
+                        } else {
+                            "  "
+                        };
+                        content
+                            .spans
+                            .insert(0, Span::styled(marker, text().fg(Palette::DIM())));
+                        rows.push(Row {
+                            anchor: Anchor {
+                                identity: AnchorId::Entry(entry.sequence),
+                                line: line + 1,
+                                offset,
+                            },
+                            line: content,
+                            band: true,
+                            hit: HitAction::Entry(entry.sequence),
+                        });
+                    }
+                    next_line = line + 2;
                 }
+            }
+            let missing_badges: Vec<String> = entry
+                .attachments
+                .iter()
+                .map(|att| format!("[{}]", att.filename.as_deref().unwrap_or("image")))
+                .filter(|badge| !entry.text.contains(badge.as_str()))
+                .collect();
+            if !missing_badges.is_empty() {
+                let marker = if next_line == 0 { "› " } else { "  " };
+                rows.push(Row {
+                    anchor: Anchor {
+                        identity: AnchorId::Entry(entry.sequence),
+                        line: next_line.max(1),
+                        offset: 0,
+                    },
+                    line: Line::from(vec![
+                        Span::styled(marker, text().fg(Palette::DIM())),
+                        Span::styled(
+                            missing_badges.join(" "),
+                            Style::default().fg(Palette::ACCENT()),
+                        ),
+                    ]),
+                    band: true,
+                    hit: HitAction::Entry(entry.sequence),
+                });
             }
             vec![Line::default()]
         }
@@ -1043,6 +1116,12 @@ fn entry_rows(pane: &Pane, root: bool, entry: &Entry, width: u16) -> Vec<Row> {
                         Style::default().fg(state_color(&state)),
                     ));
                 }
+                if attempt > 1 {
+                    spans.push(Span::styled(
+                        format!(" (attempt {attempt})"),
+                        Style::default().fg(Palette::DIM()),
+                    ));
+                }
                 vec![Line::from(spans)]
             }
             None if entry.text.starts_with("Owned agent work requires recovery")
@@ -1069,12 +1148,30 @@ fn entry_rows(pane: &Pane, root: bool, entry: &Entry, width: u16) -> Vec<Row> {
                     ),
                 ])]
             }
-            None => vec![Line::styled(safe(&entry.text), text().fg(Palette::WARN()))],
+            None => vec![Line::styled(
+                if attempt > 1 {
+                    format!("{} (attempt {attempt})", safe(&entry.text))
+                } else {
+                    safe(&entry.text)
+                },
+                text().fg(Palette::WARN()),
+            )],
         },
-        _ => safe(&entry.text)
-            .lines()
-            .map(|line| Line::styled(line.to_owned(), text()))
-            .collect(),
+        _ => {
+            let mut lines: Vec<Line<'static>> = safe(&entry.text)
+                .lines()
+                .map(|line| Line::styled(line.to_owned(), text()))
+                .collect();
+            if attempt > 1 {
+                if let Some(last) = lines.last_mut() {
+                    last.spans.push(Span::styled(
+                        format!(" (attempt {attempt})"),
+                        Style::default().fg(Palette::DIM()),
+                    ));
+                }
+            }
+            lines
+        }
     };
     if entry.is_preview {
         lines.push(Line::styled(

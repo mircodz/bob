@@ -30,6 +30,7 @@ fn entry(sequence: i64, name: &str, state: OperationState, kind: EntryKind) -> E
         is_preview: false,
         visible_text_bytes: None,
         thinking: None,
+        attachments: Vec::new(),
     }
 }
 
@@ -425,4 +426,37 @@ fn collapsed_thinking_only_before_reply_with_thinking_renders_once() {
         .count();
     assert_eq!(thinking_lines, 1, "{shown}");
     assert!(shown.contains("Done!"), "{shown}");
+}
+
+#[test]
+fn consecutive_transient_retry_notices_coalesce_into_one_line() {
+    let mut first = entry(1, "", OperationState::Done, EntryKind::Recovery);
+    first.tool = None;
+    first.text = "Model request interrupted · retrying in 2s\nprovider stream failed: connection reset by peer (os error 54)".into();
+    let mut second = entry(2, "", OperationState::Done, EntryKind::Recovery);
+    second.tool = None;
+    second.text = "Model request interrupted · retrying in 4s\nprovider stream failed: connection reset by peer (os error 54)".into();
+    let mut third = entry(3, "", OperationState::Done, EntryKind::Recovery);
+    third.tool = None;
+    third.text = "Model request interrupted · retrying in 8s\nprovider stream failed: connection reset by peer (os error 54)".into();
+    let mut terminal = entry(4, "", OperationState::Done, EntryKind::Recovery);
+    terminal.tool = None;
+    terminal.text = "Model request failed: provider stream failed: openai stream ended: error decoding response body; no retry attempted".into();
+
+    let shown = screen(&pane(vec![first, second, third, terminal]), true);
+    let retry_lines = shown
+        .lines()
+        .filter(|line| line.contains("Model request interrupted"))
+        .count();
+    assert_eq!(retry_lines, 1, "{shown}");
+    assert!(
+        shown.contains(
+            "• Model request interrupted · connection reset · retrying in 8s (attempt 3)"
+        ),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("• Model request failed · connection dropped mid-response"),
+        "{shown}"
+    );
 }

@@ -242,39 +242,60 @@ export const DiagnoseModal: React.FC<{
 
 export const InspectorModal: React.FC<{
   title: string;
-  text: string;
+  text?: string;
+  imageUrl?: string;
+  imageMeta?: string;
   onClose: () => void;
-}> = ({ title, text, onClose }) => {
+}> = ({ title, text, imageUrl, imageMeta, onClose }) => {
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div
         className="modal-card"
-        style={{ maxWidth: 840, maxHeight: "82vh" }}
+        style={{ maxWidth: imageUrl ? 920 : 840, maxHeight: "86vh" }}
         onClick={(e) => e.stopPropagation()}
       >
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-          <h2 className="modal-title mono" style={{ fontSize: 13.5 }}>
-            {title}
-          </h2>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+            <h2
+              className="modal-title mono"
+              style={{
+                fontSize: 13.5,
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {title}
+            </h2>
+            {imageMeta && (
+              <span className="badge badge-neutral mono">{imageMeta}</span>
+            )}
+          </div>
           <button
             type="button"
             className="btn-ghost"
-            style={{ width: 26, height: 26, padding: 0 }}
+            style={{ width: 26, height: 26, padding: 0, flexShrink: 0 }}
             onClick={onClose}
           >
             <X size={15} />
           </button>
         </div>
-        <div
-          className="tool-body"
-          style={{
-            maxHeight: "66vh",
-            border: "1px solid var(--border)",
-            borderRadius: 6,
-          }}
-        >
-          <pre className="tool-output-pre">{text}</pre>
-        </div>
+        {imageUrl ? (
+          <div className="image-lightbox-wrap">
+            <img src={imageUrl} alt={title} className="image-lightbox-img" />
+          </div>
+        ) : (
+          <div
+            className="tool-body"
+            style={{
+              maxHeight: "66vh",
+              border: "1px solid var(--border)",
+              borderRadius: 6,
+            }}
+          >
+            <pre className="tool-output-pre">{text ?? ""}</pre>
+          </div>
+        )}
       </div>
     </div>
   );

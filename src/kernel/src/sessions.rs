@@ -81,6 +81,9 @@ impl SessionCatalog {
     pub fn artifact(&self, id: ArtifactId, offset: usize, limit: usize) -> anyhow::Result<String> {
         self.store.artifact_page(&id, offset, limit)
     }
+    pub fn attachment(&self, id: ArtifactId) -> anyhow::Result<AttachmentData> {
+        crate::attachments::load_attachment(&self.store.db, &id)
+    }
     pub fn entry_text(
         &self,
         thread: ThreadId,

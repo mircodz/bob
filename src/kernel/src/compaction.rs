@@ -173,6 +173,14 @@ pub(super) fn projection(message: &Message) -> String {
     for block in &message.content {
         match block {
             ContentBlock::Text { text: value } => text.push_str(value),
+            ContentBlock::Image {
+                filename,
+                media_type,
+                ..
+            } => {
+                let name = filename.as_deref().unwrap_or("image");
+                text.push_str(&format!("[Attached image: {name} ({media_type})]"));
+            }
             ContentBlock::ToolUse { id, name, input } => {
                 text.push_str(&format!("Tool call {name} ({id}): {input}"))
             }

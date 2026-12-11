@@ -172,6 +172,27 @@ export interface EntrySubmission {
   sequence: number;
 }
 
+export interface AttachmentSummary {
+  id: string;
+  media_type: string;
+  filename?: string | null;
+  bytes: number;
+}
+
+export interface AttachmentData {
+  id: string;
+  media_type: string;
+  filename?: string | null;
+  bytes: number;
+  data_base64: string;
+}
+
+export interface ImageAttachmentInput {
+  media_type: string;
+  filename?: string | null;
+  data_base64: string;
+}
+
 export interface Entry {
   sequence: number;
   thread: string;
@@ -186,6 +207,7 @@ export interface Entry {
   is_preview: boolean;
   visible_text_bytes?: number | null;
   thinking?: string | null;
+  attachments?: AttachmentSummary[];
 }
 
 export interface Decision {
@@ -411,11 +433,54 @@ export interface LiveAttemptDto {
 }
 
 export interface LiveSnapshotDto {
+  session_id: string;
   instance: string;
   revision: number;
   sequence: number;
   attempts: LiveAttemptDto[];
   error: string | null;
+}
+
+export type SessionTabStatus = "idle" | "working" | "waiting" | "failed";
+
+export interface SessionStatusEventDto {
+  session_id: string;
+  status: SessionTabStatus;
+  waiting_count: number;
+  error: string | null;
+}
+
+export type VoiceEventDto =
+  | { kind: "loading" }
+  | { kind: "listening" }
+  | { kind: "level"; rms: number }
+  | { kind: "transcribing" }
+  | { kind: "text"; text: string }
+  | { kind: "idle" }
+  | { kind: "error"; message: string };
+
+export interface VoiceInstallProgressDto {
+  model: string;
+  phase: "downloading" | "verifying" | "done" | "error";
+  done_bytes: number;
+  total_bytes: number;
+  message: string | null;
+}
+
+export interface VoiceModelDto {
+  name: string;
+  summary: string;
+  bytes: number;
+  installed: boolean;
+}
+
+export interface VoiceStatusDto {
+  supported: boolean;
+  installed_models: string[];
+  available_models: VoiceModelDto[];
+  active_model: string | null;
+  configured_model: string | null;
+  installing_model: string | null;
 }
 
 export interface ReadonlyTickDto {
@@ -457,4 +522,21 @@ export interface Receipt {
   thread: string;
   sequence: number;
   detail: string;
+}
+
+export interface GitFileDto {
+  path: string;
+  status: string;
+  staged: boolean;
+  unstaged: boolean;
+  untracked: boolean;
+}
+
+export interface GitStatusDto {
+  is_repo: boolean;
+  branch: string;
+  ahead: number;
+  behind: number;
+  dirty: number;
+  files: GitFileDto[];
 }

@@ -92,14 +92,21 @@ async fn creation_preparation_is_pure_and_binds_exact_action() {
         ))
         .await
         .is_err());
-    assert!(tools
-        .prepare(root.invocation(
-            &thread,
-            "create_file",
-            json!({"path":"missing/new.txt","content":"no parents"})
-        ))
-        .await
-        .is_err());
+    let nested = prepare(
+        &root,
+        &tools,
+        &thread,
+        "create_file",
+        json!({"path":"missing/nested/new.txt","content":"auto parents"}),
+    )
+    .await;
+    assert!(!root.file("missing").exists());
+    let nested_result = run(&tools, nested).await;
+    assert!(!nested_result.is_error, "{}", nested_result.text);
+    assert_eq!(
+        fs::read_to_string(root.file("missing/nested/new.txt")).unwrap(),
+        "auto parents"
+    );
     assert!(tools
         .prepare(root.invocation(
             &thread,

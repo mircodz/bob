@@ -36,6 +36,7 @@ fn entry(sequence: i64, kind: EntryKind, text: &str) -> Entry {
         is_preview: false,
         visible_text_bytes: None,
         thinking: None,
+        attachments: Vec::new(),
     }
 }
 

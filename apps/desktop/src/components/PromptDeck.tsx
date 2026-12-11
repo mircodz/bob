@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from "react";
 import {
   Check,
-  CheckSquare,
   ChevronDown,
   ChevronRight,
   HelpCircle,
@@ -24,6 +23,7 @@ import type {
 import { Markdown } from "./Markdown";
 
 interface PromptDeckProps {
+  sessionId: string;
   mode: "live" | "read_only" | "connecting";
   decisions: Decision[];
   controls: ControlSnapshot | null;
@@ -31,20 +31,22 @@ interface PromptDeckProps {
   jobs: JobSummary[];
   onRefresh: () => void;
   onError: (message: string) => void;
+  onInspectJob?: (job: JobSummary) => void;
 }
 
 const ApprovalCard: React.FC<{
+  sessionId: string;
   decision: Decision;
   disabled: boolean;
   onDecide: (approve: boolean, grant: PermissionGrant | null) => Promise<void>;
-}> = ({ decision, disabled, onDecide }) => {
+}> = ({ sessionId, decision, disabled, onDecide }) => {
   const [options, setOptions] = useState<ApprovalOptions | null>(null);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     let alive = true;
     api
-      .getApprovalOptions(decision.operation, decision.revision)
+      .getApprovalOptions(decision.operation, decision.revision, sessionId)
       .then((res) => {
         if (alive) setOptions(res);
       })
@@ -54,7 +56,7 @@ const ApprovalCard: React.FC<{
     return () => {
       alive = false;
     };
-  }, [decision.operation, decision.revision]);
+  }, [decision.operation, decision.revision, sessionId]);
 
   const act = async (approve: boolean, grant: PermissionGrant | null) => {
     setBusy(true);
@@ -164,6 +166,7 @@ const ApprovalCard: React.FC<{
 };
 
 export const PromptDeck: React.FC<PromptDeckProps> = ({
+  sessionId,
   mode,
   decisions,
   controls,
@@ -171,12 +174,16 @@ export const PromptDeck: React.FC<PromptDeckProps> = ({
   jobs,
   onRefresh,
   onError,
+  onInspectJob,
 }) => {
   const [customAnswers, setCustomAnswers] = useState<Record<string, string>>({});
   const [planFeedback, setPlanFeedback] = useState<Record<string, string>>({});
 
   const runningShellJobs = jobs.filter(
-    (j) => j.kind === "shell" && (j.state === "running" || j.state === "stopping")
+    (j) =>
+      j.kind === "shell" &&
+      j.background &&
+      (j.state === "running" || j.state === "stopping")
   );
   const questions = controls?.questions ?? [];
   const plans = controls?.plans ?? [];
@@ -206,40 +213,69 @@ export const PromptDeck: React.FC<PromptDeckProps> = ({
     <>
       {runningShellJobs.length > 0 && (
         <div className="shell-jobs-bar">
-          {runningShellJobs.map((job) => (
-            <div key={job.id} className="shell-job-row">
-              <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                <Loader2 size={13} color="var(--accent)" className="spin" />
-                <Terminal size={13} color="var(--text-2)" />
-                <span
-                  style={{
-                    color: "var(--text)",
-                    overflow: "hidden",
-                    textOverflow: "ellipsis",
-                    whiteSpace: "nowrap",
-                  }}
-                >
-                  {job.title}
-                </span>
+          {runningShellJobs.map((job) => {
+            const stopping = job.state === "stopping";
+            return (
+              <div
+                key={job.id}
+                className={`shell-job-row ${onInspectJob ? "clickable" : ""}`}
+                onClick={() => onInspectJob?.(job)}
+                role={onInspectJob ? "button" : undefined}
+                tabIndex={onInspectJob ? 0 : undefined}
+                onKeyDown={(e) => {
+                  if (onInspectJob && (e.key === "Enter" || e.key === " ")) {
+                    e.preventDefault();
+                    onInspectJob(job);
+                  }
+                }}
+                title="Click to inspect background job output"
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                  <Loader2
+                    size={13}
+                    color={stopping ? "var(--amber)" : "var(--accent)"}
+                    className="spin"
+                    style={{ flexShrink: 0 }}
+                  />
+                  <Terminal size={13} color="var(--text-2)" style={{ flexShrink: 0 }} />
+                  <span
+                    style={{
+                      color: "var(--text)",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {job.title}
+                  </span>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                  {stopping && (
+                    <span className="shell-job-stopping">
+                      Stopping…
+                    </span>
+                  )}
+                  {mode === "live" && job.state === "running" && (
+                    <button
+                      type="button"
+                      className="btn-danger"
+                      style={{ height: 24, padding: "0 8px", fontSize: 11.5 }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        api
+                          .stopJob(job.id, sessionId)
+                          .then(onRefresh)
+                          .catch((err) => onError(String(err)));
+                      }}
+                    >
+                      <Square size={10} />
+                      Stop
+                    </button>
+                  )}
+                </div>
               </div>
-              {mode === "live" && job.state === "running" && (
-                <button
-                  type="button"
-                  className="btn-danger"
-                  style={{ height: 24, padding: "0 8px", fontSize: 11.5 }}
-                  onClick={() => {
-                    api
-                      .stopJob(job.id)
-                      .then(onRefresh)
-                      .catch((e) => onError(String(e)));
-                  }}
-                >
-                  <Square size={10} />
-                  Stop
-                </button>
-              )}
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 
@@ -282,18 +318,16 @@ export const PromptDeck: React.FC<PromptDeckProps> = ({
                   className={`todo-item ${item.status}`}
                   title={item.content}
                 >
-                  {item.status === "completed" ? (
-                    <CheckSquare size={13} color="var(--green)" style={{ flexShrink: 0 }} />
-                  ) : item.status === "in_progress" ? (
-                    <Loader2
-                      size={13}
-                      color="var(--accent)"
-                      className="spin"
-                      style={{ flexShrink: 0 }}
-                    />
-                  ) : (
-                    <Square size={13} color="var(--text-3)" style={{ flexShrink: 0 }} />
-                  )}
+                  <span
+                    className={`todo-checkbox ${item.status}`}
+                    aria-hidden="true"
+                  >
+                    {item.status === "completed" ? (
+                      <Check size={10} strokeWidth={3} />
+                    ) : item.status === "in_progress" ? (
+                      <span className="todo-checkbox-dot" />
+                    ) : null}
+                  </span>
                   <span className="todo-item-text">{item.content}</span>
                 </div>
               ))}
@@ -305,11 +339,18 @@ export const PromptDeck: React.FC<PromptDeckProps> = ({
       {decisions.map((decision) => (
         <ApprovalCard
           key={`${decision.operation}:${decision.revision}`}
+          sessionId={sessionId}
           decision={decision}
           disabled={disabled}
           onDecide={async (approve, grant) => {
             try {
-              await api.decideApproval(decision.operation, decision.revision, approve, grant);
+              await api.decideApproval(
+                decision.operation,
+                decision.revision,
+                approve,
+                grant,
+                sessionId
+              );
               onRefresh();
             } catch (e) {
               onError(String(e));
@@ -340,7 +381,7 @@ export const PromptDeck: React.FC<PromptDeckProps> = ({
                   className="btn-secondary"
                   onClick={() => {
                     api
-                      .answerQuestion(q.operation, q.revision, opt)
+                      .answerQuestion(q.operation, q.revision, opt, sessionId)
                       .then(onRefresh)
                       .catch((e) => onError(String(e)));
                   }}
@@ -365,7 +406,8 @@ export const PromptDeck: React.FC<PromptDeckProps> = ({
                     .answerQuestion(
                       q.operation,
                       q.revision,
-                      customAnswers[q.operation].trim()
+                      customAnswers[q.operation].trim(),
+                      sessionId
                     )
                     .then(() => {
                       setCustomAnswers((prev) => ({ ...prev, [q.operation]: "" }));
@@ -384,7 +426,7 @@ export const PromptDeck: React.FC<PromptDeckProps> = ({
                 const text = (customAnswers[q.operation] || "").trim();
                 if (!text) return;
                 api
-                  .answerQuestion(q.operation, q.revision, text)
+                  .answerQuestion(q.operation, q.revision, text, sessionId)
                   .then(() => {
                     setCustomAnswers((prev) => ({ ...prev, [q.operation]: "" }));
                     onRefresh();
@@ -433,7 +475,7 @@ export const PromptDeck: React.FC<PromptDeckProps> = ({
               style={{ height: 34, whiteSpace: "nowrap" }}
               onClick={() => {
                 api
-                  .decidePlan(plan.operation, plan.revision, true, null)
+                  .decidePlan(plan.operation, plan.revision, true, null, sessionId)
                   .then(onRefresh)
                   .catch((e) => onError(String(e)));
               }}
@@ -449,7 +491,7 @@ export const PromptDeck: React.FC<PromptDeckProps> = ({
               onClick={() => {
                 const fb = (planFeedback[plan.operation] || "").trim() || null;
                 api
-                  .decidePlan(plan.operation, plan.revision, false, fb)
+                  .decidePlan(plan.operation, plan.revision, false, fb, sessionId)
                   .then(onRefresh)
                   .catch((e) => onError(String(e)));
               }}

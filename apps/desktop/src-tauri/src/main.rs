@@ -4,14 +4,18 @@ mod bridge;
 mod dto;
 
 use bob_kernel::{
-    ApprovalOptions, Diagnosis, MetadataSnapshot, PermissionGrant, PermissionMode, Receipt, Stats,
-    View,
+    ApprovalOptions, AttachmentData, Diagnosis, MetadataSnapshot, PermissionGrant, PermissionMode,
+    Receipt, Stats, View,
 };
 use bridge::DesktopState;
-use dto::{BootstrapDto, OpenedSessionDto, PreviewSessionDto, SessionListDto};
+use dto::{
+    BootstrapDto, GitStatusDto, ImageAttachmentInput, OpenedSessionDto, PreviewSessionDto,
+    SessionListDto, VoiceStatusDto,
+};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tauri::{AppHandle, Manager, State, WindowEvent};
+use tauri::{AppHandle, Manager, State, WebviewWindow, WindowEvent};
 
 type CmdResult<T> = Result<T, String>;
 
@@ -56,6 +60,11 @@ async fn open_session(
 }
 
 #[tauri::command]
+async fn close_session(state: State<'_, Arc<DesktopState>>, session_id: String) -> CmdResult<()> {
+    state.close_session(session_id).await.map_err(err)
+}
+
+#[tauri::command]
 async fn create_session(
     app: AppHandle,
     state: State<'_, Arc<DesktopState>>,
@@ -72,19 +81,24 @@ async fn create_session(
 #[tauri::command]
 async fn get_view(
     state: State<'_, Arc<DesktopState>>,
+    session_id: Option<String>,
     thread_id: String,
     before: Option<i64>,
     limit: Option<usize>,
 ) -> CmdResult<View> {
-    state.get_view(thread_id, before, limit).await.map_err(err)
+    state
+        .get_view(session_id, thread_id, before, limit)
+        .await
+        .map_err(err)
 }
 
 #[tauri::command]
 async fn get_metadata(
     state: State<'_, Arc<DesktopState>>,
+    session_id: Option<String>,
     thread_id: String,
 ) -> CmdResult<Option<MetadataSnapshot>> {
-    state.get_metadata(thread_id).await.map_err(err)
+    state.get_metadata(session_id, thread_id).await.map_err(err)
 }
 
 #[tauri::command]
@@ -105,13 +119,26 @@ async fn get_tool_output(
 }
 
 #[tauri::command]
+async fn get_attachment(
+    state: State<'_, Arc<DesktopState>>,
+    session_id: Option<String>,
+    attachment_id: String,
+) -> CmdResult<AttachmentData> {
+    state
+        .get_attachment(session_id, attachment_id)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
 async fn get_approval_options(
     state: State<'_, Arc<DesktopState>>,
+    session_id: Option<String>,
     operation_id: String,
     revision: i64,
 ) -> CmdResult<ApprovalOptions> {
     state
-        .get_approval_options(operation_id, revision)
+        .get_approval_options(session_id, operation_id, revision)
         .await
         .map_err(err)
 }
@@ -119,52 +146,101 @@ async fn get_approval_options(
 #[tauri::command]
 async fn submit_message(
     state: State<'_, Arc<DesktopState>>,
+    session_id: Option<String>,
     thread_id: String,
     text: String,
     steer: bool,
+    attachments: Option<Vec<ImageAttachmentInput>>,
 ) -> CmdResult<Receipt> {
     state
-        .submit_message(thread_id, text, steer)
+        .submit_message(session_id, thread_id, text, steer, attachments)
         .await
         .map_err(err)
 }
 
 #[tauri::command]
-async fn stop_thread(state: State<'_, Arc<DesktopState>>, thread_id: String) -> CmdResult<Receipt> {
-    state.stop_thread(thread_id).await.map_err(err)
+async fn stop_thread(
+    state: State<'_, Arc<DesktopState>>,
+    session_id: Option<String>,
+    thread_id: String,
+) -> CmdResult<Receipt> {
+    state.stop_thread(session_id, thread_id).await.map_err(err)
 }
 
 #[tauri::command]
 async fn resume_thread(
     state: State<'_, Arc<DesktopState>>,
+    session_id: Option<String>,
     thread_id: String,
 ) -> CmdResult<Receipt> {
-    state.resume_thread(thread_id).await.map_err(err)
+    state
+        .resume_thread(session_id, thread_id)
+        .await
+        .map_err(err)
 }
 
 #[tauri::command]
 async fn compact_thread(
     state: State<'_, Arc<DesktopState>>,
+    session_id: Option<String>,
     thread_id: String,
 ) -> CmdResult<Receipt> {
-    state.compact_thread(thread_id).await.map_err(err)
+    state
+        .compact_thread(session_id, thread_id)
+        .await
+        .map_err(err)
 }
 
 #[tauri::command]
-async fn stop_job(state: State<'_, Arc<DesktopState>>, job_id: String) -> CmdResult<Receipt> {
-    state.stop_job(job_id).await.map_err(err)
+async fn clear_thread(
+    state: State<'_, Arc<DesktopState>>,
+    session_id: Option<String>,
+    thread_id: String,
+) -> CmdResult<Receipt> {
+    state.clear_thread(session_id, thread_id).await.map_err(err)
+}
+
+#[tauri::command]
+async fn unwind_thread(
+    state: State<'_, Arc<DesktopState>>,
+    session_id: Option<String>,
+    thread_id: String,
+) -> CmdResult<Receipt> {
+    state
+        .unwind_thread(session_id, thread_id)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn get_job_output(
+    state: State<'_, Arc<DesktopState>>,
+    session_id: Option<String>,
+    job_id: String,
+) -> CmdResult<String> {
+    state.get_job_output(session_id, job_id).await.map_err(err)
+}
+
+#[tauri::command]
+async fn stop_job(
+    state: State<'_, Arc<DesktopState>>,
+    session_id: Option<String>,
+    job_id: String,
+) -> CmdResult<Receipt> {
+    state.stop_job(session_id, job_id).await.map_err(err)
 }
 
 #[tauri::command]
 async fn decide_approval(
     state: State<'_, Arc<DesktopState>>,
+    session_id: Option<String>,
     operation_id: String,
     revision: i64,
     approve: bool,
     grant: Option<PermissionGrant>,
 ) -> CmdResult<Receipt> {
     state
-        .decide_approval(operation_id, revision, approve, grant)
+        .decide_approval(session_id, operation_id, revision, approve, grant)
         .await
         .map_err(err)
 }
@@ -172,12 +248,13 @@ async fn decide_approval(
 #[tauri::command]
 async fn answer_question(
     state: State<'_, Arc<DesktopState>>,
+    session_id: Option<String>,
     operation_id: String,
     revision: i64,
     answer: String,
 ) -> CmdResult<Receipt> {
     state
-        .answer_question(operation_id, revision, answer)
+        .answer_question(session_id, operation_id, revision, answer)
         .await
         .map_err(err)
 }
@@ -185,13 +262,14 @@ async fn answer_question(
 #[tauri::command]
 async fn decide_plan(
     state: State<'_, Arc<DesktopState>>,
+    session_id: Option<String>,
     operation_id: String,
     revision: i64,
     approve: bool,
     feedback: Option<String>,
 ) -> CmdResult<Receipt> {
     state
-        .decide_plan(operation_id, revision, approve, feedback)
+        .decide_plan(session_id, operation_id, revision, approve, feedback)
         .await
         .map_err(err)
 }
@@ -199,25 +277,34 @@ async fn decide_plan(
 #[tauri::command]
 async fn set_permission_mode(
     state: State<'_, Arc<DesktopState>>,
+    session_id: Option<String>,
     mode: PermissionMode,
 ) -> CmdResult<Receipt> {
-    state.set_permission_mode(mode).await.map_err(err)
+    state
+        .set_permission_mode(session_id, mode)
+        .await
+        .map_err(err)
 }
 
 #[tauri::command]
-async fn set_yolo(state: State<'_, Arc<DesktopState>>, enabled: bool) -> CmdResult<Receipt> {
-    state.set_yolo(enabled).await.map_err(err)
+async fn set_yolo(
+    state: State<'_, Arc<DesktopState>>,
+    session_id: Option<String>,
+    enabled: bool,
+) -> CmdResult<Receipt> {
+    state.set_yolo(session_id, enabled).await.map_err(err)
 }
 
 #[tauri::command]
 async fn set_model(
     state: State<'_, Arc<DesktopState>>,
+    session_id: Option<String>,
     thread_id: String,
     model: String,
     reasoning: Option<String>,
 ) -> CmdResult<bob_kernel::SessionSnapshot> {
     state
-        .set_model(thread_id, model, reasoning)
+        .set_model(session_id, thread_id, model, reasoning)
         .await
         .map_err(err)
 }
@@ -228,8 +315,154 @@ async fn get_stats(state: State<'_, Arc<DesktopState>>, days: Option<u32>) -> Cm
 }
 
 #[tauri::command]
-async fn get_diagnose(state: State<'_, Arc<DesktopState>>) -> CmdResult<Diagnosis> {
-    state.get_diagnose().await.map_err(err)
+async fn get_diagnose(
+    state: State<'_, Arc<DesktopState>>,
+    session_id: Option<String>,
+) -> CmdResult<Diagnosis> {
+    state.get_diagnose(session_id).await.map_err(err)
+}
+
+#[tauri::command]
+async fn voice_status(
+    state: State<'_, Arc<DesktopState>>,
+    workspace: Option<String>,
+) -> CmdResult<VoiceStatusDto> {
+    state.voice_status(workspace).await.map_err(err)
+}
+
+#[tauri::command]
+async fn voice_start(
+    app: AppHandle,
+    state: State<'_, Arc<DesktopState>>,
+    workspace: Option<String>,
+) -> CmdResult<()> {
+    state.voice_start(&app, workspace).await.map_err(err)
+}
+
+#[tauri::command]
+async fn voice_stop(state: State<'_, Arc<DesktopState>>) -> CmdResult<()> {
+    state.voice_stop().map_err(err)
+}
+
+#[tauri::command]
+async fn voice_cancel(state: State<'_, Arc<DesktopState>>) -> CmdResult<()> {
+    state.voice_cancel().map_err(err)
+}
+
+#[tauri::command]
+async fn voice_set_model(
+    state: State<'_, Arc<DesktopState>>,
+    model: String,
+    workspace: Option<String>,
+) -> CmdResult<VoiceStatusDto> {
+    state.voice_set_model(model, workspace).await.map_err(err)
+}
+
+#[tauri::command]
+async fn voice_install_model(
+    app: AppHandle,
+    state: State<'_, Arc<DesktopState>>,
+    model: String,
+    workspace: Option<String>,
+) -> CmdResult<VoiceStatusDto> {
+    state
+        .voice_install_model(&app, model, workspace)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn send_notification(
+    window: WebviewWindow,
+    title: String,
+    body: String,
+    urgent: Option<bool>,
+) -> CmdResult<()> {
+    let focused = window.is_focused().unwrap_or(false);
+    if !focused && urgent.unwrap_or(false) {
+        let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let script = r#"
+set t to system attribute "BOB_NOTIFY_TITLE"
+set b to system attribute "BOB_NOTIFY_BODY"
+display notification b with title t
+"#;
+        let _ = tokio::process::Command::new("osascript")
+            .args(["-e", script])
+            .env("BOB_NOTIFY_TITLE", &title)
+            .env("BOB_NOTIFY_BODY", &body)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let script = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$n = New-Object System.Windows.Forms.NotifyIcon
+$n.Icon = [System.Drawing.SystemIcons]::Information
+$n.BalloonTipTitle = $env:BOB_NOTIFY_TITLE
+$n.BalloonTipText = $env:BOB_NOTIFY_BODY
+$n.Visible = $true
+$n.ShowBalloonTip(5000)
+Start-Sleep -Milliseconds 5200
+$n.Dispose()
+"#;
+        let _ = tokio::process::Command::new("powershell")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script])
+            .env("BOB_NOTIFY_TITLE", &title)
+            .env("BOB_NOTIFY_BODY", &body)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = tokio::process::Command::new("notify-send")
+            .args(["--app-name=bob", "--", &title, &body])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_git_status(
+    state: State<'_, Arc<DesktopState>>,
+    workspace: String,
+) -> CmdResult<GitStatusDto> {
+    state.get_git_status(workspace).await.map_err(err)
+}
+
+#[tauri::command]
+async fn get_git_diff(
+    state: State<'_, Arc<DesktopState>>,
+    workspace: String,
+    path: Option<String>,
+) -> CmdResult<String> {
+    state.get_git_diff(workspace, path).await.map_err(err)
+}
+
+#[tauri::command]
+async fn list_workspace_files(
+    state: State<'_, Arc<DesktopState>>,
+    workspace: String,
+    query: String,
+) -> CmdResult<Vec<String>> {
+    state
+        .list_workspace_files(workspace, query)
+        .await
+        .map_err(err)
 }
 
 #[tauri::command]
@@ -322,16 +555,20 @@ fn main() {
     let state = Arc::new(DesktopState::new().expect("initialize bob desktop state"));
     let state_for_close = state.clone();
 
+    let closing = Arc::new(AtomicBool::new(false));
     tauri::Builder::default()
         .manage(state)
         .on_window_event(move |window, event| {
-            if let WindowEvent::CloseRequested { .. } = event {
-                let state = state_for_close.clone();
-                let handle = window.app_handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    state.shutdown().await;
-                    handle.exit(0);
-                });
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if !closing.swap(true, Ordering::SeqCst) {
+                    api.prevent_close();
+                    let state = state_for_close.clone();
+                    let handle = window.app_handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        state.shutdown().await;
+                        handle.exit(0);
+                    });
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -339,16 +576,21 @@ fn main() {
             list_sessions,
             preview_session,
             open_session,
+            close_session,
             create_session,
             get_view,
             get_metadata,
             get_entry_text,
             get_tool_output,
+            get_attachment,
             get_approval_options,
             submit_message,
             stop_thread,
             resume_thread,
             compact_thread,
+            clear_thread,
+            unwind_thread,
+            get_job_output,
             stop_job,
             decide_approval,
             answer_question,
@@ -358,7 +600,17 @@ fn main() {
             set_model,
             get_stats,
             get_diagnose,
+            get_git_status,
+            get_git_diff,
+            list_workspace_files,
             pick_folder,
+            voice_status,
+            voice_start,
+            voice_stop,
+            voice_cancel,
+            voice_set_model,
+            voice_install_model,
+            send_notification,
         ])
         .run(tauri::generate_context!())
         .expect("error while running bob desktop");

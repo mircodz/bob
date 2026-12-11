@@ -66,7 +66,9 @@ pub(crate) fn validated(completion: &Completion) -> Option<String> {
             ContentBlock::Thinking { .. }
             | ContentBlock::RedactedThinking { .. }
             | ContentBlock::ReasoningItem { .. } => continue,
-            ContentBlock::ToolUse { .. } | ContentBlock::ToolResult { .. } => return None,
+            ContentBlock::Image { .. }
+            | ContentBlock::ToolUse { .. }
+            | ContentBlock::ToolResult { .. } => return None,
         };
         if text.len().saturating_add(part.len()) > OUTPUT_BYTES {
             return None;
@@ -95,7 +97,7 @@ pub(crate) fn validated(completion: &Completion) -> Option<String> {
 
 pub(crate) fn has_schema(db: &Connection) -> anyhow::Result<bool> {
     let schema: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    Ok(schema == crate::store::SCHEMA)
+    Ok(schema >= 9)
 }
 
 pub(crate) fn effective(
@@ -133,10 +135,15 @@ pub(crate) fn command(
                 params![session, thread],
             )?;
         }
-        Command::Submit { text, .. } => {
+        Command::Submit { text, .. } | Command::SubmitWithAttachments { text, .. } => {
+            let title_source = if text.trim().is_empty() {
+                "Image prompt"
+            } else {
+                text.as_str()
+            };
             db.execute(
                 "UPDATE session_titles SET title=?2,state=CASE WHEN state='eligible' AND ?3 THEN 'queued' ELSE 'fallback' END,input=CASE WHEN state='eligible' AND ?3 THEN ?4 ELSE '' END,model=(SELECT json_extract(profile,'$.model') FROM threads WHERE id=?5),epoch=(SELECT epoch FROM contexts WHERE thread=?5),profile_revision=(SELECT profile_revision FROM threads WHERE id=?5) WHERE session=?1 AND thread=?5 AND state IN ('eligible','disabled')",
-                params![session, fallback(text), enabled, prefix(text, INPUT_BYTES), thread],
+                params![session, fallback(title_source), enabled, prefix(title_source, INPUT_BYTES), thread],
             )?;
         }
         Command::Stop { .. }

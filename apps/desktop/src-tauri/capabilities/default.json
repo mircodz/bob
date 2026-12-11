@@ -4,6 +4,7 @@
   "description": "Capability for the main bob desktop window",
   "windows": ["main"],
   "permissions": [
-    "core:default"
+    "core:default",
+    "core:window:allow-start-dragging"
   ]
 }

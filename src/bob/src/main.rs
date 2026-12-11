@@ -4,7 +4,7 @@ mod cli;
 mod crash;
 mod ui;
 #[cfg(any(target_os = "macos", windows))]
-mod voice;
+use bob::voice;
 
 use cli::Args;
 

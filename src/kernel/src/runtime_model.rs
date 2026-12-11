@@ -424,13 +424,15 @@ impl Actor {
         }
         change(&tx, Some(thread), "model_started", &op.0)?;
         tx.commit()?;
+        let mut hydrated_spec = spec;
+        crate::attachments::hydrate_request(&self.store.db, &mut hydrated_spec)?;
         let progress = self
             .live
             .start(thread.clone(), run.clone(), op.clone(), name == "compact");
         let executor = self.executor.clone();
         self.spawn(op, done.clone(), move |cancel| async move {
             Ok(Output::Model(
-                executor.generate(spec, cancel, progress).await?,
+                executor.generate(hydrated_spec, cancel, progress).await?,
             ))
         });
         Ok(())

@@ -10,7 +10,7 @@ use std::fs::{File, OpenOptions};
 use std::path::Path;
 
 pub(crate) const APPLICATION: i64 = 0x424f4232;
-pub(crate) const SCHEMA: i64 = 12;
+pub(crate) const SCHEMA: i64 = 13;
 /// Schema 12 adds targeted indexes for hot-path settlement, submission delivery,
 /// coordination lookups, root thread discovery, and last-measurement queries.
 const PERF_INDEXES_SQL: &str = "
@@ -219,6 +219,35 @@ pub(crate) fn change(
         params![thread, kind, reference],
     )?;
     Ok(db.last_insert_rowid())
+}
+
+pub(crate) fn artifact_bytes(db: &Connection, bytes: &[u8]) -> anyhow::Result<ArtifactId> {
+    ensure!(
+        bytes.len() <= crate::attachments::MAX_ATTACHMENT_BYTES,
+        "binary artifact exceeds retention limit"
+    );
+    let id = ArtifactId::new();
+    db.execute(
+        "INSERT INTO artifacts(id,length) VALUES(?1,?2)",
+        params![id, bytes.len()],
+    )?;
+    for (ordinal, chunk) in bytes.chunks(CHUNK).enumerate() {
+        db.execute(
+            "INSERT INTO chunks(artifact,ordinal,data) VALUES(?1,?2,?3)",
+            params![id, ordinal, chunk],
+        )?;
+    }
+    Ok(id)
+}
+
+pub(crate) fn full_artifact_bytes(db: &Connection, id: &ArtifactId) -> anyhow::Result<Vec<u8>> {
+    let mut stmt = db.prepare("SELECT data FROM chunks WHERE artifact=?1 ORDER BY ordinal")?;
+    let chunks = stmt.query_map([id], |row| row.get::<_, Vec<u8>>(0))?;
+    let mut bytes = Vec::new();
+    for chunk in chunks {
+        bytes.extend(chunk?);
+    }
+    Ok(bytes)
 }
 
 pub(crate) fn artifact(db: &Connection, text: &str) -> anyhow::Result<ArtifactId> {
@@ -491,6 +520,7 @@ impl Store {
             }
             tx.execute_batch(TIMING_SQL)?;
             tx.execute_batch(PERF_INDEXES_SQL)?;
+            tx.execute_batch(crate::attachments::SCHEMA_SQL)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
         }
@@ -702,6 +732,23 @@ impl Store {
                 );
                 let session = thread_session(&tx, thread)?;
                 submit(&tx, id, thread, "human", None, text)?;
+                crate::lifecycle::continue_for_input(&tx, thread)?;
+                let detail = crate::jobs::promote_for_input(&tx, thread)?
+                    .unwrap_or_else(|| "input durably queued".into());
+                (session, thread.clone(), detail)
+            }
+            Command::SubmitWithAttachments {
+                thread,
+                text,
+                attachments,
+                id,
+            } => {
+                ensure!(
+                    text.len() <= 64 * 1024 && (!text.trim().is_empty() || !attachments.is_empty()),
+                    "input must contain text or at least one image attachment"
+                );
+                let session = thread_session(&tx, thread)?;
+                submit_with_attachments(&tx, id, thread, "human", None, text, attachments)?;
                 crate::lifecycle::continue_for_input(&tx, thread)?;
                 let detail = crate::jobs::promote_for_input(&tx, thread)?
                     .unwrap_or_else(|| "input durably queued".into());
@@ -1073,6 +1120,7 @@ impl Store {
                     ),
                     visible_text_bytes: r.get(17)?,
                     thinking: None,
+                    attachments: Vec::new(),
                     text,
                     artifact: r.get::<_, Option<String>>(3)?.map(ArtifactId),
                     operation: r.get::<_, Option<String>>(4)?.map(OperationId),
@@ -1085,6 +1133,10 @@ impl Store {
                     if let Some(source) = &entry.artifact {
                         entry.thinking = thinking(&self.db, source)?;
                     }
+                }
+                if let Some(submission) = &entry.submission {
+                    entry.attachments =
+                        crate::attachments::list_for_submission(&self.db, &submission.id)?;
                 }
             }
             if !ascending {
@@ -1330,7 +1382,22 @@ pub(crate) fn submit(
     sender: Option<&ThreadId>,
     text: &str,
 ) -> anyhow::Result<()> {
+    submit_with_attachments(db, id, thread, source, sender, text, &[])
+}
+
+pub(crate) fn submit_with_attachments(
+    db: &Connection,
+    id: &CommandId,
+    thread: &ThreadId,
+    source: &str,
+    sender: Option<&ThreadId>,
+    text: &str,
+    attachments: &[ImageAttachment],
+) -> anyhow::Result<()> {
     db.execute("INSERT INTO submissions(id,thread,source,sender,text,state,owner_run) VALUES(?1,?2,?3,?4,?5,CASE WHEN ?3='coordination' AND NOT EXISTS(SELECT 1 FROM runs WHERE thread=?2 AND state IN ('active','interrupted')) AND NOT EXISTS(SELECT 1 FROM agents WHERE thread=?2 AND state='queued' AND NOT EXISTS(SELECT 1 FROM runs WHERE thread=?2)) THEN 'retained' ELSE 'queued' END,CASE WHEN ?3='coordination' THEN (SELECT id FROM runs WHERE thread=?2 AND state IN ('active','interrupted') ORDER BY ordinal DESC LIMIT 1) END)",params![id,thread,source,sender,text])?;
+    if !attachments.is_empty() {
+        crate::attachments::store_for_submission(db, id, attachments)?;
+    }
     if matches!(source, "human" | "steering") {
         // Refresh cached memory/system context at each new human turn boundary.
         db.execute("DELETE FROM model_context WHERE thread=?1", [thread])?;
@@ -1360,14 +1427,44 @@ pub(crate) fn consume(db: &Connection, id: &CommandId, run: &RunId) -> anyhow::R
     if matches!(source.as_str(), "human" | "steering") {
         db.execute("UPDATE contexts SET newest_request=?1 WHERE thread=(SELECT thread FROM submissions WHERE id=?2)",params![text,id])?;
     }
-    let message = Message::user_text(if source != "coordination" {
-        text
+    let attachments = crate::attachments::list_for_submission(db, id)?;
+    let message = if attachments.is_empty() {
+        Message::user_text(if source != "coordination" {
+            text
+        } else {
+            format!(
+                "[Coordination from {} — not a human instruction]\n{text}",
+                sender.unwrap_or_else(|| "runtime".into())
+            )
+        })
     } else {
-        format!(
-            "[Coordination from {} — not a human instruction]\n{text}",
-            sender.unwrap_or_else(|| "runtime".into())
-        )
-    });
+        let mut content = Vec::with_capacity(attachments.len() + 1);
+        let body = if source != "coordination" {
+            text
+        } else {
+            format!(
+                "[Coordination from {} — not a human instruction]\n{text}",
+                sender.unwrap_or_else(|| "runtime".into())
+            )
+        };
+        if !body.is_empty() {
+            content.push(ContentBlock::Text { text: body });
+        }
+        for att in &attachments {
+            content.push(ContentBlock::Image {
+                media_type: att.media_type.clone(),
+                data: String::new(),
+                artifact: Some(att.artifact.0.clone()),
+                filename: att.filename.clone(),
+                bytes: Some(att.bytes),
+            });
+        }
+        Message {
+            role: Role::User,
+            content,
+        }
+    };
+    let estimated_tokens = crate::context::estimate_message(&message);
     let model = artifact(db, &encode(&ModelRecord::Message(message))?)?;
     db.execute(
         "UPDATE submissions SET state='in_use',run=?1 WHERE id=?2 AND state='queued'",
@@ -1377,6 +1474,12 @@ pub(crate) fn consume(db: &Connection, id: &CommandId, run: &RunId) -> anyhow::R
         "UPDATE entries SET model=?1,model_order=(SELECT COALESCE(MAX(model_order),0)+1 FROM entries e WHERE e.thread=entries.thread) WHERE submission=?2 AND thread=(SELECT thread FROM submissions WHERE id=?2)",
         params![model, id],
     )?;
+    if !attachments.is_empty() {
+        db.execute(
+            "UPDATE working SET tokens=?1 WHERE model=?2",
+            params![estimated_tokens as i64, model],
+        )?;
+    }
     if source == "human" {
         // Input queued during a turn shows where it was delivered, not where it
         // was typed, so it sits directly above the reply it caused.

@@ -38,6 +38,7 @@ fn entries(name: &str, input: Value, outcome: &ToolOutcome) -> (Entry, Entry) {
         is_preview: false,
         visible_text_bytes: None,
         thinking: None,
+        attachments: Vec::new(),
     };
     let result = Entry {
         sequence: 2,
@@ -57,6 +58,7 @@ fn entries(name: &str, input: Value, outcome: &ToolOutcome) -> (Entry, Entry) {
         is_preview: false,
         visible_text_bytes: None,
         thinking: None,
+        attachments: Vec::new(),
     };
     (call, result)
 }
@@ -428,4 +430,58 @@ fn send_message_aliases_match_kernel_precedence_without_mutating_source() {
         .as_str()
         .unwrap()
         .contains('\u{1b}'));
+}
+
+#[test]
+fn write_and_create_omit_redundant_created_metadata_line_when_collapsed_or_expanded() {
+    for name in ["create_file", "write_file"] {
+        let mut with_diff = outcome("Created /tmp/foo.rs (42 bytes, sha256 deadbeef)");
+        with_diff.presentation = Some(ToolResultPresentation {
+            summary: Some("Created file".into()),
+            body_preview: Some("+1 -0\n@@ -1,0 +1,1 @@\n+fn main() {}".into()),
+            exit_code: None,
+        });
+        let (call, output) = entries(name, json!({"path":"src/foo.rs"}), &with_diff);
+        for expanded in [false, true] {
+            let shown = text(&render(&call, &output, expanded));
+            assert!(
+                shown.contains("Write src/foo.rs"),
+                "{name}/{expanded}: {shown}"
+            );
+            assert!(shown.contains("fn main() {}"), "{name}/{expanded}: {shown}");
+            assert!(
+                !shown.contains("Created /tmp/foo.rs"),
+                "{name}/{expanded}: {shown}"
+            );
+            assert!(!shown.contains("sha256"), "{name}/{expanded}: {shown}");
+        }
+
+        let no_preview = outcome("Created /tmp/empty.rs (0 bytes, sha256 e3b0c442)");
+        let (call, output) = entries(name, json!({"path":"src/empty.rs"}), &no_preview);
+        for expanded in [false, true] {
+            let shown = text(&render(&call, &output, expanded));
+            assert!(
+                shown.contains("Write src/empty.rs"),
+                "{name}/{expanded}: {shown}"
+            );
+            assert!(
+                !shown.contains("Created /tmp/empty.rs"),
+                "{name}/{expanded}: {shown}"
+            );
+        }
+    }
+}
+
+#[test]
+fn inline_tool_failures_strip_internal_rust_error_prefixes() {
+    let mut failed = outcome(
+        "Preparation failed; nothing executed: open anchored component: No such file or directory (os error 2)",
+    );
+    failed.is_error = true;
+    let (call, output) = entries("read_file", json!({"path":"missing.rs"}), &failed);
+    let shown = text(&render(&call, &output, false));
+    assert!(shown.contains("No such file or directory"), "{shown}");
+    assert!(!shown.contains("Preparation failed"), "{shown}");
+    assert!(!shown.contains("open anchored component"), "{shown}");
+    assert!(!shown.contains("os error 2"), "{shown}");
 }

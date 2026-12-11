@@ -459,6 +459,7 @@ mod tests {
             is_preview: true,
             visible_text_bytes: None,
             thinking: None,
+            attachments: Vec::new(),
         }
     }
 

@@ -554,6 +554,17 @@ fn to_api_message(m: &Message) -> Value {
 fn block_to_wire(b: &ContentBlock) -> BlockWire {
     match b {
         ContentBlock::Text { text } => BlockWire::Emit(json!({ "type": "text", "text": text })),
+        ContentBlock::Image {
+            media_type, data, ..
+        } if !data.is_empty() => BlockWire::Emit(json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": media_type,
+                "data": data,
+            }
+        })),
+        ContentBlock::Image { .. } => BlockWire::Skip,
         ContentBlock::ToolUse { id, name, input } => {
             BlockWire::Emit(json!({ "type": "tool_use", "id": id, "name": name, "input": input }))
         }
@@ -709,6 +720,10 @@ mod tests {
             for block in all_content_blocks() {
                 let expected = match &block {
                     ContentBlock::Text { .. } => Some(json!({"type":"text","text":"hi"})),
+                    ContentBlock::Image { .. } => Some(json!({
+                        "type":"image",
+                        "source":{"type":"base64","media_type":"image/png","data":"aGVsbG8="}
+                    })),
                     ContentBlock::ToolUse { .. } => Some(json!({
                         "type":"tool_use","id":"t1","name":"read_file","input":{"path":"a.rs"}
                     })),

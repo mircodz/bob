@@ -11,14 +11,15 @@ import {
   ChevronDown,
   ChevronRight,
   FileDiff,
+  Image as ImageIcon,
   Loader2,
   Sparkles,
 } from "lucide-react";
 import { api } from "../api/tauri";
-import type { Entry, LiveAttemptDto } from "../types/bob";
+import type { AttachmentSummary, Entry, LiveAttemptDto } from "../types/bob";
 import {
   COLLAPSIBLE_WORK_TOOLS,
-  formatDuration,
+  formatBytes,
   formatRecoveryNotice,
   isEntryVisible,
   isFullContrastNotice,
@@ -29,15 +30,32 @@ import {
 import { Markdown } from "./Markdown";
 import { ToolCard } from "./ToolCard";
 
+// Bounded in-memory data-URL cache for historical image thumbnails
+const attachmentDataCache = new Map<string, string>();
+const MAX_ATTACHMENT_CACHE = 64;
+
+function cacheAttachmentUrl(id: string, url: string) {
+  attachmentDataCache.delete(id);
+  attachmentDataCache.set(id, url);
+  if (attachmentDataCache.size > MAX_ATTACHMENT_CACHE) {
+    const oldest = attachmentDataCache.keys().next().value;
+    if (oldest) attachmentDataCache.delete(oldest);
+  }
+}
+
 interface TranscriptViewProps {
+  sessionId: string;
   entries: Entry[];
   isRootThread: boolean;
   threadId: string;
   liveAttempt: LiveAttemptDto | null;
+  isBusy: boolean;
+  isStopping: boolean;
   hasMoreBefore: boolean;
   loadingMore: boolean;
   onLoadMore: () => void;
   onInspect: (title: string, text: string) => void;
+  onInspectImage?: (title: string, imageUrl: string, meta?: string) => void;
 }
 
 type DisplayItem =
@@ -311,10 +329,75 @@ const AssistantEntryRow: React.FC<{
 });
 AssistantEntryRow.displayName = "AssistantEntryRow";
 
+const EntryAttachmentThumb: React.FC<{
+  attachment: AttachmentSummary;
+  sessionId: string;
+  onInspectImage?: (title: string, imageUrl: string, meta?: string) => void;
+}> = React.memo(({ attachment, sessionId, onInspectImage }) => {
+  const [url, setUrl] = useState<string | null>(
+    () => attachmentDataCache.get(attachment.id) ?? null
+  );
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    if (url || failed) return;
+    let alive = true;
+    api
+      .getAttachment(attachment.id, sessionId)
+      .then((data) => {
+        if (!alive) return;
+        const dataUrl = `data:${data.media_type};base64,${data.data_base64}`;
+        cacheAttachmentUrl(attachment.id, dataUrl);
+        setUrl(dataUrl);
+      })
+      .catch(() => {
+        if (alive) setFailed(true);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [attachment.id, failed, sessionId, url]);
+
+  const title = attachment.filename || "image";
+  const meta = `${attachment.media_type.replace(/^image\//, "").toUpperCase()} · ${formatBytes(attachment.bytes)}`;
+
+  if (failed) {
+    return (
+      <span className="attachment-fallback-pill mono" title={`${title} (${meta})`}>
+        <ImageIcon size={11} />
+        <span>{title}</span>
+      </span>
+    );
+  }
+
+  if (!url) {
+    return (
+      <div className="attachment-thumb-placeholder" title={title}>
+        <Loader2 size={13} className="spin" color="var(--text-3)" />
+      </div>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      className="attachment-thumb-btn"
+      title={`${title} (${meta}) — click to zoom`}
+      onClick={() => onInspectImage?.(title, url, meta)}
+    >
+      <img src={url} alt={title} className="attachment-thumb-img" />
+      <span className="attachment-thumb-label">{title}</span>
+    </button>
+  );
+});
+EntryAttachmentThumb.displayName = "EntryAttachmentThumb";
+
 const HumanEntryRow: React.FC<{
   entry: Entry;
+  sessionId: string;
   threadId: string;
-}> = React.memo(({ entry, threadId }) => {
+  onInspectImage?: (title: string, imageUrl: string, meta?: string) => void;
+}> = React.memo(({ entry, sessionId, threadId, onInspectImage }) => {
   const [fullText, setFullText] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
@@ -324,6 +407,7 @@ const HumanEntryRow: React.FC<{
     ? `Parent${entry.sender?.name ? ` · ${entry.sender.name}` : ""}`
     : entry.sender?.name || "";
   const isPending = entry.submission?.state === "pending";
+  const attachments = entry.attachments ?? [];
 
   return (
     <div className={`msg-human-row ${isGuidance ? "guidance" : ""}`}>
@@ -338,7 +422,19 @@ const HumanEntryRow: React.FC<{
             )}
           </div>
         )}
-        <div className="msg-human-body">{body}</div>
+        {attachments.length > 0 && (
+          <div className="entry-attachments-row">
+            {attachments.map((att) => (
+              <EntryAttachmentThumb
+                key={att.id}
+                attachment={att}
+                sessionId={sessionId}
+                onInspectImage={onInspectImage}
+              />
+            ))}
+          </div>
+        )}
+        {body.trim().length > 0 && <div className="msg-human-body">{body}</div>}
         {entry.is_preview && fullText === null && (
           <button
             type="button"
@@ -364,14 +460,18 @@ const HumanEntryRow: React.FC<{
 HumanEntryRow.displayName = "HumanEntryRow";
 
 export const TranscriptView: React.FC<TranscriptViewProps> = ({
+  sessionId,
   entries,
   isRootThread,
   threadId,
   liveAttempt,
+  isBusy,
+  isStopping,
   hasMoreBefore,
   loadingMore,
   onLoadMore,
   onInspect,
+  onInspectImage,
 }) => {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [stickToBottom, setStickToBottom] = useState(true);
@@ -386,7 +486,73 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
   const prevFirstSeqRef = useRef<number | undefined>(entries[0]?.sequence);
 
   const items = useMemo<DisplayItem[]>(() => {
-    const visible = entries.filter((e) => isEntryVisible(e, isRootThread));
+    // 1. Deduplicate queued/steered submissions by submission.id (matching TUI history.rs):
+    //    when a queued submission is consumed, keep only its latest delivery entry and
+    //    drop recalled/cancelled submissions.
+    const latestSubmissionSeq = new Map<string, number>();
+    for (const e of entries) {
+      if (e.submission) {
+        const prev = latestSubmissionSeq.get(e.submission.id);
+        if (prev === undefined || e.sequence > prev) {
+          latestSubmissionSeq.set(e.submission.id, e.sequence);
+        }
+      }
+    }
+
+    const filtered = entries.filter((e) => {
+      if (!isEntryVisible(e, isRootThread)) return false;
+      if (e.submission) {
+        if (latestSubmissionSeq.get(e.submission.id) !== e.sequence) return false;
+        if (e.submission.state === "recalled" || e.submission.state === "cancelled") {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    // 2. Merge paired tool_call + tool_result/tool_error entries by tool.id (matching TUI
+    //    render.rs `seen.insert(&tool.id)`) so every tool renders and counts exactly once.
+    const mergedToolById = new Map<string, Entry>();
+    for (const e of filtered) {
+      if (!e.tool) continue;
+      const existing = mergedToolById.get(e.tool.id);
+      if (!existing) {
+        mergedToolById.set(e.tool.id, e);
+      } else {
+        const prefersIncoming =
+          e.kind === "tool_result" ||
+          e.kind === "tool_error" ||
+          existing.kind === "tool_call";
+        if (prefersIncoming) {
+          const prevInput = existing.tool?.input_preview ?? {};
+          const nextInput = e.tool.input_preview ?? {};
+          const mergedInput =
+            Object.keys(nextInput).length > 0 ? nextInput : prevInput;
+          mergedToolById.set(e.tool.id, {
+            ...e,
+            sequence: existing.sequence,
+            tool: {
+              ...existing.tool,
+              ...e.tool,
+              input_preview: mergedInput,
+            },
+          });
+        }
+      }
+    }
+
+    const visible: Entry[] = [];
+    const seenToolIds = new Set<string>();
+    for (const e of filtered) {
+      if (e.tool) {
+        if (seenToolIds.has(e.tool.id)) continue;
+        seenToolIds.add(e.tool.id);
+        visible.push(mergedToolById.get(e.tool.id) ?? e);
+      } else {
+        visible.push(e);
+      }
+    }
+
     const out: DisplayItem[] = [];
     let pendingReads: Entry[] = [];
     let turnEntries: Entry[] = [];
@@ -502,7 +668,7 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
       const el = scrollRef.current;
       if (el) el.scrollTop = el.scrollHeight;
     }
-  }, [items.length, liveAttempt?.text, liveAttempt?.activity, stickToBottom]);
+  }, [items.length, liveAttempt?.text, isBusy, stickToBottom]);
 
   useEffect(() => {
     prependAnchorRef.current = null;
@@ -578,7 +744,9 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
                 <HumanEntryRow
                   key={entry.sequence}
                   entry={entry}
+                  sessionId={sessionId}
                   threadId={threadId}
+                  onInspectImage={onInspectImage}
                 />
               );
             }
@@ -633,51 +801,51 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
             );
           })}
 
-          {liveAttempt && (
-            <div className="live-stream-card">
-              <div className="live-stream-head">
-                <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
-                  <Loader2 size={13} color="var(--accent)" className="spin" />
-                  <span style={{ fontWeight: 560, color: "var(--text)" }}>
-                    {liveAttempt.stopping
-                      ? "Stopping…"
-                      : liveAttempt.compacting
-                        ? "Compacting context…"
-                        : liveAttempt.activity === "thinking"
-                          ? "Thinking"
-                          : liveAttempt.activity === "tool_call"
-                            ? "Preparing tool calls…"
-                            : liveAttempt.activity === "answering"
-                              ? "Responding"
-                              : "Waiting for model…"}
-                  </span>
-                </div>
-                <span className="mono" style={{ fontSize: 11.5, color: "var(--text-3)" }}>
-                  {formatDuration(liveAttempt.elapsed_ms)}
-                </span>
+          {liveAttempt &&
+            (liveAttempt.reasoning.length > 0 ||
+              Boolean(liveAttempt.text) ||
+              Boolean(liveAttempt.error)) && (
+              <div className="live-stream-body">
+                {liveAttempt.reasoning.length > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      className="thinking-toggle"
+                      onClick={() => setLiveThinkingOpen((v) => !v)}
+                    >
+                      Thinking
+                    </button>
+                    {liveThinkingOpen && (
+                      <div className="thinking-body">
+                        {liveAttempt.reasoning.map((r) => r.text).join("\n\n")}
+                      </div>
+                    )}
+                  </>
+                )}
+
+                {liveAttempt.text && <Markdown content={liveAttempt.text} />}
+                {liveAttempt.error && (
+                  <div style={{ color: "var(--red-text)", fontSize: 12.5 }}>
+                    {liveAttempt.error}
+                  </div>
+                )}
               </div>
+            )}
 
-              {liveAttempt.reasoning.length > 0 && (
-                <>
-                  <button
-                    type="button"
-                    className="thinking-toggle"
-                    onClick={() => setLiveThinkingOpen((v) => !v)}
-                  >
-                    Thinking
-                  </button>
-                  {liveThinkingOpen && (
-                    <div className="thinking-body">
-                      {liveAttempt.reasoning.map((r) => r.text).join("\n\n")}
-                    </div>
-                  )}
-                </>
-              )}
-
-              {liveAttempt.text && <Markdown content={liveAttempt.text} />}
-              {liveAttempt.error && (
-                <div style={{ color: "var(--red-text)", fontSize: 12.5 }}>{liveAttempt.error}</div>
-              )}
+          {isBusy && (
+            <div className="working-indicator" aria-live="polite">
+              <Loader2
+                size={13}
+                color={isStopping ? "var(--amber)" : "var(--text-3)"}
+                className="spin"
+              />
+              <span>
+                {isStopping
+                  ? "Stopping…"
+                  : liveAttempt?.compacting
+                    ? "Compacting…"
+                    : "Working"}
+              </span>
             </div>
           )}
         </div>

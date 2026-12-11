@@ -1,4 +1,5 @@
 mod approvals;
+mod attachments;
 mod child_prompts;
 #[cfg(test)]
 mod concurrency_process_tests;
@@ -48,6 +49,7 @@ mod query_tests;
 #[cfg(test)]
 mod work_tests;
 
+pub use attachments::{base64_decode, base64_encode};
 pub use context::{estimate_input_tokens, request_budget};
 pub use contracts::*;
 pub use jobs::{JobKind, JobState, JobSummary, QueueSnapshot, QueuedInput, ToolProgress};

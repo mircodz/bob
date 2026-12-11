@@ -30,6 +30,7 @@ fn view(sequence: i64, state: SubmissionState) -> View {
             is_preview: false,
             visible_text_bytes: None,
             thinking: None,
+            attachments: Vec::new(),
         }],
         decisions: Vec::new(),
         operations: Vec::new(),

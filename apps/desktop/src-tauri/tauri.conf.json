@@ -20,6 +20,10 @@
         "minHeight": 640,
         "resizable": true,
         "titleBarStyle": "Overlay",
+        "trafficLightPosition": {
+          "x": 14,
+          "y": 20
+        },
         "hiddenTitle": true
       }
     ],
@@ -31,7 +35,8 @@
     "active": true,
     "targets": "all",
     "macOS": {
-      "minimumSystemVersion": "12.0"
+      "minimumSystemVersion": "12.0",
+      "entitlements": "./Entitlements.plist"
     },
     "icon": [
       "icons/icon.png",

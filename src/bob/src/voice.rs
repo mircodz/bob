@@ -117,18 +117,73 @@ fn sha256_file(path: &Path) -> Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-pub async fn install(turbo: bool, from: Option<PathBuf>) -> Result<()> {
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ModelInfo {
+    pub name: String,
+    pub summary: String,
+    pub bytes: u64,
+    pub installed: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct VoiceStatus {
+    pub supported: bool,
+    pub installed_models: Vec<String>,
+    pub available_models: Vec<ModelInfo>,
+    pub active_model: Option<String>,
+    pub configured_model: Option<String>,
+}
+
+/// Structured status for UI consumers without touching the microphone hardware.
+pub fn inspect(workspace: &Path) -> Result<VoiceStatus> {
+    let config = bob_core::core::config::load_config(workspace)?;
+    let dir = models_dir()?;
+    let installed = installed_in(&dir);
+    let installed_names: Vec<String> = installed.iter().map(|(m, _)| m.name.to_owned()).collect();
+    let active_model = choose(config.voice.model.as_deref(), installed)
+        .ok()
+        .map(|(m, _)| m.name.to_owned());
+    let available_models = [BASE, TURBO]
+        .iter()
+        .map(|m| ModelInfo {
+            name: m.name.to_owned(),
+            summary: m.summary.to_owned(),
+            bytes: m.bytes,
+            installed: installed_names.iter().any(|n| n == m.name),
+        })
+        .collect();
+    Ok(VoiceStatus {
+        supported: true,
+        installed_models: installed_names,
+        available_models,
+        active_model,
+        configured_model: config.voice.model,
+    })
+}
+
+pub fn set_model(name: &str) -> Result<()> {
+    let trimmed = name.trim();
+    if trimmed != "auto" && !MODELS.iter().any(|m| m.name == trimmed) {
+        bail!("unknown voice model {name:?}; use \"base.en\", \"large-v3-turbo\", or \"auto\"");
+    }
+    bob_core::core::config::set_voice_model(trimmed)
+}
+
+pub async fn install_with_progress<F>(
+    turbo: bool,
+    from: Option<PathBuf>,
+    mut on_progress: F,
+) -> Result<PathBuf>
+where
+    F: FnMut(&str, u64, u64),
+{
     let model = if turbo { &TURBO } else { &BASE };
     let dir = models_dir()?;
     std::fs::create_dir_all(&dir)?;
     let target = dir.join(model.file);
     if target.is_file() && sha256_file(&target)? == model.sha256 {
-        println!(
-            "{} is already installed at {}",
-            model.name,
-            target.display()
-        );
-        return Ok(());
+        on_progress("done", model.bytes, model.bytes);
+        return Ok(target);
     }
     let partial = dir.join(format!("{}.partial", model.file));
     if let Some(source) = from {
@@ -137,41 +192,32 @@ pub async fn install(turbo: bool, from: Option<PathBuf>) -> Result<()> {
         } else {
             source
         };
-        println!("Copying {} …", source.display());
+        on_progress("downloading", 0, model.bytes);
         std::fs::copy(&source, &partial).with_context(|| format!("copy {}", source.display()))?;
+        on_progress("downloading", model.bytes, model.bytes);
     } else {
         let url = format!(
             "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{}",
             model.file
         );
-        println!(
-            "Downloading {} ({} MB) from {url}",
-            model.name,
-            model.bytes / 1_000_000
-        );
+        on_progress("downloading", 0, model.bytes);
         let mut response = reqwest::get(&url).await?.error_for_status()?;
+        let total = response.content_length().unwrap_or(model.bytes).max(1);
         let mut out = std::fs::File::create(&partial)?;
         let mut done: u64 = 0;
-        let mut shown = u64::MAX;
+        let mut last_percent = u64::MAX;
         while let Some(chunk) = response.chunk().await? {
             out.write_all(&chunk)?;
             done += chunk.len() as u64;
-            let percent = done * 100 / model.bytes.max(1);
-            if percent != shown {
-                shown = percent;
-                print!(
-                    "\r  {percent:>3}%  {} / {} MB",
-                    done / 1_000_000,
-                    model.bytes / 1_000_000
-                );
-                std::io::stdout().flush().ok();
+            let percent = (done * 100 / total).min(100);
+            if percent != last_percent {
+                last_percent = percent;
+                on_progress("downloading", done, total);
             }
         }
-        println!();
         out.sync_all()?;
     }
-    print!("Verifying checksum … ");
-    std::io::stdout().flush().ok();
+    on_progress("verifying", model.bytes, model.bytes);
     let digest = sha256_file(&partial)?;
     if digest != model.sha256 {
         std::fs::remove_file(&partial).ok();
@@ -182,11 +228,61 @@ pub async fn install(turbo: bool, from: Option<PathBuf>) -> Result<()> {
         );
     }
     std::fs::rename(&partial, &target)?;
-    println!("ok");
+    on_progress("done", model.bytes, model.bytes);
+    Ok(target)
+}
+
+pub async fn install(turbo: bool, from: Option<PathBuf>) -> Result<()> {
+    let model = if turbo { &TURBO } else { &BASE };
+    let dir = models_dir()?;
+    let target = dir.join(model.file);
+    if target.is_file() && sha256_file(&target)? == model.sha256 {
+        println!(
+            "{} is already installed at {}",
+            model.name,
+            target.display()
+        );
+        return Ok(());
+    }
+    if let Some(ref source) = from {
+        println!("Copying {} …", source.display());
+    } else {
+        println!(
+            "Downloading {} ({} MB) from https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{}",
+            model.name,
+            model.bytes / 1_000_000,
+            model.file
+        );
+    }
+    let mut printed_download = false;
+    let installed_path = install_with_progress(turbo, from, |phase, done, total| match phase {
+        "downloading" if done > 0 => {
+            let percent = (done * 100 / total.max(1)).min(100);
+            print!(
+                "\r  {percent:>3}%  {} / {} MB",
+                done / 1_000_000,
+                total / 1_000_000
+            );
+            std::io::stdout().flush().ok();
+            printed_download = true;
+        }
+        "verifying" => {
+            if printed_download {
+                println!();
+            }
+            print!("Verifying checksum … ");
+            std::io::stdout().flush().ok();
+        }
+        "done" => {
+            println!("ok");
+        }
+        _ => {}
+    })
+    .await?;
     println!(
         "Installed {} at {}. Press Ctrl+R in bob's input box to dictate.",
         model.name,
-        target.display()
+        installed_path.display()
     );
     Ok(())
 }
@@ -235,10 +331,11 @@ pub fn remove() -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Update {
     Loading,
     Listening,
+    Level(f32),
     Transcribing,
     Text(String),
     Idle,
@@ -255,16 +352,44 @@ enum Control {
 /// and stays loaded; the microphone is open only while recording.
 pub struct Recorder {
     commands: std::sync::mpsc::Sender<Control>,
-    updates: std::sync::mpsc::Receiver<Update>,
+    updates: Option<std::sync::mpsc::Receiver<Update>>,
 }
 
 impl Recorder {
     pub fn spawn(workspace: &Path) -> Result<Self> {
+        Self::spawn_inner(workspace, None)
+    }
+
+    pub fn spawn_with_callback(
+        workspace: &Path,
+        on_update: impl Fn(Update) + Send + 'static,
+    ) -> Result<Self> {
+        Self::spawn_inner(workspace, Some(Box::new(on_update)))
+    }
+
+    fn spawn_inner(
+        workspace: &Path,
+        callback: Option<Box<dyn Fn(Update) + Send + 'static>>,
+    ) -> Result<Self> {
         let (_, path) = selected(workspace)?;
         let (commands, command_rx) = std::sync::mpsc::channel::<Control>();
-        let (update_tx, updates) = std::sync::mpsc::channel();
+        let (update_tx, updates) = if callback.is_some() {
+            (None, None)
+        } else {
+            let (tx, rx) = std::sync::mpsc::channel();
+            (Some(tx), Some(rx))
+        };
         std::thread::spawn(move || {
-            let send = |update| update_tx.send(update).is_ok();
+            let send = |update: Update| -> bool {
+                if let Some(cb) = callback.as_ref() {
+                    cb(update);
+                    true
+                } else if let Some(tx) = update_tx.as_ref() {
+                    tx.send(update).is_ok()
+                } else {
+                    false
+                }
+            };
             if !send(Update::Loading) {
                 return;
             }
@@ -297,6 +422,7 @@ impl Recorder {
                             bob_voice::DictationState::Transcribing => Update::Transcribing,
                             _ => Update::Idle,
                         },
+                        bob_voice::Event::Level { rms } => Update::Level(rms),
                         bob_voice::Event::Final { text } => Update::Text(text),
                         bob_voice::Event::Error { message } => {
                             Update::Error(format!("voice: {message}"))
@@ -306,7 +432,7 @@ impl Recorder {
                         return;
                     }
                 }
-                match command_rx.recv_timeout(std::time::Duration::from_millis(30)) {
+                match command_rx.recv_timeout(std::time::Duration::from_millis(25)) {
                     Ok(Control::Start) => session.start(),
                     Ok(Control::Stop) => session.stop(),
                     Ok(Control::Cancel) => session.cancel(),
@@ -322,6 +448,10 @@ impl Recorder {
         let _ = self.commands.send(Control::Start);
     }
 
+    pub fn try_start(&self) -> bool {
+        self.commands.send(Control::Start).is_ok()
+    }
+
     pub fn stop(&self) {
         let _ = self.commands.send(Control::Stop);
     }
@@ -331,7 +461,10 @@ impl Recorder {
     }
 
     pub fn poll(&self) -> Vec<Update> {
-        self.updates.try_iter().collect()
+        self.updates
+            .as_ref()
+            .map(|rx| rx.try_iter().collect())
+            .unwrap_or_default()
     }
 }
 

@@ -1,8 +1,8 @@
 use crate::{
-    ApprovalOptions, ArtifactId, CommandId, ContextSnapshot, ControlSnapshot, Executor, JobId,
-    JobSummary, MetadataSnapshot, ModelCatalogEntry, OperationId, QueueSnapshot, QueuedInput,
-    SessionId, SessionPage, SessionQuery, SessionSnapshot, TextPage, ThreadDetails, ThreadId,
-    ToolDescriptor, UsageSnapshot, View, WorkflowQuery, WorkflowQueryResult,
+    ApprovalOptions, ArtifactId, AttachmentData, CommandId, ContextSnapshot, ControlSnapshot,
+    Executor, JobId, JobSummary, MetadataSnapshot, ModelCatalogEntry, OperationId, QueueSnapshot,
+    QueuedInput, SessionId, SessionPage, SessionQuery, SessionSnapshot, TextPage, ThreadDetails,
+    ThreadId, ToolDescriptor, UsageSnapshot, View, WorkflowQuery, WorkflowQueryResult,
 };
 use anyhow::{ensure, Context};
 use rusqlite::{params, Connection, OpenFlags};
@@ -58,6 +58,7 @@ enum Input {
         usize,
         oneshot::Sender<anyhow::Result<String>>,
     ),
+    Attachment(ArtifactId, oneshot::Sender<anyhow::Result<AttachmentData>>),
     WorkflowQuery(
         SessionId,
         WorkflowQuery,
@@ -167,6 +168,10 @@ impl Reader {
                     Input::Artifact(id, offset, limit, reply) => {
                         if reply.is_closed() { continue; }
                         let _ = reply.send(store.artifact_page(&id, offset, limit));
+                    }
+                    Input::Attachment(id, reply) => {
+                        if reply.is_closed() { continue; }
+                        let _ = reply.send(crate::attachments::load_attachment(&store.db, &id));
                     }
                     Input::WorkflowQuery(session, query, reply) => {
                         if reply.is_closed() { continue; }
@@ -363,6 +368,12 @@ impl Reader {
     ) -> anyhow::Result<String> {
         let (tx, rx) = oneshot::channel();
         self.tx.send(Input::Artifact(id, offset, limit, tx)).await?;
+        rx.await?
+    }
+
+    pub(crate) async fn attachment(&self, id: ArtifactId) -> anyhow::Result<AttachmentData> {
+        let (tx, rx) = oneshot::channel();
+        self.tx.send(Input::Attachment(id, tx)).await?;
         rx.await?
     }
 

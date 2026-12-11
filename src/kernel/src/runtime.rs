@@ -252,6 +252,9 @@ impl Handle {
     ) -> anyhow::Result<TextPage> {
         self.reader.job_output(job, offset, limit).await
     }
+    pub async fn attachment(&self, id: ArtifactId) -> anyhow::Result<AttachmentData> {
+        self.reader.attachment(id).await
+    }
     pub fn subscribe(&self) -> watch::Receiver<Arc<LiveSnapshot>> {
         self.live.clone()
     }

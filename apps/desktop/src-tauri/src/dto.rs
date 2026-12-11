@@ -2,7 +2,7 @@ use bob_kernel::{
     LiveAttempt, LiveSnapshot, MetadataSnapshot, ModelActivity, ModelInfo, SessionPage,
     SessionSnapshot, View,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct BootstrapDto {
@@ -62,11 +62,69 @@ pub struct LiveAttemptDto {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct LiveSnapshotDto {
+    pub session_id: String,
     pub instance: String,
     pub revision: u64,
     pub sequence: i64,
     pub attempts: Vec<LiveAttemptDto>,
     pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SessionStatusEventDto {
+    pub session_id: String,
+    pub status: String,
+    pub waiting_count: usize,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ImageAttachmentInput {
+    pub media_type: String,
+    pub filename: Option<String>,
+    pub data_base64: String,
+}
+
+#[cfg(any(target_os = "macos", windows))]
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum VoiceEventDto {
+    Loading,
+    Listening,
+    Level { rms: f32 },
+    Transcribing,
+    Text { text: String },
+    Idle,
+    Error { message: String },
+}
+
+#[cfg(any(target_os = "macos", windows))]
+#[derive(Clone, Debug, Serialize)]
+pub struct VoiceInstallProgressDto {
+    pub model: String,
+    pub phase: String,
+    pub done_bytes: u64,
+    pub total_bytes: u64,
+    pub message: Option<String>,
+}
+
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+#[derive(Clone, Debug, Serialize)]
+pub struct VoiceModelDto {
+    pub name: String,
+    pub summary: String,
+    pub bytes: u64,
+    pub installed: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct VoiceStatusDto {
+    pub supported: bool,
+    pub installed_models: Vec<String>,
+    pub available_models: Vec<VoiceModelDto>,
+    pub active_model: Option<String>,
+    pub configured_model: Option<String>,
+    pub installing_model: Option<String>,
 }
 
 impl From<&LiveAttempt> for LiveAttemptDto {
@@ -102,9 +160,10 @@ impl From<&LiveAttempt> for LiveAttemptDto {
     }
 }
 
-impl From<&LiveSnapshot> for LiveSnapshotDto {
-    fn from(snapshot: &LiveSnapshot) -> Self {
+impl LiveSnapshotDto {
+    pub fn from_snapshot(session_id: String, snapshot: &LiveSnapshot) -> Self {
         Self {
+            session_id,
             instance: snapshot.instance.clone(),
             revision: snapshot.revision,
             sequence: snapshot.sequence,
@@ -122,4 +181,23 @@ impl From<&LiveSnapshot> for LiveSnapshotDto {
 pub struct ReadonlyTickDto {
     pub session_id: String,
     pub sequence: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct GitFileDto {
+    pub path: String,
+    pub status: String,
+    pub staged: bool,
+    pub unstaged: bool,
+    pub untracked: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct GitStatusDto {
+    pub is_repo: bool,
+    pub branch: String,
+    pub ahead: u32,
+    pub behind: u32,
+    pub dirty: usize,
+    pub files: Vec<GitFileDto>,
 }

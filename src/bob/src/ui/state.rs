@@ -15,6 +15,129 @@ use ratatui::layout::Rect;
 use std::collections::{HashSet, VecDeque};
 use unicode_segmentation::UnicodeSegmentation;
 
+#[derive(Clone, Debug)]
+struct DraftAttachment {
+    marker: String,
+    filename: String,
+    media_type: String,
+    bytes: Vec<u8>,
+}
+
+const MAX_IMAGE_PASTE_BYTES: usize = 10 * 1024 * 1024;
+const MAX_DRAFT_ATTACHMENTS: usize = 8;
+
+/// Detects a pasted or drag-and-dropped local image path (raw, quoted, `file://`,
+/// or shell backslash-escaped like macOS terminals produce) and validates its magic bytes.
+fn try_load_image_paste(raw: &str) -> Option<(String, String, Vec<u8>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.len() > 4096 {
+        return None;
+    }
+    let candidate = decode_pasted_path(trimmed)?;
+    let path = expand_tilde_path(&candidate);
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)?;
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif") {
+        return None;
+    }
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() as usize > MAX_IMAGE_PASTE_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    let media_type = detect_image_magic(&bytes)?;
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("image")
+        .to_owned();
+    Some((filename, media_type.to_owned(), bytes))
+}
+
+fn decode_pasted_path(trimmed: &str) -> Option<String> {
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+        let decoded = percent_decode_utf8(rest)?;
+        #[cfg(windows)]
+        if let Some(win) = decoded.strip_prefix('/') {
+            if win.as_bytes().get(1) == Some(&b':') {
+                return Some(win.to_owned());
+            }
+        }
+        return Some(decoded);
+    }
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('\'') && trimmed.ends_with('\''))
+            || (trimmed.starts_with('"') && trimmed.ends_with('"')))
+    {
+        return Some(trimmed[1..trimmed.len() - 1].to_owned());
+    }
+    #[cfg(unix)]
+    {
+        if trimmed.contains('\\') {
+            let mut out = String::with_capacity(trimmed.len());
+            let mut chars = trimmed.chars();
+            while let Some(ch) = chars.next() {
+                if ch == '\\' {
+                    if let Some(next) = chars.next() {
+                        out.push(next);
+                    } else {
+                        out.push('\\');
+                    }
+                } else {
+                    out.push(ch);
+                }
+            }
+            return Some(out);
+        }
+    }
+    Some(trimmed.to_owned())
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn expand_tilde_path(path: &str) -> std::path::PathBuf {
+    if let Some(rest) = path.strip_prefix("~/") {
+        if let Some(home) = std::env::home_dir() {
+            return home.join(rest);
+        }
+    }
+    std::path::PathBuf::from(path)
+}
+
+fn detect_image_magic(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Draft {
     pub text: String,
@@ -30,6 +153,7 @@ pub(super) struct Draft {
     saved: String,
     pastes: Vec<(String, String)>,
     paste_sequence: u64,
+    attachments: Vec<DraftAttachment>,
 }
 impl Draft {
     pub fn insert(&mut self, text: &str) {
@@ -73,10 +197,59 @@ impl Draft {
         }
         Some(text)
     }
+    pub fn active_attachments(&self) -> Vec<bob_kernel::ImageAttachment> {
+        let mut active: Vec<(usize, &DraftAttachment)> = self
+            .attachments
+            .iter()
+            .filter_map(|att| self.text.find(&att.marker).map(|pos| (pos, att)))
+            .collect();
+        active.sort_by_key(|(pos, _)| *pos);
+        active
+            .into_iter()
+            .map(|(_, att)| bob_kernel::ImageAttachment {
+                media_type: att.media_type.clone(),
+                filename: Some(att.filename.clone()),
+                data_base64: bob_kernel::base64_encode(&att.bytes),
+            })
+            .collect()
+    }
     pub fn paste(&mut self, text: &str) {
         let normalized = bob_ui::terminal::normalize_paste(text);
         let text = normalized.as_ref();
         self.pastes.retain(|(marker, _)| self.text.contains(marker));
+        self.attachments
+            .retain(|att| self.text.contains(&att.marker));
+        if self.attachments.len() < MAX_DRAFT_ATTACHMENTS {
+            if let Some((filename, media_type, bytes)) = try_load_image_paste(text) {
+                let mut marker = format!("[{filename}]");
+                let mut suffix = 2usize;
+                while self.text.contains(&marker)
+                    || self.attachments.iter().any(|a| a.marker == marker)
+                {
+                    marker = format!("[{filename} #{suffix}]");
+                    suffix += 1;
+                }
+                let insert_text = if self.text[self.cursor..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| !c.is_whitespace())
+                {
+                    format!("{marker} ")
+                } else {
+                    marker.clone()
+                };
+                if self.replace(self.cursor..self.cursor, &insert_text) {
+                    self.attachments.push(DraftAttachment {
+                        marker,
+                        filename,
+                        media_type,
+                        bytes,
+                    });
+                    self.history_index = None;
+                }
+                return;
+            }
+        }
         let retained: usize = self.pastes.iter().map(|(_, text)| text.len()).sum();
         if text.len()
             > super::composer::INPUT_LIMIT.saturating_sub(
@@ -122,6 +295,7 @@ impl Draft {
         self.history_index = None;
         self.saved.clear();
         self.pastes.clear();
+        self.attachments.clear();
     }
     fn forget_history(&mut self) {
         self.history = VecDeque::new();
@@ -874,10 +1048,11 @@ impl App {
             return false;
         };
         let updates = recorder.poll();
-        let changed = !updates.is_empty();
+        let mut changed = false;
         for update in updates {
             use crate::voice::Update;
             match update {
+                Update::Level(_) => continue,
                 Update::Loading => self.voice_state = VoiceState::Loading,
                 Update::Listening => self.voice_state = VoiceState::Listening,
                 Update::Transcribing => self.voice_state = VoiceState::Transcribing,
@@ -902,9 +1077,11 @@ impl App {
                     self.voice = None;
                     self.voice_state = VoiceState::Off;
                     self.notify_voice(message);
+                    changed = true;
                     break;
                 }
             }
+            changed = true;
         }
         changed
     }
@@ -1629,6 +1806,7 @@ impl App {
     }
     fn submit_with_mode(&mut self, jobs: &mut JoinSet<Reply>, steer: bool) -> bool {
         let text = self.draft_mut().text.clone();
+        let attachments = self.draft_mut().active_attachments();
         let Some(resolved) = self.draft_mut().resolved_text() else {
             self.draft_mut().limit_reached = true;
             return false;
@@ -1669,7 +1847,7 @@ impl App {
         let handle = handle.clone();
         let thread = thread.clone();
         let pane = self.panes.get_mut(&thread).unwrap();
-        if pane.pending.is_some() || text.trim().is_empty() {
+        if pane.pending.is_some() || (text.trim().is_empty() && attachments.is_empty()) {
             return false;
         }
         let Some(summary) = self.threads.iter().find(|s| s.id == thread) else {
@@ -1690,18 +1868,40 @@ impl App {
                 return false;
             }
         };
-        let action =
-            if steer && !text.trim_start().starts_with('/') && summary.state == ThreadState::Active
-            {
-                match action {
-                    Action::Command(Command::Submit { id, thread, text }) => {
-                        Action::Command(Command::Steer { id, thread, text })
+        let action = if !attachments.is_empty() && !text.trim_start().starts_with('/') {
+            match action {
+                Action::Command(Command::Submit { id, thread, text }) => {
+                    if steer && summary.state == ThreadState::Active {
+                        Action::Command(Command::SteerWithAttachments {
+                            id,
+                            thread,
+                            text,
+                            attachments,
+                        })
+                    } else {
+                        Action::Command(Command::SubmitWithAttachments {
+                            id,
+                            thread,
+                            text,
+                            attachments,
+                        })
                     }
-                    other => other,
                 }
-            } else {
-                action
-            };
+                other => other,
+            }
+        } else if steer
+            && !text.trim_start().starts_with('/')
+            && summary.state == ThreadState::Active
+        {
+            match action {
+                Action::Command(Command::Submit { id, thread, text }) => {
+                    Action::Command(Command::Steer { id, thread, text })
+                }
+                other => other,
+            }
+        } else {
+            action
+        };
         let summary = summary.clone();
         pane.action_epoch += 1;
         let epoch = pane.action_epoch;
@@ -4418,5 +4618,50 @@ mod input_control_tests {
         assert!(app.files.is_empty());
         assert!(app.branch.is_none());
         assert_eq!(app.model.as_deref(), Some("second-model"));
+    }
+
+    #[test]
+    fn draft_paste_detects_local_image_paths_and_tracks_chip_removal() {
+        let dir = std::env::temp_dir().join(format!("bob-img-paste-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png_path = dir.join("my screenshot.png");
+        let fake_png = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4];
+        std::fs::write(&png_path, fake_png).unwrap();
+
+        let bad_png = dir.join("not-really.png");
+        std::fs::write(&bad_png, b"plain text not a png").unwrap();
+
+        let mut draft = Draft::default();
+        // Quoted path with space
+        draft.paste(&format!("'{}'", png_path.display()));
+        assert_eq!(draft.text, "[my screenshot.png]");
+        assert_eq!(draft.active_attachments().len(), 1);
+        assert_eq!(draft.active_attachments()[0].media_type, "image/png");
+        assert_eq!(
+            draft.active_attachments()[0].filename.as_deref(),
+            Some("my screenshot.png")
+        );
+
+        // Second paste of same image gets numbered marker via file:// URL
+        draft.insert(" and ");
+        let encoded = png_path.to_string_lossy().replace(' ', "%20");
+        draft.paste(&format!("file://{encoded}"));
+        assert_eq!(draft.text, "[my screenshot.png] and [my screenshot.png #2]");
+        assert_eq!(draft.active_attachments().len(), 2);
+
+        // Removing the first marker drops only that attachment
+        draft.text = "keep [my screenshot.png #2]".into();
+        let active = draft.active_attachments();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].filename.as_deref(), Some("my screenshot.png"));
+
+        // Invalid magic bytes are pasted as normal text
+        let mut plain = Draft::default();
+        let bad_str = bad_png.to_string_lossy().into_owned();
+        plain.paste(&bad_str);
+        assert_eq!(plain.text, bad_str);
+        assert!(plain.active_attachments().is_empty());
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

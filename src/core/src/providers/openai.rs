@@ -243,10 +243,15 @@ impl OpenAiProvider {
     #[cfg(test)]
     async fn request(&self, body: Value) -> anyhow::Result<reqwest::RequestBuilder> {
         let token = self.auth.token().await?;
-        Ok(self.request_with_token(&body, &token))
+        Ok(self.request_with_token(&body, &token, false))
     }
 
-    fn request_with_token(&self, body: &Value, token: &str) -> reqwest::RequestBuilder {
+    fn request_with_token(
+        &self,
+        body: &Value,
+        token: &str,
+        has_vision: bool,
+    ) -> reqwest::RequestBuilder {
         let mut req = self
             .client
             .post(format!("{}/chat/completions", self.base_url))
@@ -256,13 +261,24 @@ impl OpenAiProvider {
         for (k, v) in self.auth.extra_headers() {
             req = req.header(k, v);
         }
+        if has_vision && self.dialect == Dialect::Copilot {
+            req = req.header("copilot-vision-request", "true");
+        }
         req
     }
 
-    async fn send_authed(&self, body: &Value, label: &str) -> anyhow::Result<reqwest::Response> {
+    async fn send_authed(
+        &self,
+        body: &Value,
+        label: &str,
+        has_vision: bool,
+    ) -> anyhow::Result<reqwest::Response> {
         let token = self.auth.token().await?;
-        match crate::providers::provider::send_once(self.request_with_token(body, &token), label)
-            .await
+        match crate::providers::provider::send_once(
+            self.request_with_token(body, &token, has_vision),
+            label,
+        )
+        .await
         {
             Ok(res) => Ok(res),
             Err(error)
@@ -272,8 +288,11 @@ impl OpenAiProvider {
                 ) && self.auth.invalidate(&token).await =>
             {
                 let fresh = self.auth.token().await?;
-                crate::providers::provider::send_once(self.request_with_token(body, &fresh), label)
-                    .await
+                crate::providers::provider::send_once(
+                    self.request_with_token(body, &fresh, has_vision),
+                    label,
+                )
+                .await
             }
             Err(error) => Err(error),
         }
@@ -294,6 +313,7 @@ impl Provider for OpenAiProvider {
     }
 
     async fn stream(&self, opts: GenerateOptions) -> anyhow::Result<mpsc::Receiver<StreamEvent>> {
+        let has_vision = messages_have_images(&opts.messages);
         let body = self.build_body(&opts, true);
         let provider = self.clone();
         let label = self.label();
@@ -301,7 +321,7 @@ impl Provider for OpenAiProvider {
         tokio::spawn(async move {
             let Some(res) = crate::providers::provider::start_stream(
                 &tx, provider.timeouts.startup, async {
-                    provider.send_authed(&body, label)
+                    provider.send_authed(&body, label, has_vision)
                         .await.map_err(|error| {
                             if error.to_string().contains("unsupported_api_for_model") {
                                 anyhow::anyhow!("model '{}' needs the Responses API — log in with `bob login openai` or pick a chat model", provider.model)
@@ -594,12 +614,27 @@ fn to_api_messages(m: &Message, dialect: Dialect) -> Vec<Value> {
     }
 
     let mut text = String::new();
+    let mut parts: Vec<Value> = Vec::new();
+    let mut has_image = false;
     let mut reasoning = String::new();
     let mut signature = None;
     let mut tool_calls: Vec<Value> = Vec::new();
     for b in &m.content {
         match classify_block(b) {
-            OpenAiBlock::Text(t) => text.push_str(&t),
+            OpenAiBlock::Text(t) => {
+                if !t.is_empty() {
+                    parts.push(json!({ "type": "text", "text": t }));
+                }
+                text.push_str(&t);
+            }
+            OpenAiBlock::Image { media_type, data } if m.role == Role::User => {
+                has_image = true;
+                parts.push(json!({
+                    "type": "image_url",
+                    "image_url": { "url": format!("data:{media_type};base64,{data}") },
+                }));
+            }
+            OpenAiBlock::Image { .. } => {}
             OpenAiBlock::Reasoning(t, s) => {
                 reasoning.push_str(&t);
                 if let Some(opaque) = crate::providers::codec::copilot_opaque(&s) {
@@ -618,9 +653,16 @@ fn to_api_messages(m: &Message, dialect: Dialect) -> Vec<Value> {
         Role::System => "system",
         Role::Tool => "tool",
     };
+    let content = if has_image {
+        Value::Array(parts)
+    } else if text.is_empty() {
+        Value::Null
+    } else {
+        json!(text)
+    };
     let mut msg = json!({
         "role": role,
-        "content": if text.is_empty() { Value::Null } else { json!(text) },
+        "content": content,
     });
     if !tool_calls.is_empty() {
         msg["tool_calls"] = json!(tool_calls);
@@ -638,8 +680,20 @@ fn to_api_messages(m: &Message, dialect: Dialect) -> Vec<Value> {
     vec![msg]
 }
 
+fn messages_have_images(messages: &[Message]) -> bool {
+    messages.iter().any(|m| {
+        m.content
+            .iter()
+            .any(|b| matches!(b, ContentBlock::Image { data, .. } if !data.is_empty()))
+    })
+}
+
 enum OpenAiBlock {
     Text(String),
+    Image {
+        media_type: String,
+        data: String,
+    },
     /// Reasoning text and its signature, empty when unsigned.
     Reasoning(String, String),
     ToolCall(Value),
@@ -653,6 +707,13 @@ enum OpenAiBlock {
 fn classify_block(b: &ContentBlock) -> OpenAiBlock {
     match b {
         ContentBlock::Text { text } => OpenAiBlock::Text(text.clone()),
+        ContentBlock::Image {
+            media_type, data, ..
+        } if !data.is_empty() => OpenAiBlock::Image {
+            media_type: media_type.clone(),
+            data: data.clone(),
+        },
+        ContentBlock::Image { .. } => OpenAiBlock::SkipUnsupported,
         ContentBlock::ToolUse { id, name, input } => OpenAiBlock::ToolCall(json!({
             "id": id,
             "type": "function",
@@ -743,6 +804,13 @@ mod tests {
                     ContentBlock::Text { .. } => {
                         (Role::Assistant, json!({"role":"assistant","content":"hi"}))
                     }
+                    ContentBlock::Image { .. } => (
+                        Role::User,
+                        json!({
+                            "role":"user",
+                            "content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,aGVsbG8="}}]
+                        }),
+                    ),
                     ContentBlock::ToolUse { .. } => {
                         let call = json!({
                             "id":"t1","type":"function",

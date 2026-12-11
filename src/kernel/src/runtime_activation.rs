@@ -11,6 +11,7 @@ impl Actor {
                 return Ok(Some(session.clone()))
             }
             Command::Submit { thread, .. }
+            | Command::SubmitWithAttachments { thread, .. }
             | Command::StopThread { thread, .. }
             | Command::Resume { thread, .. }
             | Command::UpdateProfile { thread, .. }
@@ -18,6 +19,7 @@ impl Actor {
             | Command::Compact { thread, .. }
             | Command::Unwind { thread, .. }
             | Command::Steer { thread, .. }
+            | Command::SteerWithAttachments { thread, .. }
             | Command::Background { thread, .. } => thread.clone(),
             Command::RecallSubmission { submission, .. } => ThreadId(db.query_row(
                 "SELECT thread FROM submissions WHERE id=?1",

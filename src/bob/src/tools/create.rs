@@ -111,10 +111,7 @@ pub(super) fn execute(
         .strip_prefix(ancestor_parent)?
         .components()
         .collect::<Vec<_>>();
-    ensure!(
-        missing.len() <= 32 && (missing.is_empty() || invocation.name == "write_file"),
-        "invalid prepared parent creation"
-    );
+    ensure!(missing.len() <= 32, "invalid prepared parent creation");
     let mut directory = filesystem::Directory::open(ancestor_parent)?;
     ensure!(
         directory.identities()? == *ancestors,

@@ -744,6 +744,7 @@ mod tests {
                     is_preview: false,
                     visible_text_bytes: None,
                     thinking: None,
+                    attachments: Vec::new(),
                 }],
                 decisions: vec![],
                 operations: vec![],

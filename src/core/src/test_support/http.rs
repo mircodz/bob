@@ -288,6 +288,13 @@ pub(crate) fn tool_output_fixture() -> (Message, ShellOutput) {
 pub(crate) fn all_content_blocks() -> Vec<ContentBlock> {
     vec![
         ContentBlock::Text { text: "hi".into() },
+        ContentBlock::Image {
+            media_type: "image/png".into(),
+            data: "aGVsbG8=".into(),
+            artifact: None,
+            filename: Some("shot.png".into()),
+            bytes: Some(5),
+        },
         ContentBlock::ToolUse {
             id: "t1".into(),
             name: "read_file".into(),

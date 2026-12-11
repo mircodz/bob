@@ -86,6 +86,7 @@ pub(crate) fn estimate_message(message: &Message) -> usize {
         .iter()
         .map(|block| match block {
             ContentBlock::Text { text } => estimate_text(text),
+            ContentBlock::Image { .. } => crate::attachments::IMAGE_TOKEN_ESTIMATE,
             ContentBlock::ToolUse { id, name, input } => {
                 estimate_text(id) + estimate_text(name) + estimate_json(input).unwrap_or(0)
             }

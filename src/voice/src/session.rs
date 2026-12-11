@@ -91,10 +91,11 @@ impl Drop for Session {
 /// The capture loop: the microphone is open only while an utterance is active,
 /// so the OS recording indicator turns off as soon as capture stops.
 fn run_loop(voice: &Voice, events: &Sender<Event>, cmd: &mpsc::Receiver<Command>) -> Result<()> {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     let mut audio: Option<AudioCapture> = None;
     let mut buffer: Vec<f32> = Vec::new();
+    let mut last_level = Instant::now();
     let state = |state| {
         events.send(Event::State { state }).ok();
     };
@@ -113,6 +114,7 @@ fn run_loop(voice: &Voice, events: &Sender<Event>, cmd: &mpsc::Receiver<Command>
                     match AudioCapture::start() {
                         Ok(capture) => {
                             audio = Some(capture);
+                            last_level = Instant::now();
                             state(DictationState::Listening);
                         }
                         Err(error) => {
@@ -151,6 +153,12 @@ fn run_loop(voice: &Voice, events: &Sender<Event>, cmd: &mpsc::Receiver<Command>
 
         if let Some(capture) = &audio {
             if let Ok(chunk) = capture.samples.recv_timeout(Duration::from_millis(50)) {
+                if !chunk.is_empty() && last_level.elapsed() >= Duration::from_millis(55) {
+                    let energy: f32 = chunk.iter().map(|s| s * s).sum::<f32>() / chunk.len() as f32;
+                    let rms = (energy.sqrt() * 4.5).clamp(0.0, 1.0);
+                    events.send(Event::Level { rms }).ok();
+                    last_level = Instant::now();
+                }
                 buffer.extend_from_slice(&chunk);
             }
         }

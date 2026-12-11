@@ -300,6 +300,22 @@ pub(crate) fn apply(
                 .unwrap_or_else(|| "steering queued for the next model boundary".into());
             Ok((session, thread.clone(), detail))
         }
+        Command::SteerWithAttachments {
+            id,
+            thread,
+            text,
+            attachments,
+        } => {
+            ensure!(
+                text.len() <= 65536 && (!text.trim().is_empty() || !attachments.is_empty()),
+                "steering must contain text or at least one image attachment"
+            );
+            let session = thread_session(tx, thread)?;
+            submit_with_attachments(tx, id, thread, "steering", None, text, attachments)?;
+            let detail = crate::jobs::promote_for_input(tx, thread)?
+                .unwrap_or_else(|| "steering queued for the next model boundary".into());
+            Ok((session, thread.clone(), detail))
+        }
         Command::SetPermissions {
             session,
             permissions,

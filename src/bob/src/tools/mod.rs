@@ -54,7 +54,7 @@ fn descriptors() -> Vec<ToolDescriptor> {
             json!({"path":{"type":"string","minLength":1},"edits":{"type":"array","minItems":1,"items":{"type":"object","properties":{"old_string":{"type":"string","minLength":1},"new_string":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["old_string","new_string"],"additionalProperties":false}}}), vec!["path","edits"]),
         ("write_file", "Create a UTF-8 file or deliberately replace its entire contents, up to 16 MiB. Existing files require every byte to have been shown through read_file, including all pages and clipped lines, and must be unchanged. Prefer edit_file or multi_edit. Existing files keep their line endings. Missing parents are created only during approved execution using anchored directory handles; never follows symlinks or overwrites a raced creation.", EffectClass::Write,
             json!({"path":{"type":"string","minLength":1},"content":{"type":"string"}}), vec!["path","content"]),
-        ("create_file", "Create a new UTF-8 file, at most 16 MiB, in an existing parent directory. Preparation has no filesystem effects; publication never overwrites an existing file or symlink. Use project_instructions on the parent directory first. Creation does not establish edit evidence; read_file is required before a later edit.", EffectClass::Write,
+        ("create_file", "Create a new UTF-8 file, at most 16 MiB. Missing parents are created only during approved execution using anchored directory handles; preparation has no filesystem effects and publication never overwrites an existing file or symlink. Use project_instructions on the parent directory first. Creation does not establish edit evidence; read_file is required before a later edit.", EffectClass::Write,
             json!({"path":{"type":"string","minLength":1}, "content":{"type":"string"}}), vec!["path", "content"]),
         ("list_dir", "List immediate directory entries, including hidden and ignored names, without following symlinks. path defaults to the workspace. Defaults to 2000 results; use offset/max_results to page. Anchored traversal is bounded to 10,000 entries, 256 KiB output and 5 seconds; explicit truncation and errors. Grants no edit evidence.", EffectClass::Read,
             json!({"path":{"type":"string","minLength":1}, "max_results":{"type":"integer","minimum":1,"maximum":2000},"offset":{"type":"integer","minimum":1}}), vec![]),
@@ -499,7 +499,7 @@ impl ToolService {
             "create_file" => create::prepare(
                 &root,
                 &serde_json::from_value(invocation.input.clone())?,
-                false,
+                true,
             )?,
             "list_dir" | "glob" | "grep" => {
                 let context = crate::project_instructions::DiscoveryContext::from_workspace(

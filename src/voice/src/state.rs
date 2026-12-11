@@ -16,6 +16,8 @@ pub enum DictationState {
 pub enum Event {
     /// State machine transitioned.
     State { state: DictationState },
+    /// Normalized microphone RMS amplitude in `0.0..=1.0`, emitted periodically while listening.
+    Level { rms: f32 },
     /// Final transcription for an utterance.
     Final { text: String },
     /// Human-readable error.

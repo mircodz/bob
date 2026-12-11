@@ -1,18 +1,21 @@
 use crate::dto::{
-    BootstrapDto, LiveSnapshotDto, OpenedSessionDto, PreviewSessionDto, ReadonlyTickDto,
-    SessionListDto,
+    BootstrapDto, GitFileDto, GitStatusDto, ImageAttachmentInput, LiveSnapshotDto,
+    OpenedSessionDto, PreviewSessionDto, ReadonlyTickDto, SessionListDto, SessionStatusEventDto,
+    VoiceStatusDto,
 };
+#[cfg(any(target_os = "macos", windows))]
+use crate::dto::{VoiceEventDto, VoiceInstallProgressDto, VoiceModelDto};
 use anyhow::{anyhow, Context, Result};
 use bob::application::{self, Application, LaunchOptions, SessionSelection};
 use bob_kernel::{
-    ApprovalOptions, Command, CommandId, Diagnosis, JobId, MetadataSnapshot, OperationId,
-    PermissionGrant, PermissionMode, Receipt, SessionCatalog, SessionId, SessionPage, SessionQuery,
-    SessionSnapshot, Stats, ThreadId, View,
+    ApprovalOptions, ArtifactId, AttachmentData, Command, CommandId, Diagnosis, ImageAttachment,
+    JobId, MetadataSnapshot, OperationId, PermissionGrant, PermissionMode, Receipt, SessionCatalog,
+    SessionId, SessionPage, SessionQuery, SessionSnapshot, Stats, ThreadId, ThreadState, View,
 };
 use bob_types::ReasoningEffort;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
@@ -27,28 +30,25 @@ pub struct DesktopState {
     pub database: PathBuf,
     pub default_workspace: PathBuf,
     catalog: Arc<StdMutex<Option<SessionCatalog>>>,
-    active: Mutex<Option<ActiveSession>>,
-    open_gen: AtomicU64,
+    sessions: Mutex<HashMap<String, ActiveSession>>,
+    open_gens: Mutex<HashMap<String, u64>>,
+    next_gen: AtomicU64,
+    shutting_down: AtomicBool,
+    #[cfg(any(target_os = "macos", windows))]
+    voice_recorder: StdMutex<Option<(String, bob::voice::Recorder)>>,
+    voice_installing: Arc<StdMutex<Option<String>>>,
 }
 
 enum ActiveSession {
     Live {
-        session_id: String,
         app: Box<Application>,
         watcher: JoinHandle<()>,
     },
     ReadOnly {
-        session_id: String,
+        session: Box<SessionSnapshot>,
+        warning: Option<String>,
         watcher: JoinHandle<()>,
     },
-}
-
-impl ActiveSession {
-    fn session_id(&self) -> &str {
-        match self {
-            Self::Live { session_id, .. } | Self::ReadOnly { session_id, .. } => session_id,
-        }
-    }
 }
 
 impl DesktopState {
@@ -82,8 +82,13 @@ impl DesktopState {
             database,
             default_workspace,
             catalog: Arc::new(StdMutex::new(None)),
-            active: Mutex::new(None),
-            open_gen: AtomicU64::new(0),
+            sessions: Mutex::new(HashMap::new()),
+            open_gens: Mutex::new(HashMap::new()),
+            next_gen: AtomicU64::new(0),
+            shutting_down: AtomicBool::new(false),
+            #[cfg(any(target_os = "macos", windows))]
+            voice_recorder: StdMutex::new(None),
+            voice_installing: Arc::new(StdMutex::new(None)),
         })
     }
 
@@ -109,10 +114,46 @@ impl DesktopState {
         .context("catalog read task panicked")?
     }
 
+    async fn owned_session_ids(&self) -> HashSet<String> {
+        self.sessions.lock().await.keys().cloned().collect()
+    }
+
+    async fn is_current_gen(&self, session_id: &str, expected: u64) -> bool {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.open_gens.lock().await.get(session_id) == Some(&expected)
+    }
+
     pub async fn shutdown(&self) {
-        self.open_gen.fetch_add(1, Ordering::SeqCst);
-        let previous = self.active.lock().await.take();
-        shutdown_session(previous).await;
+        self.shutting_down.store(true, Ordering::SeqCst);
+        self.open_gens.lock().await.clear();
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            if let Ok(mut guard) = self.voice_recorder.lock() {
+                *guard = None;
+            }
+        }
+        let all: Vec<ActiveSession> = {
+            let mut guard = self.sessions.lock().await;
+            guard.drain().map(|(_, s)| s).collect()
+        };
+        let mut set = tokio::task::JoinSet::new();
+        for session in all {
+            set.spawn(shutdown_session(Some(session)));
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(3), async move {
+            while set.join_next().await.is_some() {}
+        })
+        .await;
+    }
+
+    pub async fn close_session(&self, session_id: String) -> Result<()> {
+        let next = self.next_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.open_gens.lock().await.insert(session_id.clone(), next);
+        let removed = self.sessions.lock().await.remove(&session_id);
+        shutdown_session(removed).await;
+        Ok(())
     }
 
     pub async fn bootstrap(&self) -> Result<BootstrapDto> {
@@ -131,13 +172,14 @@ impl DesktopState {
             });
         }
         let db = self.database.clone();
+        let owned = self.owned_session_ids().await;
         let (sessions, active_session_ids, workspaces) = self
             .with_catalog(move |catalog| {
                 let page = catalog.sessions(SessionQuery {
                     limit: 60,
                     ..Default::default()
                 })?;
-                let active_ids = active_ids_for(&db, &page);
+                let active_ids = external_active_ids_for(&db, &page, &owned);
                 let mut seen = BTreeSet::new();
                 let mut workspaces = Vec::new();
                 for s in &page.sessions {
@@ -175,6 +217,7 @@ impl DesktopState {
             });
         }
         let db = self.database.clone();
+        let owned = self.owned_session_ids().await;
         let limit = limit.unwrap_or(50).clamp(1, 200);
         self.with_catalog(move |catalog| {
             let page = catalog.sessions(SessionQuery {
@@ -183,7 +226,7 @@ impl DesktopState {
                 before,
                 limit,
             })?;
-            let active_session_ids = active_ids_for(&db, &page);
+            let active_session_ids = external_active_ids_for(&db, &page, &owned);
             Ok(SessionListDto {
                 page,
                 active_session_ids,
@@ -195,17 +238,12 @@ impl DesktopState {
     /// Instant (~1-3ms) read-only preview from the warm SQLite catalog.
     pub async fn preview_session(&self, session_id: String) -> Result<PreviewSessionDto> {
         let db = self.database.clone();
+        let owned = self.sessions.lock().await.contains_key(&session_id);
         let sid = SessionId(session_id);
-        let active_id = self
-            .active
-            .lock()
-            .await
-            .as_ref()
-            .map(|a| a.session_id().to_string());
         self.with_catalog(move |catalog| {
             let session = catalog.session(sid.clone())?;
             let view = catalog.transcript(Some(session.thread.clone()), None, PAGE_LIMIT)?;
-            let in_use = if active_id.as_deref() == Some(sid.0.as_str()) {
+            let in_use = if owned {
                 false
             } else {
                 bob_kernel::session_in_use(&db, &sid).unwrap_or(false)
@@ -219,27 +257,92 @@ impl DesktopState {
         .await
     }
 
-    /// Attaches live runtime (or read-only Live Inspect fallback).
-    /// Returns `Ok(None)` if superseded by a newer session switch before finishing.
+    /// Attaches live runtime (or read-only Live Inspect fallback) for `session_id`
+    /// without shutting down other open tabs.
+    /// Returns `Ok(None)` if cancelled by a concurrent close or superseded open for the same ID.
     pub async fn open_session(
         &self,
         tauri_app: &AppHandle,
         session_id: String,
     ) -> Result<Option<OpenedSessionDto>> {
-        let my_gen = self.open_gen.fetch_add(1, Ordering::SeqCst) + 1;
-
-        let previous = self.active.lock().await.take();
-        if let Some(prev) = previous {
-            if prev.session_id() == session_id {
-                shutdown_session(Some(prev)).await;
-            } else {
-                tokio::spawn(shutdown_session(Some(prev)));
+        // Fast path: already open in this Desktop process!
+        let existing_live = {
+            let guard = self.sessions.lock().await;
+            match guard.get(&session_id) {
+                Some(ActiveSession::Live { app, .. }) => Some((
+                    app.handle.clone(),
+                    app.session.clone(),
+                    app.provider.models(),
+                )),
+                _ => None,
             }
+        };
+        if let Some((handle, cached_session, models)) = existing_live {
+            let session = handle
+                .session(cached_session.id.clone())
+                .await
+                .unwrap_or(cached_session);
+            let thread = session.thread.clone();
+            let (view, metadata) = tokio::join!(
+                handle.transcript(Some(thread.clone()), None, PAGE_LIMIT),
+                handle.metadata_snapshot(session.id.clone(), thread, Vec::new())
+            );
+            let rx = handle.subscribe();
+            let snap = LiveSnapshotDto::from_snapshot(session.id.0.clone(), rx.borrow().as_ref());
+            let _ = tauri_app.emit("bob:live", &snap);
+            return Ok(Some(OpenedSessionDto {
+                mode: "live".into(),
+                session,
+                view: view?,
+                metadata: metadata.ok(),
+                models,
+                warning: None,
+            }));
         }
 
-        if self.open_gen.load(Ordering::SeqCst) != my_gen {
-            return Ok(None);
+        // If already open in ReadOnly mode, check if we can upgrade to Live; otherwise refresh view.
+        let existing_ro = {
+            let guard = self.sessions.lock().await;
+            match guard.get(&session_id) {
+                Some(ActiveSession::ReadOnly {
+                    session, warning, ..
+                }) => Some((session.as_ref().clone(), warning.clone())),
+                _ => None,
+            }
+        };
+        if let Some((session, warning)) = existing_ro {
+            let db = self.database.clone();
+            let sid = session.id.clone();
+            let still_in_use = tokio::task::spawn_blocking(move || {
+                bob_kernel::session_in_use(&db, &sid).unwrap_or(false)
+            })
+            .await
+            .unwrap_or(true);
+            let workspace_ok = PathBuf::from(&session.workspace).is_dir();
+            if still_in_use || !workspace_ok {
+                let thread = session.thread.clone();
+                let view = self
+                    .with_catalog(move |c| c.transcript(Some(thread), None, PAGE_LIMIT))
+                    .await?;
+                return Ok(Some(OpenedSessionDto {
+                    mode: "read_only".into(),
+                    session,
+                    view,
+                    metadata: None,
+                    models: Vec::new(),
+                    warning,
+                }));
+            }
+            // Lease freed! Remove the read-only watcher and upgrade below.
+            let removed = self.sessions.lock().await.remove(&session_id);
+            shutdown_session(removed).await;
         }
+
+        let my_gen = self.next_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.open_gens
+            .lock()
+            .await
+            .insert(session_id.clone(), my_gen);
 
         let db = self.database.clone();
         let sid = SessionId(session_id.clone());
@@ -255,7 +358,7 @@ impl DesktopState {
             })
             .await?;
 
-        if self.open_gen.load(Ordering::SeqCst) != my_gen {
+        if !self.is_current_gen(&session_id, my_gen).await {
             return Ok(None);
         }
 
@@ -286,7 +389,7 @@ impl DesktopState {
         };
         match application::open_with_titles(options, true).await {
             Ok(app) => {
-                if self.open_gen.load(Ordering::SeqCst) != my_gen {
+                if !self.is_current_gen(&session_id, my_gen).await {
                     tokio::spawn(async move {
                         let _ = app.handle.shutdown().await;
                     });
@@ -295,7 +398,7 @@ impl DesktopState {
                 self.attach_live(tauri_app, app, my_gen).await
             }
             Err(error) => {
-                if self.open_gen.load(Ordering::SeqCst) != my_gen {
+                if !self.is_current_gen(&session_id, my_gen).await {
                     return Ok(None);
                 }
                 let warning = format!("Opened in read-only inspect mode ({error:#})");
@@ -312,12 +415,6 @@ impl DesktopState {
         model: Option<String>,
         reasoning: Option<String>,
     ) -> Result<OpenedSessionDto> {
-        let my_gen = self.open_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        let previous = self.active.lock().await.take();
-        if previous.is_some() {
-            tokio::spawn(shutdown_session(previous));
-        }
-
         let workspace_path = PathBuf::from(workspace.trim());
         anyhow::ensure!(
             workspace_path.is_dir(),
@@ -342,6 +439,9 @@ impl DesktopState {
             page_size: PAGE_LIMIT,
         };
         let app = application::open_with_titles(options, true).await?;
+        let sid = app.session.id.0.clone();
+        let my_gen = self.next_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.open_gens.lock().await.insert(sid, my_gen);
         self.attach_live(tauri_app, app, my_gen)
             .await?
             .ok_or_else(|| anyhow!("session creation superseded"))
@@ -354,18 +454,19 @@ impl DesktopState {
         my_gen: u64,
     ) -> Result<Option<OpenedSessionDto>> {
         let session = app.session.clone();
+        let sid = session.id.0.clone();
         let thread = session.thread.clone();
         let (view, metadata) = tokio::join!(
             app.handle
                 .transcript(Some(thread.clone()), None, PAGE_LIMIT),
             app.handle
-                .metadata_snapshot(session.id.clone(), thread, Vec::new())
+                .metadata_snapshot(session.id.clone(), thread.clone(), Vec::new())
         );
         let view = view?;
         let metadata = metadata.ok();
         let models = app.provider.models();
 
-        if self.open_gen.load(Ordering::SeqCst) != my_gen {
+        if !self.is_current_gen(&sid, my_gen).await {
             tokio::spawn(async move {
                 let _ = app.handle.shutdown().await;
             });
@@ -374,29 +475,110 @@ impl DesktopState {
 
         let mut rx = app.handle.subscribe();
         let emitter = tauri_app.clone();
+        let watch_sid = sid.clone();
+        let watch_session_id = session.id.clone();
+        let watch_thread = thread.clone();
+        let watch_handle = app.handle.clone();
         let watcher = tokio::spawn(async move {
-            let initial = LiveSnapshotDto::from(rx.borrow_and_update().as_ref());
-            let _ = emitter.emit("bob:live", &initial);
-            while rx.changed().await.is_ok() {
-                let dto = LiveSnapshotDto::from(rx.borrow_and_update().as_ref());
+            let mut last_checked_seq: Option<i64> = None;
+            let mut last_status: Option<(String, usize, Option<String>)> = None;
+            loop {
+                let snap = rx.borrow_and_update().clone();
+                let dto = LiveSnapshotDto::from_snapshot(watch_sid.clone(), &snap);
                 let _ = emitter.emit("bob:live", &dto);
+
+                let has_active_attempt = snap
+                    .attempts
+                    .iter()
+                    .any(|attempt| attempt.settled_sequence.is_none());
+
+                let next_state = if let Some(err_text) = snap.error.clone() {
+                    Some(("failed".to_string(), 0usize, Some(err_text)))
+                } else if has_active_attempt {
+                    Some(("working".to_string(), 0usize, None))
+                } else if last_checked_seq != Some(snap.sequence) {
+                    last_checked_seq = Some(snap.sequence);
+                    let (v, m) = tokio::join!(
+                        watch_handle.transcript(Some(watch_thread.clone()), None, 1),
+                        watch_handle.metadata_snapshot(
+                            watch_session_id.clone(),
+                            watch_thread.clone(),
+                            Vec::new()
+                        )
+                    );
+                    let (
+                        mut waiting_count,
+                        mut any_waiting,
+                        mut any_working,
+                        mut any_failed,
+                        mut view_err,
+                    ) = (0usize, false, false, false, None);
+                    if let Ok(v) = v {
+                        waiting_count += v.decisions.len();
+                        any_waiting = v.threads.iter().any(|t| t.needs_approval);
+                        any_working = v.threads.iter().any(|t| {
+                            matches!(t.state, ThreadState::Active | ThreadState::Stopping)
+                        });
+                        any_failed = v.threads.iter().any(|t| t.state == ThreadState::Failed);
+                        view_err = v.error;
+                    }
+                    if let Ok(m) = m {
+                        waiting_count += m.controls.questions.len() + m.controls.plans.len();
+                    }
+                    if waiting_count > 0 || any_waiting {
+                        Some(("waiting".to_string(), waiting_count.max(1), None))
+                    } else if any_working {
+                        Some(("working".to_string(), 0, None))
+                    } else if any_failed {
+                        Some(("failed".to_string(), 0, view_err))
+                    } else {
+                        Some(("idle".to_string(), 0, None))
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(state_tuple) = next_state {
+                    if last_status.as_ref() != Some(&state_tuple) {
+                        last_status = Some(state_tuple.clone());
+                        let _ = emitter.emit(
+                            "bob:session-status",
+                            &SessionStatusEventDto {
+                                session_id: watch_sid.clone(),
+                                status: state_tuple.0,
+                                waiting_count: state_tuple.1,
+                                error: state_tuple.2,
+                            },
+                        );
+                    }
+                }
+
+                if rx.changed().await.is_err() {
+                    break;
+                }
             }
         });
 
-        let sid = session.id.0.clone();
-        let mut guard = self.active.lock().await;
-        if self.open_gen.load(Ordering::SeqCst) != my_gen {
-            watcher.abort();
-            tokio::spawn(async move {
-                let _ = app.handle.shutdown().await;
-            });
-            return Ok(None);
+        let previous = {
+            let mut guard = self.sessions.lock().await;
+            if !self.is_current_gen(&sid, my_gen).await {
+                watcher.abort();
+                tokio::spawn(async move {
+                    let _ = app.handle.shutdown().await;
+                });
+                return Ok(None);
+            }
+            guard.insert(
+                sid,
+                ActiveSession::Live {
+                    app: Box::new(app),
+                    watcher,
+                },
+            )
+        };
+        if previous.is_some() {
+            tokio::spawn(shutdown_session(previous));
         }
-        *guard = Some(ActiveSession::Live {
-            session_id: sid,
-            app: Box::new(app),
-            watcher,
-        });
         Ok(Some(OpenedSessionDto {
             mode: "live".into(),
             session,
@@ -414,6 +596,7 @@ impl DesktopState {
         warning: Option<String>,
         my_gen: u64,
     ) -> Result<Option<OpenedSessionDto>> {
+        let sid = session.id.0.clone();
         let thread = session.thread.clone();
         let view = self
             .with_catalog({
@@ -422,13 +605,13 @@ impl DesktopState {
             })
             .await?;
 
-        if self.open_gen.load(Ordering::SeqCst) != my_gen {
+        if !self.is_current_gen(&sid, my_gen).await {
             return Ok(None);
         }
 
         let initial_seq = view.sequence;
         let emitter = tauri_app.clone();
-        let session_id = session.id.0.clone();
+        let session_id = sid.clone();
         let catalog_slot = self.catalog.clone();
         let db = self.database.clone();
         let watcher = tokio::spawn(async move {
@@ -468,16 +651,24 @@ impl DesktopState {
             }
         });
 
-        let sid = session.id.0.clone();
-        let mut guard = self.active.lock().await;
-        if self.open_gen.load(Ordering::SeqCst) != my_gen {
-            watcher.abort();
-            return Ok(None);
+        let previous = {
+            let mut guard = self.sessions.lock().await;
+            if !self.is_current_gen(&sid, my_gen).await {
+                watcher.abort();
+                return Ok(None);
+            }
+            guard.insert(
+                sid,
+                ActiveSession::ReadOnly {
+                    session: Box::new(session.clone()),
+                    warning: warning.clone(),
+                    watcher,
+                },
+            )
+        };
+        if previous.is_some() {
+            tokio::spawn(shutdown_session(previous));
         }
-        *guard = Some(ActiveSession::ReadOnly {
-            session_id: sid,
-            watcher,
-        });
         Ok(Some(OpenedSessionDto {
             mode: "read_only".into(),
             session,
@@ -490,19 +681,14 @@ impl DesktopState {
 
     pub async fn get_view(
         &self,
+        session_id: Option<String>,
         thread_id: String,
         before: Option<i64>,
         limit: Option<usize>,
     ) -> Result<View> {
         let limit = limit.unwrap_or(PAGE_LIMIT).clamp(1, 200);
         let thread = ThreadId(thread_id);
-        let handle = {
-            let guard = self.active.lock().await;
-            match guard.as_ref() {
-                Some(ActiveSession::Live { app, .. }) => Some(app.handle.clone()),
-                _ => None,
-            }
-        };
+        let handle = self.try_live_handle(session_id.as_deref()).await;
         if let Some(handle) = handle {
             if let Ok(view) = handle.transcript(Some(thread.clone()), before, limit).await {
                 return Ok(view);
@@ -512,18 +698,16 @@ impl DesktopState {
             .await
     }
 
-    pub async fn get_metadata(&self, thread_id: String) -> Result<Option<MetadataSnapshot>> {
-        let (handle, session_id) = {
-            let guard = self.active.lock().await;
-            match guard.as_ref() {
-                Some(ActiveSession::Live { app, .. }) => {
-                    (app.handle.clone(), app.session.id.clone())
-                }
-                _ => return Ok(None),
-            }
+    pub async fn get_metadata(
+        &self,
+        session_id: Option<String>,
+        thread_id: String,
+    ) -> Result<Option<MetadataSnapshot>> {
+        let Some((handle, sid)) = self.try_live_session(session_id.as_deref()).await else {
+            return Ok(None);
         };
         let snapshot = handle
-            .metadata_snapshot(session_id, ThreadId(thread_id), Vec::new())
+            .metadata_snapshot(sid, ThreadId(thread_id), Vec::new())
             .await?;
         Ok(Some(snapshot))
     }
@@ -564,12 +748,28 @@ impl DesktopState {
         .await
     }
 
+    pub async fn get_attachment(
+        &self,
+        session_id: Option<String>,
+        attachment_id: String,
+    ) -> Result<AttachmentData> {
+        let id = ArtifactId(attachment_id);
+        if let Some(handle) = self.try_live_handle(session_id.as_deref()).await {
+            if let Ok(data) = handle.attachment(id.clone()).await {
+                return Ok(data);
+            }
+        }
+        self.with_catalog(move |catalog| catalog.attachment(id))
+            .await
+    }
+
     pub async fn get_approval_options(
         &self,
+        session_id: Option<String>,
         operation_id: String,
         revision: i64,
     ) -> Result<ApprovalOptions> {
-        let handle = self.live_handle().await?;
+        let handle = self.live_handle(session_id.as_deref()).await?;
         handle
             .approval_options(OperationId(operation_id), revision)
             .await
@@ -577,12 +777,39 @@ impl DesktopState {
 
     pub async fn submit_message(
         &self,
+        session_id: Option<String>,
         thread_id: String,
         text: String,
         steer: bool,
+        attachments: Option<Vec<ImageAttachmentInput>>,
     ) -> Result<Receipt> {
-        let handle = self.live_handle().await?;
-        let command = if steer {
+        let handle = self.live_handle(session_id.as_deref()).await?;
+        let images: Vec<ImageAttachment> = attachments
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| ImageAttachment {
+                media_type: a.media_type,
+                filename: a.filename,
+                data_base64: a.data_base64,
+            })
+            .collect();
+        let command = if !images.is_empty() {
+            if steer {
+                Command::SteerWithAttachments {
+                    id: CommandId::new(),
+                    thread: ThreadId(thread_id),
+                    text,
+                    attachments: images,
+                }
+            } else {
+                Command::SubmitWithAttachments {
+                    id: CommandId::new(),
+                    thread: ThreadId(thread_id),
+                    text,
+                    attachments: images,
+                }
+            }
+        } else if steer {
             Command::Steer {
                 id: CommandId::new(),
                 thread: ThreadId(thread_id),
@@ -598,8 +825,12 @@ impl DesktopState {
         handle.command(command).await
     }
 
-    pub async fn stop_thread(&self, thread_id: String) -> Result<Receipt> {
-        let handle = self.live_handle().await?;
+    pub async fn stop_thread(
+        &self,
+        session_id: Option<String>,
+        thread_id: String,
+    ) -> Result<Receipt> {
+        let handle = self.live_handle(session_id.as_deref()).await?;
         handle
             .command(Command::StopThread {
                 id: CommandId::new(),
@@ -608,8 +839,12 @@ impl DesktopState {
             .await
     }
 
-    pub async fn resume_thread(&self, thread_id: String) -> Result<Receipt> {
-        let handle = self.live_handle().await?;
+    pub async fn resume_thread(
+        &self,
+        session_id: Option<String>,
+        thread_id: String,
+    ) -> Result<Receipt> {
+        let handle = self.live_handle(session_id.as_deref()).await?;
         handle
             .command(Command::Resume {
                 id: CommandId::new(),
@@ -618,8 +853,12 @@ impl DesktopState {
             .await
     }
 
-    pub async fn compact_thread(&self, thread_id: String) -> Result<Receipt> {
-        let handle = self.live_handle().await?;
+    pub async fn compact_thread(
+        &self,
+        session_id: Option<String>,
+        thread_id: String,
+    ) -> Result<Receipt> {
+        let handle = self.live_handle(session_id.as_deref()).await?;
         let ctx = handle.context(ThreadId(thread_id.clone())).await?;
         handle
             .command(Command::Compact {
@@ -630,8 +869,60 @@ impl DesktopState {
             .await
     }
 
-    pub async fn stop_job(&self, job_id: String) -> Result<Receipt> {
-        let handle = self.live_handle().await?;
+    pub async fn clear_thread(
+        &self,
+        session_id: Option<String>,
+        thread_id: String,
+    ) -> Result<Receipt> {
+        let handle = self.live_handle(session_id.as_deref()).await?;
+        let ctx = handle.context(ThreadId(thread_id.clone())).await?;
+        handle
+            .command(Command::ClearContext {
+                id: CommandId::new(),
+                thread: ThreadId(thread_id),
+                expected_epoch: ctx.epoch,
+            })
+            .await
+    }
+
+    pub async fn unwind_thread(
+        &self,
+        session_id: Option<String>,
+        thread_id: String,
+    ) -> Result<Receipt> {
+        let handle = self.live_handle(session_id.as_deref()).await?;
+        handle
+            .command(Command::Unwind {
+                id: CommandId::new(),
+                thread: ThreadId(thread_id),
+            })
+            .await
+    }
+
+    pub async fn get_job_output(
+        &self,
+        session_id: Option<String>,
+        job_id: String,
+    ) -> Result<String> {
+        let handle = self.live_handle(session_id.as_deref()).await?;
+        let job = JobId(job_id);
+        let mut out = String::new();
+        let mut offset = 0usize;
+        while out.len() < MAX_FULL_TEXT_BYTES {
+            let page = handle
+                .job_output(job.clone(), offset, FULL_TEXT_CHUNK)
+                .await?;
+            out.push_str(&page.text);
+            match page.next_offset {
+                Some(next) if next > offset => offset = next,
+                _ => break,
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn stop_job(&self, session_id: Option<String>, job_id: String) -> Result<Receipt> {
+        let handle = self.live_handle(session_id.as_deref()).await?;
         handle
             .command(Command::StopJob {
                 id: CommandId::new(),
@@ -642,12 +933,13 @@ impl DesktopState {
 
     pub async fn decide_approval(
         &self,
+        session_id: Option<String>,
         operation_id: String,
         revision: i64,
         approve: bool,
         grant: Option<PermissionGrant>,
     ) -> Result<Receipt> {
-        let handle = self.live_handle().await?;
+        let handle = self.live_handle(session_id.as_deref()).await?;
         handle
             .command(Command::DecideWithGrant {
                 id: CommandId::new(),
@@ -661,11 +953,12 @@ impl DesktopState {
 
     pub async fn answer_question(
         &self,
+        session_id: Option<String>,
         operation_id: String,
         revision: i64,
         answer: String,
     ) -> Result<Receipt> {
-        let handle = self.live_handle().await?;
+        let handle = self.live_handle(session_id.as_deref()).await?;
         handle
             .command(Command::AnswerQuestion {
                 id: CommandId::new(),
@@ -678,12 +971,13 @@ impl DesktopState {
 
     pub async fn decide_plan(
         &self,
+        session_id: Option<String>,
         operation_id: String,
         revision: i64,
         approve: bool,
         feedback: Option<String>,
     ) -> Result<Receipt> {
-        let handle = self.live_handle().await?;
+        let handle = self.live_handle(session_id.as_deref()).await?;
         handle
             .command(Command::DecidePlan {
                 id: CommandId::new(),
@@ -695,46 +989,34 @@ impl DesktopState {
             .await
     }
 
-    pub async fn set_permission_mode(&self, mode: PermissionMode) -> Result<Receipt> {
-        let (handle, session_id) = {
-            let guard = self.active.lock().await;
-            match guard.as_ref() {
-                Some(ActiveSession::Live { app, .. }) => {
-                    (app.handle.clone(), app.session.id.clone())
-                }
-                _ => anyhow::bail!("no interactive session is open"),
-            }
-        };
-        let session = handle.session(session_id.clone()).await?;
+    pub async fn set_permission_mode(
+        &self,
+        session_id: Option<String>,
+        mode: PermissionMode,
+    ) -> Result<Receipt> {
+        let (handle, sid) = self.live_session(session_id.as_deref()).await?;
+        let session = handle.session(sid.clone()).await?;
         let mut permissions = session.permissions;
         permissions.mode = mode;
         handle
             .command(Command::SetPermissions {
                 id: CommandId::new(),
-                session: session_id,
+                session: sid,
                 permissions,
                 expected_revision: session.policy_revision,
             })
             .await
     }
 
-    pub async fn set_yolo(&self, enabled: bool) -> Result<Receipt> {
-        let (handle, session_id) = {
-            let guard = self.active.lock().await;
-            match guard.as_ref() {
-                Some(ActiveSession::Live { app, .. }) => {
-                    (app.handle.clone(), app.session.id.clone())
-                }
-                _ => anyhow::bail!("no interactive session is open"),
-            }
-        };
-        let session = handle.session(session_id.clone()).await?;
+    pub async fn set_yolo(&self, session_id: Option<String>, enabled: bool) -> Result<Receipt> {
+        let (handle, sid) = self.live_session(session_id.as_deref()).await?;
+        let session = handle.session(sid.clone()).await?;
         let mut policy = session.policy;
         policy.yolo = enabled;
         handle
             .command(Command::SetPolicy {
                 id: CommandId::new(),
-                session: session_id,
+                session: sid,
                 policy,
                 expected_revision: session.policy_revision,
             })
@@ -743,21 +1025,14 @@ impl DesktopState {
 
     pub async fn set_model(
         &self,
+        session_id: Option<String>,
         thread_id: String,
         model: String,
         reasoning: Option<String>,
     ) -> Result<SessionSnapshot> {
-        let (handle, provider, session_id) = {
-            let guard = self.active.lock().await;
-            match guard.as_ref() {
-                Some(ActiveSession::Live { app, .. }) => (
-                    app.handle.clone(),
-                    app.provider.clone(),
-                    app.session.id.clone(),
-                ),
-                _ => anyhow::bail!("no interactive session is open"),
-            }
-        };
+        let (handle, provider, sid) = self
+            .live_session_with_provider(session_id.as_deref())
+            .await?;
         let thread = ThreadId(thread_id);
         let ctx = handle.context(thread.clone()).await?;
         let mut profile = ctx.profile;
@@ -779,7 +1054,7 @@ impl DesktopState {
                 expected_revision: ctx.profile_revision,
             })
             .await?;
-        handle.session(session_id).await
+        handle.session(sid).await
     }
 
     pub async fn get_stats(&self, days: Option<u32>) -> Result<Stats> {
@@ -789,22 +1064,382 @@ impl DesktopState {
         self.with_catalog(move |catalog| catalog.stats(days)).await
     }
 
-    pub async fn get_diagnose(&self) -> Result<Diagnosis> {
-        let (handle, session_id) = {
-            let guard = self.active.lock().await;
-            match guard.as_ref() {
-                Some(ActiveSession::Live { app, .. }) => {
-                    (app.handle.clone(), app.session.id.clone())
-                }
-                _ => anyhow::bail!("open an interactive session to run /diagnose"),
-            }
-        };
-        handle.diagnose(session_id).await
+    pub async fn get_diagnose(&self, session_id: Option<String>) -> Result<Diagnosis> {
+        let (handle, sid) = self.live_session(session_id.as_deref()).await?;
+        handle.diagnose(sid).await
     }
 
-    async fn live_handle(&self) -> Result<bob_kernel::Handle> {
-        let guard = self.active.lock().await;
-        match guard.as_ref() {
+    pub async fn voice_status(&self, workspace: Option<String>) -> Result<VoiceStatusDto> {
+        let installing_model = self.voice_installing.lock().ok().and_then(|g| g.clone());
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            let ws = workspace
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(|| self.default_workspace.clone());
+            let status = tokio::task::spawn_blocking(move || bob::voice::inspect(&ws))
+                .await
+                .context("voice inspect panicked")??;
+            Ok(VoiceStatusDto {
+                supported: status.supported,
+                installed_models: status.installed_models,
+                available_models: status
+                    .available_models
+                    .into_iter()
+                    .map(|m| VoiceModelDto {
+                        name: m.name,
+                        summary: m.summary,
+                        bytes: m.bytes,
+                        installed: m.installed,
+                    })
+                    .collect(),
+                active_model: status.active_model,
+                configured_model: status.configured_model,
+                installing_model,
+            })
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            let _ = workspace;
+            Ok(VoiceStatusDto {
+                supported: false,
+                installed_models: Vec::new(),
+                available_models: Vec::new(),
+                active_model: None,
+                configured_model: None,
+                installing_model,
+            })
+        }
+    }
+
+    pub async fn voice_start(
+        &self,
+        tauri_app: &AppHandle,
+        workspace: Option<String>,
+    ) -> Result<()> {
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            let ws = workspace
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(|| self.default_workspace.clone());
+            let (model_info, _) = bob::voice::selected(&ws)?;
+            let model_key = model_info.name.to_owned();
+            let mut guard = self
+                .voice_recorder
+                .lock()
+                .map_err(|_| anyhow!("voice mutex poisoned"))?;
+            if let Some((loaded_key, recorder)) = guard.as_ref() {
+                if loaded_key == &model_key && recorder.try_start() {
+                    return Ok(());
+                }
+            }
+            let emitter = tauri_app.clone();
+            let recorder = bob::voice::Recorder::spawn_with_callback(&ws, move |update| {
+                let dto = match update {
+                    bob::voice::Update::Loading => VoiceEventDto::Loading,
+                    bob::voice::Update::Listening => VoiceEventDto::Listening,
+                    bob::voice::Update::Level(rms) => VoiceEventDto::Level { rms },
+                    bob::voice::Update::Transcribing => VoiceEventDto::Transcribing,
+                    bob::voice::Update::Text(text) => VoiceEventDto::Text { text },
+                    bob::voice::Update::Idle => VoiceEventDto::Idle,
+                    bob::voice::Update::Error(message) => VoiceEventDto::Error { message },
+                };
+                let _ = emitter.emit("bob:voice-event", &dto);
+            })?;
+            recorder.start();
+            *guard = Some((model_key, recorder));
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            let _ = (tauri_app, workspace);
+            anyhow::bail!("local voice dictation is available on macOS and Windows")
+        }
+    }
+
+    pub fn voice_stop(&self) -> Result<()> {
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            let guard = self
+                .voice_recorder
+                .lock()
+                .map_err(|_| anyhow!("voice mutex poisoned"))?;
+            if let Some((_, recorder)) = guard.as_ref() {
+                recorder.stop();
+            }
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            Ok(())
+        }
+    }
+
+    pub fn voice_cancel(&self) -> Result<()> {
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            let guard = self
+                .voice_recorder
+                .lock()
+                .map_err(|_| anyhow!("voice mutex poisoned"))?;
+            if let Some((_, recorder)) = guard.as_ref() {
+                recorder.cancel();
+            }
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            Ok(())
+        }
+    }
+
+    pub async fn voice_set_model(
+        &self,
+        model: String,
+        workspace: Option<String>,
+    ) -> Result<VoiceStatusDto> {
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            let choice = model.clone();
+            tokio::task::spawn_blocking(move || bob::voice::set_model(&choice))
+                .await
+                .context("set voice model panicked")??;
+            if let Ok(mut guard) = self.voice_recorder.lock() {
+                *guard = None;
+            }
+            self.voice_status(workspace).await
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            let _ = (model, workspace);
+            anyhow::bail!("local voice dictation is available on macOS and Windows")
+        }
+    }
+
+    pub async fn voice_install_model(
+        &self,
+        tauri_app: &AppHandle,
+        model: String,
+        workspace: Option<String>,
+    ) -> Result<VoiceStatusDto> {
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            let turbo = match model.trim() {
+                "base.en" => false,
+                "large-v3-turbo" => true,
+                other => anyhow::bail!("unknown voice model {other:?}"),
+            };
+            {
+                let mut guard = self
+                    .voice_installing
+                    .lock()
+                    .map_err(|_| anyhow!("voice install mutex poisoned"))?;
+                if let Some(active) = guard.as_ref() {
+                    anyhow::bail!("already downloading {active}");
+                }
+                *guard = Some(model.clone());
+            }
+            let emitter = tauri_app.clone();
+            let model_name = model.clone();
+            let result = bob::voice::install_with_progress(turbo, None, |phase, done, total| {
+                let _ = emitter.emit(
+                    "bob:voice-install-progress",
+                    &VoiceInstallProgressDto {
+                        model: model_name.clone(),
+                        phase: phase.to_owned(),
+                        done_bytes: done,
+                        total_bytes: total,
+                        message: None,
+                    },
+                );
+            })
+            .await;
+            if let Ok(mut guard) = self.voice_installing.lock() {
+                *guard = None;
+            }
+            if let Err(err) = result {
+                let _ = tauri_app.emit(
+                    "bob:voice-install-progress",
+                    &VoiceInstallProgressDto {
+                        model,
+                        phase: "error".into(),
+                        done_bytes: 0,
+                        total_bytes: 0,
+                        message: Some(format!("{err:#}")),
+                    },
+                );
+                return Err(err);
+            }
+            if let Ok(mut guard) = self.voice_recorder.lock() {
+                *guard = None;
+            }
+            self.voice_status(workspace).await
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            let _ = (tauri_app, model, workspace);
+            anyhow::bail!("local voice dictation is available on macOS and Windows")
+        }
+    }
+
+    pub async fn get_git_status(&self, workspace: String) -> Result<GitStatusDto> {
+        let root = PathBuf::from(&workspace);
+        if !root.is_dir() {
+            return Ok(empty_git_status());
+        }
+        let Some(output) = run_git(
+            &root,
+            &[
+                "-c",
+                "core.quotepath=false",
+                "status",
+                "--porcelain=v1",
+                "-b",
+            ],
+        )
+        .await
+        else {
+            return Ok(empty_git_status());
+        };
+        if !output.status.success() {
+            return Ok(empty_git_status());
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        Ok(parse_git_status(&text))
+    }
+
+    pub async fn get_git_diff(&self, workspace: String, path: Option<String>) -> Result<String> {
+        let root = PathBuf::from(&workspace);
+        if !root.is_dir() {
+            return Ok(String::new());
+        }
+        let target = path.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+        let mut args = vec!["-c", "core.quotepath=false", "diff", "HEAD"];
+        if let Some(file) = target {
+            args.push("--");
+            args.push(file);
+        }
+        let diff_out = match run_git(&root, &args).await {
+            Some(out) if out.status.success() => Some(out.stdout),
+            _ => {
+                // Repo with no HEAD commit yet: fall back to unstaged + cached diff.
+                let mut fallback = vec!["-c", "core.quotepath=false", "diff"];
+                if let Some(file) = target {
+                    fallback.push("--");
+                    fallback.push(file);
+                }
+                run_git(&root, &fallback)
+                    .await
+                    .filter(|out| out.status.success())
+                    .map(|out| out.stdout)
+            }
+        };
+
+        if let Some(bytes) = diff_out.filter(|b| !b.is_empty()) {
+            return Ok(truncate_utf8_lossy(&bytes, MAX_GIT_DIFF_BYTES));
+        }
+
+        // Untracked file preview: read safely within workspace and format as all-added diff.
+        if let Some(rel) = target {
+            if let Some(preview) = read_untracked_diff(&root, rel) {
+                return Ok(preview);
+            }
+        }
+        Ok(String::new())
+    }
+
+    pub async fn list_workspace_files(
+        &self,
+        workspace: String,
+        query: String,
+    ) -> Result<Vec<String>> {
+        let root = PathBuf::from(&workspace);
+        if !root.is_dir() {
+            return Ok(Vec::new());
+        }
+        let files = if let Some(out) = run_git(
+            &root,
+            &[
+                "-c",
+                "core.quotepath=false",
+                "ls-files",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+            ],
+        )
+        .await
+        .filter(|o| o.status.success())
+        {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .take(MAX_WORKSPACE_SCAN)
+                .map(ToOwned::to_owned)
+                .collect::<Vec<_>>()
+        } else {
+            let root_clone = root.clone();
+            tokio::task::spawn_blocking(move || walk_workspace_files(&root_clone))
+                .await
+                .unwrap_or_default()
+        };
+        Ok(rank_workspace_files(files, &query, 40))
+    }
+
+    async fn try_live_handle(&self, session_id: Option<&str>) -> Option<bob_kernel::Handle> {
+        let guard = self.sessions.lock().await;
+        if let Some(sid) = session_id {
+            match guard.get(sid) {
+                Some(ActiveSession::Live { app, .. }) => Some(app.handle.clone()),
+                _ => None,
+            }
+        } else if guard.len() == 1 {
+            match guard.values().next() {
+                Some(ActiveSession::Live { app, .. }) => Some(app.handle.clone()),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    async fn try_live_session(
+        &self,
+        session_id: Option<&str>,
+    ) -> Option<(bob_kernel::Handle, SessionId)> {
+        let guard = self.sessions.lock().await;
+        if let Some(sid) = session_id {
+            match guard.get(sid) {
+                Some(ActiveSession::Live { app, .. }) => {
+                    Some((app.handle.clone(), app.session.id.clone()))
+                }
+                _ => None,
+            }
+        } else if guard.len() == 1 {
+            match guard.values().next() {
+                Some(ActiveSession::Live { app, .. }) => {
+                    Some((app.handle.clone(), app.session.id.clone()))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    async fn live_handle(&self, session_id: Option<&str>) -> Result<bob_kernel::Handle> {
+        let guard = self.sessions.lock().await;
+        let entry = match session_id {
+            Some(sid) => guard.get(sid),
+            None if guard.len() == 1 => guard.values().next(),
+            None => None,
+        };
+        match entry {
             Some(ActiveSession::Live { app, .. }) => Ok(app.handle.clone()),
             Some(ActiveSession::ReadOnly { .. }) => {
                 anyhow::bail!("session is open in read-only inspect mode")
@@ -812,12 +1447,62 @@ impl DesktopState {
             None => anyhow::bail!("no active session"),
         }
     }
+
+    async fn live_session(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<(bob_kernel::Handle, SessionId)> {
+        let guard = self.sessions.lock().await;
+        let entry = match session_id {
+            Some(sid) => guard.get(sid),
+            None if guard.len() == 1 => guard.values().next(),
+            None => None,
+        };
+        match entry {
+            Some(ActiveSession::Live { app, .. }) => {
+                Ok((app.handle.clone(), app.session.id.clone()))
+            }
+            Some(ActiveSession::ReadOnly { .. }) => {
+                anyhow::bail!("session is open in read-only inspect mode")
+            }
+            None => anyhow::bail!("no interactive session is open"),
+        }
+    }
+
+    async fn live_session_with_provider(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<(
+        bob_kernel::Handle,
+        bob::provider::ProviderService,
+        SessionId,
+    )> {
+        let guard = self.sessions.lock().await;
+        let entry = match session_id {
+            Some(sid) => guard.get(sid),
+            None if guard.len() == 1 => guard.values().next(),
+            None => None,
+        };
+        match entry {
+            Some(ActiveSession::Live { app, .. }) => Ok((
+                app.handle.clone(),
+                app.provider.clone(),
+                app.session.id.clone(),
+            )),
+            Some(ActiveSession::ReadOnly { .. }) => {
+                anyhow::bail!("session is open in read-only inspect mode")
+            }
+            None => anyhow::bail!("no interactive session is open"),
+        }
+    }
 }
 
-fn active_ids_for(db: &Path, page: &SessionPage) -> Vec<String> {
+fn external_active_ids_for(db: &Path, page: &SessionPage, owned: &HashSet<String>) -> Vec<String> {
     page.sessions
         .iter()
-        .filter(|s| bob_kernel::session_in_use(db, &s.id).unwrap_or(false))
+        .filter(|s| {
+            !owned.contains(&s.id.0) && bob_kernel::session_in_use(db, &s.id).unwrap_or(false)
+        })
         .map(|s| s.id.0.clone())
         .collect()
 }
@@ -832,5 +1517,303 @@ async fn shutdown_session(session: Option<ActiveSession>) {
             watcher.abort();
         }
         None => {}
+    }
+}
+
+const MAX_GIT_DIFF_BYTES: usize = 256 * 1024;
+const MAX_WORKSPACE_SCAN: usize = 8_000;
+const MAX_GIT_FILES: usize = 500;
+const GIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn empty_git_status() -> GitStatusDto {
+    GitStatusDto {
+        is_repo: false,
+        branch: String::new(),
+        ahead: 0,
+        behind: 0,
+        dirty: 0,
+        files: Vec::new(),
+    }
+}
+
+async fn run_git(workspace: &Path, args: &[&str]) -> Option<std::process::Output> {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.arg("-C")
+        .arg(workspace)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    tokio::time::timeout(GIT_TIMEOUT, cmd.output())
+        .await
+        .ok()
+        .and_then(Result::ok)
+}
+
+fn parse_git_status(porcelain: &str) -> GitStatusDto {
+    let mut branch = String::new();
+    let mut ahead = 0u32;
+    let mut behind = 0u32;
+    let mut files = Vec::new();
+    let mut dirty = 0usize;
+
+    for line in porcelain.lines() {
+        if let Some(rest) = line.strip_prefix("## ") {
+            parse_branch_header(rest, &mut branch, &mut ahead, &mut behind);
+            continue;
+        }
+        if line.len() < 4 {
+            continue;
+        }
+        let bytes = line.as_bytes();
+        let x = bytes[0] as char;
+        let y = bytes[1] as char;
+        let raw_path = line[3..].trim();
+        let path = raw_path
+            .rsplit_once(" -> ")
+            .map(|(_, dst)| dst)
+            .unwrap_or(raw_path)
+            .trim_matches('"')
+            .to_string();
+        let untracked = x == '?' && y == '?';
+        let staged = !untracked && x != ' ' && x != '!';
+        let unstaged = !untracked && y != ' ' && y != '!';
+        let status = if untracked {
+            "untracked".to_string()
+        } else if x == 'U' || y == 'U' || (x == 'A' && y == 'A') || (x == 'D' && y == 'D') {
+            "conflict".to_string()
+        } else if x == 'R' || y == 'R' {
+            "renamed".to_string()
+        } else if x == 'A' || y == 'A' {
+            "added".to_string()
+        } else if x == 'D' || y == 'D' {
+            "deleted".to_string()
+        } else {
+            "modified".to_string()
+        };
+        dirty += 1;
+        if files.len() < MAX_GIT_FILES {
+            files.push(GitFileDto {
+                path,
+                status,
+                staged,
+                unstaged,
+                untracked,
+            });
+        }
+    }
+
+    GitStatusDto {
+        is_repo: true,
+        branch,
+        ahead,
+        behind,
+        dirty,
+        files,
+    }
+}
+
+fn parse_branch_header(header: &str, branch: &mut String, ahead: &mut u32, behind: &mut u32) {
+    let head = header.strip_prefix("No commits yet on ").unwrap_or(header);
+    let (main_part, bracket) = match head.split_once(" [") {
+        Some((left, right)) => (left, Some(right.trim_end_matches(']'))),
+        None => (head, None),
+    };
+    let name = main_part
+        .split_once("...")
+        .map(|(local, _)| local)
+        .unwrap_or(main_part)
+        .trim();
+    *branch = if name == "HEAD (no branch)" {
+        "detached".to_string()
+    } else {
+        name.to_string()
+    };
+    if let Some(info) = bracket {
+        for part in info.split(',') {
+            let part = part.trim();
+            if let Some(n) = part.strip_prefix("ahead ") {
+                if let Ok(v) = n.trim().parse::<u32>() {
+                    *ahead = v;
+                }
+            } else if let Some(n) = part.strip_prefix("behind ") {
+                if let Ok(v) = n.trim().parse::<u32>() {
+                    *behind = v;
+                }
+            }
+        }
+    }
+}
+
+fn truncate_utf8_lossy(bytes: &[u8], max_bytes: usize) -> String {
+    if bytes.len() <= max_bytes {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let mut out = String::from_utf8_lossy(&bytes[..max_bytes]).into_owned();
+    out.push_str("\n\n… diff truncated at 256 KiB …\n");
+    out
+}
+
+fn read_untracked_diff(workspace: &Path, rel: &str) -> Option<String> {
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute()
+        || rel_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let root = std::fs::canonicalize(workspace).ok()?;
+    let target = std::fs::canonicalize(root.join(rel_path)).ok()?;
+    if !target.starts_with(&root) || !target.is_file() {
+        return None;
+    }
+    let data = std::fs::read(&target).ok()?;
+    if data.iter().take(4096).any(|&b| b == 0) {
+        return Some(format!("Binary file {rel} ({} bytes)\n", data.len()));
+    }
+    let text = truncate_utf8_lossy(&data, MAX_GIT_DIFF_BYTES / 2);
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = format!(
+        "--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{} @@\n",
+        lines.len()
+    );
+    for line in lines {
+        out.push('+');
+        out.push_str(line);
+        out.push('\n');
+    }
+    Some(out)
+}
+
+fn walk_workspace_files(root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if matches!(
+                name_str.as_ref(),
+                ".git" | "node_modules" | "target" | "dist" | ".next" | ".turbo" | ".venv"
+            ) {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file() {
+                if let Ok(rel) = path.strip_prefix(root) {
+                    out.push(rel.to_string_lossy().replace('\\', "/"));
+                    if out.len() >= MAX_WORKSPACE_SCAN {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn rank_workspace_files(files: Vec<String>, query: &str, limit: usize) -> Vec<String> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        let mut sorted = files;
+        sorted.sort();
+        sorted.truncate(limit);
+        return sorted;
+    }
+    let mut scored: Vec<(i32, String)> = files
+        .into_iter()
+        .filter_map(|path| fuzzy_file_score(&path, &q).map(|score| (score, path)))
+        .collect();
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.len().cmp(&b.1.len()))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    scored.truncate(limit);
+    scored.into_iter().map(|(_, p)| p).collect()
+}
+
+fn fuzzy_file_score(path: &str, query_lower: &str) -> Option<i32> {
+    let lower = path.to_lowercase();
+    let basename = lower.rsplit('/').next().unwrap_or(&lower);
+    if basename == query_lower {
+        return Some(1000);
+    }
+    if basename.starts_with(query_lower) {
+        return Some(800 - (basename.len() as i32).min(200));
+    }
+    if basename.contains(query_lower) {
+        return Some(600 - (basename.len() as i32).min(200));
+    }
+    if lower.contains(query_lower) {
+        return Some(400 - (lower.len() as i32).min(200));
+    }
+    // Subsequence match on path
+    let mut chars = query_lower.chars().peekable();
+    let mut gaps = 0i32;
+    let mut started = false;
+    for ch in lower.chars() {
+        if chars.peek() == Some(&ch) {
+            chars.next();
+            started = true;
+        } else if started {
+            gaps += 1;
+        }
+    }
+    if chars.peek().is_none() {
+        Some(200 - gaps.min(180))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_branch_ahead_behind_and_files() {
+        let sample = "## main...origin/main [ahead 2, behind 1]\n M src/main.rs\nA  src/new.rs\n?? notes.txt\nR  old.rs -> moved.rs\n";
+        let status = parse_git_status(sample);
+        assert!(status.is_repo);
+        assert_eq!(status.branch, "main");
+        assert_eq!(status.ahead, 2);
+        assert_eq!(status.behind, 1);
+        assert_eq!(status.dirty, 4);
+        assert_eq!(status.files[0].path, "src/main.rs");
+        assert!(status.files[0].unstaged && !status.files[0].staged);
+        assert_eq!(status.files[1].status, "added");
+        assert!(status.files[1].staged);
+        assert!(status.files[2].untracked);
+        assert_eq!(status.files[3].path, "moved.rs");
+        assert_eq!(status.files[3].status, "renamed");
+    }
+
+    #[test]
+    fn ranks_basename_matches_ahead_of_subsequences() {
+        let files = vec![
+            "a/b/r/i/d/g/e.txt".to_string(),
+            "apps/desktop/src-tauri/src/bridge.rs".to_string(),
+            "src/bridge_helper.rs".to_string(),
+        ];
+        let ranked = rank_workspace_files(files, "bridge.rs", 10);
+        assert_eq!(ranked[0], "apps/desktop/src-tauri/src/bridge.rs");
     }
 }

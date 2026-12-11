@@ -35,6 +35,63 @@ fn preview(value: &str, limit: usize) -> String {
     result
 }
 
+/// Strips internal Rust/kernel error wrappers from inline tool failure text.
+fn clean_tool_error(raw: &str) -> String {
+    fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+        let head = s.get(..prefix.len())?;
+        if head.eq_ignore_ascii_case(prefix) {
+            Some(s[prefix.len()..].trim_start())
+        } else {
+            None
+        }
+    }
+
+    fn strip_os_error_suffix(line: &str) -> &str {
+        let trimmed = line.trim_end();
+        let Some(without_paren) = trimmed.strip_suffix(')') else {
+            return trimmed;
+        };
+        let Some((head, digits)) = without_paren.rsplit_once("(os error ") else {
+            return trimmed;
+        };
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            head.trim_end()
+        } else {
+            trimmed
+        }
+    }
+
+    let cleaned: Vec<String> = raw
+        .lines()
+        .map(|line| {
+            let mut s = line.trim();
+            loop {
+                if let Some(rest) = strip_prefix_ci(s, "Preparation failed; nothing executed:") {
+                    s = rest;
+                } else if let Some(rest) = strip_prefix_ci(s, "open anchored component:") {
+                    s = rest;
+                } else if let Some(rest) = strip_prefix_ci(s, "Execution failed:") {
+                    s = rest;
+                } else {
+                    break;
+                }
+            }
+            strip_os_error_suffix(s).to_owned()
+        })
+        .collect();
+    cleaned.join("\n").trim().to_owned()
+}
+
+fn is_redundant_create_output(tool_name: &str, text: &str) -> bool {
+    if !matches!(tool_name, "write_file" | "create_file") {
+        return false;
+    }
+    let trimmed = text.trim();
+    !trimmed.contains('\n')
+        && trimmed.starts_with("Created ")
+        && trimmed.contains(" bytes, sha256 ")
+}
+
 pub(super) fn display(name: &str, input: &Value) -> (String, String) {
     let (name, detail) = match name {
         "read_file" => ("Read", arg(input, "path")),
@@ -975,6 +1032,11 @@ pub(super) fn tool_with_input_state(
                 fields.push(("Q", arg(input, "question").into()));
                 if let Some(output) = output {
                     let answer = compact_result(output);
+                    let answer = if failed {
+                        clean_tool_error(&answer)
+                    } else {
+                        answer
+                    };
                     fields.push((
                         if failed { "Error" } else { "A" },
                         if answer == "user dismissed the question without answering" {
@@ -997,7 +1059,11 @@ pub(super) fn tool_with_input_state(
                     if let Some(output) = output {
                         fields.push((
                             if failed { "Error" } else { "Result" },
-                            compact_result(output),
+                            if failed {
+                                clean_tool_error(&compact_result(output))
+                            } else {
+                                compact_result(output)
+                            },
                         ));
                     }
                 }
@@ -1005,7 +1071,15 @@ pub(super) fn tool_with_input_state(
             _ => {
                 if expanded || failed || arg(input, "action") == "list" {
                     if let Some(output) = output {
-                        fields.push((if failed { "Error" } else { "" }, compact_result(output)));
+                        let text = compact_result(output);
+                        fields.push((
+                            if failed { "Error" } else { "" },
+                            if failed {
+                                clean_tool_error(&text)
+                            } else {
+                                text
+                            },
+                        ));
                     }
                 }
             }
@@ -1067,36 +1141,50 @@ pub(super) fn tool_with_input_state(
                         ))
             })
         {
-            push_wrapped(
-                rows,
-                entry,
-                safe(summary).split('\n').map(|line| {
-                    Line::styled(
-                        line.to_owned(),
-                        Style::default().fg(if failed && !shell {
-                            Palette::ERROR()
-                        } else {
-                            Palette::FAINT()
-                        }),
-                    )
-                }),
-                "    ",
-                body_width,
-                PREVIEW,
-            );
+            let rendered_summary = if failed && !shell {
+                clean_tool_error(&safe(summary))
+            } else {
+                safe(summary)
+            };
+            if !rendered_summary.trim().is_empty() {
+                push_wrapped(
+                    rows,
+                    entry,
+                    rendered_summary.split('\n').map(|line| {
+                        Line::styled(
+                            line.to_owned(),
+                            Style::default().fg(if failed && !shell {
+                                Palette::ERROR()
+                            } else {
+                                Palette::FAINT()
+                            }),
+                        )
+                    }),
+                    "    ",
+                    body_width,
+                    PREVIEW,
+                );
+            }
         }
         if let Some(output) = output {
             let body_preview = presentation.and_then(|p| p.body_preview.as_deref());
+            let redundant_create = !failed && is_redundant_create_output(&tool.name, output);
             let structured = serde_json::from_str::<Value>(output)
                 .is_ok_and(|value| value.is_object() || value.is_array())
                 || (result.is_some_and(|result| result.is_preview)
                     && output.trim_start().starts_with(['{', '[']));
-            let source = if !expanded || structured {
+            let raw_source = if redundant_create {
+                body_preview.unwrap_or("")
+            } else if !expanded || structured {
                 body_preview.unwrap_or(output)
             } else {
                 output
             };
-            let source = safe(source);
+            let source = if failed && !shell {
+                clean_tool_error(&safe(raw_source))
+            } else {
+                safe(raw_source)
+            };
             let limit = if expanded { EXPANDED_OUTPUT } else { PREVIEW };
             let lead = if shell { "  │ " } else { "    " };
             if !source.trim_end().is_empty() {
@@ -1136,12 +1224,13 @@ pub(super) fn tool_with_input_state(
                 truncated = cut.is_some();
                 hidden_lines = cut.filter(|cut| cut.lines > 0 && !cut.partial);
             }
-            if result.is_some_and(|result| result.is_preview)
-                || (expanded && structured)
-                || (!expanded
-                    && !structured
-                    && body_preview.is_some_and(|body| !body.is_empty())
-                    && source != safe(output))
+            if !redundant_create
+                && (result.is_some_and(|result| result.is_preview)
+                    || (expanded && structured)
+                    || (!expanded
+                        && !structured
+                        && body_preview.is_some_and(|body| !body.is_empty())
+                        && source != safe(output)))
             {
                 truncated = true;
                 hidden_lines = None;

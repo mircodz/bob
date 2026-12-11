@@ -21,6 +21,19 @@ pub enum ContentBlock {
     Text {
         text: String,
     },
+    Image {
+        media_type: String,
+        /// Base64 image payload when hydrated for provider requests; omitted when persisted by reference.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        data: String,
+        /// Optional kernel artifact ID holding raw image bytes so manifests stay small.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        artifact: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filename: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bytes: Option<usize>,
+    },
     ToolUse {
         id: String,
         name: String,
