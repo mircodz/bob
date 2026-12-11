@@ -154,15 +154,21 @@ jobs:
           name: bob-${{ matrix.target }}
           path: bob-${{ matrix.target }}.tar.gz
           if-no-files-found: error
+      - name: Stage (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          mkdir -p stage
+          cp target/release/bob.exe target/release/bob-exec.exe apps/desktop/src-tauri/target/release/bob-desktop.exe stage/
       - name: Upload (Windows)
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@v4
         with:
           name: bob-${{ matrix.target }}
           path: |
-            target/release/bob.exe
-            target/release/bob-exec.exe
-            apps/desktop/src-tauri/target/release/bob-desktop.exe
+            stage/bob.exe
+            stage/bob-exec.exe
+            stage/bob-desktop.exe
           if-no-files-found: error
 
   # Publishes each push to main that passes every test and build as release
