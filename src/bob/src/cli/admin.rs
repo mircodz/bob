@@ -38,8 +38,10 @@ pub enum Command {
         #[command(subcommand)]
         action: VoiceAction,
     },
-    /// Replace bob and bob-exec with the latest release.
+    /// Replace bob, bob-exec, and bob-desktop with the latest release.
     Update,
+    /// Launch the bob desktop app.
+    Desktop,
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -145,7 +147,29 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
             VoiceAction::Remove => crate::voice::remove(),
         },
         Command::Update => super::update::run().await,
+        Command::Desktop => run_desktop(),
     }
+}
+
+fn run_desktop() -> anyhow::Result<()> {
+    let executable = std::env::current_exe().context("locate the running bob")?;
+    let directory = executable
+        .parent()
+        .context("the running bob has no parent directory")?;
+    let desktop = directory.join(format!("bob-desktop{}", std::env::consts::EXE_SUFFIX));
+    if !desktop.is_file() {
+        anyhow::bail!(
+            "bob-desktop is not installed in {}; run `bob update` to download it",
+            directory.display()
+        );
+    }
+    std::process::Command::new(&desktop)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .with_context(|| format!("launch {}", desktop.display()))?;
+    Ok(())
 }
 
 async fn run_login(which: &str) -> anyhow::Result<()> {

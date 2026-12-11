@@ -44,7 +44,10 @@ pub(super) fn display(name: &str, input: &Value) -> (String, String) {
         }
         "read_history" => (
             "Read history",
-            input["thread_id"].as_str().unwrap_or("self"),
+            input["view"]
+                .as_str()
+                .or(input["thread_id"].as_str())
+                .unwrap_or(""),
         ),
         "write_file" | "create_file" => ("Write", arg(input, "path")),
         "edit_file" | "multi_edit" => ("Edit", arg(input, "path")),
@@ -908,35 +911,47 @@ pub(super) fn tool_with_input_state(
     let mut truncated = false;
     let mut hidden_lines = None;
     let history = tool.name == "read_history" && !failed;
-    let full_work_output =
-        work.as_ref().is_some_and(|work| work.structured) || (history && output.is_some());
+    let full_work_output = work.as_ref().is_some_and(|work| work.structured)
+        || (history && expanded && output.is_some());
     if history {
-        if let Some(output) = output {
-            let value = serde_json::from_str::<Value>(output).ok();
-            let summary = value
-                .as_ref()
-                .and_then(|value| value["entries"].as_array())
-                .map_or_else(
-                    || "Retained history page".to_owned(),
-                    |entries| format!("{} history entries", entries.len()),
+        if expanded {
+            if let Some(output) = output {
+                let value = serde_json::from_str::<Value>(output).ok();
+                let summary = value
+                    .as_ref()
+                    .and_then(|value| value["entries"].as_array())
+                    .map_or_else(
+                        || "Retained history page".to_owned(),
+                        |entries| {
+                            format!(
+                                "{} history {}",
+                                entries.len(),
+                                if entries.len() == 1 {
+                                    "entry"
+                                } else {
+                                    "entries"
+                                }
+                            )
+                        },
+                    );
+                let more = value.as_ref().is_some_and(|value| {
+                    !value["next_cursor"].is_null() || !value["next_offset"].is_null()
+                });
+                push_wrapped(
+                    rows,
+                    entry,
+                    [Line::styled(
+                        format!(
+                            "{summary}{}",
+                            if more { " · more pages available" } else { "" }
+                        ),
+                        Style::default().fg(Palette::FAINT()),
+                    )],
+                    "    ",
+                    body_width,
+                    PREVIEW,
                 );
-            let more = value.as_ref().is_some_and(|value| {
-                !value["next_cursor"].is_null() || !value["next_offset"].is_null()
-            });
-            push_wrapped(
-                rows,
-                entry,
-                [Line::styled(
-                    format!(
-                        "{summary}{}",
-                        if more { " · more pages available" } else { "" }
-                    ),
-                    Style::default().fg(Palette::FAINT()),
-                )],
-                "    ",
-                body_width,
-                PREVIEW,
-            );
+            }
         }
     } else if let Some(work) = work {
         truncated = push_wrapped(

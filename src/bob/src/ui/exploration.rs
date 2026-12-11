@@ -37,7 +37,13 @@ pub(super) fn group_indices(entries: &[Entry]) -> Vec<Vec<usize>> {
                 continue;
             }
             match tool.name.as_str() {
-                "read_file" | "grep" | "glob" | "list_dir" => run.push(index),
+                "read_file"
+                | "grep"
+                | "glob"
+                | "list_dir"
+                | "read_history"
+                | "read_conversation"
+                | "search_conversation" => run.push(index),
                 _ => finish(&mut run, &mut groups),
             }
         } else if !(entry.kind == EntryKind::Assistant
@@ -78,6 +84,7 @@ impl Group<'_> {
         let mut files = HashSet::new();
         let mut directories = HashSet::new();
         let mut searches = 0;
+        let mut history_reads = 0;
         let mut errors = 0;
         let mut running = None;
         for (index, entry) in self.entries.iter().enumerate() {
@@ -90,6 +97,9 @@ impl Group<'_> {
                 }
                 "list_dir" => {
                     directories.insert(tool.input_preview["path"].as_str().unwrap_or("."));
+                }
+                "read_history" | "read_conversation" | "search_conversation" => {
+                    history_reads += 1;
                 }
                 _ => searches += 1,
             }
@@ -110,6 +120,7 @@ impl Group<'_> {
             (files.len(), "file", "files"),
             (searches, "search", "searches"),
             (directories.len(), "directory", "directories"),
+            (history_reads, "history read", "history reads"),
         ] {
             if count > 0 {
                 counts.push(format!("{count} {}", if count == 1 { one } else { many }));

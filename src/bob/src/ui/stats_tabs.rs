@@ -231,146 +231,6 @@ fn draw_projects(
     }
 }
 
-fn draw_sessions(
-    frame: &mut Frame,
-    view: &mut StatsView,
-    stats: &Stats,
-    area: Rect,
-    hits: &mut Vec<Hit>,
-) {
-    let width = area.width as usize;
-    let dim = Style::default().fg(Palette::DIM());
-    let faint = Style::default().fg(Palette::FAINT());
-
-    let filter_row = row(area, 0);
-    hits.push(Hit {
-        area: filter_row,
-        action: HitAction::StatsFilter,
-    });
-    let mut filter_spans = vec![Span::styled("   Filter: ", dim)];
-    if view.filtering {
-        filter_spans.push(Span::styled(safe(&view.query), text()));
-        filter_spans.push(Span::styled("▌", Style::default().fg(Palette::ACCENT())));
-    } else if !view.query.is_empty() {
-        filter_spans.push(Span::styled(safe(&view.query), text()));
-    } else {
-        filter_spans.push(Span::styled("/ to filter", faint));
-    }
-    if let Some(project) = &view.project_filter {
-        filter_spans.push(Span::styled(
-            format!("   [project: {}]", project_leaf(project)),
-            Style::default().fg(Palette::ACCENT()),
-        ));
-    }
-    let sort_label = format!("sorted by {}", view.sort.label());
-    let left_w: usize = filter_spans.iter().map(Span::width).sum();
-    if left_w + 2 + sort_label.width() <= width {
-        filter_spans.push(Span::raw(" ".repeat(width - left_w - sort_label.width())));
-        filter_spans.push(Span::styled(sort_label, faint));
-    }
-    frame.render_widget(Paragraph::new(Line::from(filter_spans)), filter_row);
-
-    let sessions = filtered_sessions(stats, &view.query, view.project_filter.as_deref(), view.sort);
-    if sessions.is_empty() {
-        frame.render_widget(
-            Paragraph::new("   No matching sessions.").style(dim),
-            row(area, 2),
-        );
-        return;
-    }
-
-    let proj_col = 14usize;
-    let title_col = width.saturating_sub(proj_col + 39).clamp(12, 60);
-    let header = format!(
-        "     {:<13} {:<proj_col$} {:<title_col$} {:>8} {:>9}",
-        "Last active", "Project", "Title", "Prompts", "Requests"
-    );
-    if area.height >= 3 {
-        frame.render_widget(
-            Paragraph::new(fit_text(&header, width))
-                .style(Style::default().fg(Palette::HEADING()).add_modifier(Modifier::BOLD)),
-            row(area, 2),
-        );
-    }
-
-    let list_top = area.y.saturating_add(3);
-    let detail_h = u16::from(area.height >= 6) * 2;
-    let list_bottom = area.bottom().saturating_sub(detail_h);
-    let list_h = list_bottom.saturating_sub(list_top) as usize;
-    view.sessions.clamp(sessions.len());
-    let window = view.sessions.window(sessions.len(), list_h.max(1));
-    for (row_offset, idx) in window.enumerate() {
-        let y = list_top + row_offset as u16;
-        if y >= list_bottom {
-            break;
-        }
-        let item = sessions[idx];
-        let selected = view.sessions.selected == idx;
-        let row_rect = Rect::new(area.x, y, area.width, 1);
-        hits.push(Hit {
-            area: row_rect,
-            action: HitAction::StatsRow(idx),
-        });
-        let bg = if selected {
-            Palette::SELECTED_BG()
-        } else {
-            Palette::BG()
-        };
-        let marker = if selected { "   › " } else { "     " };
-        let stamp = fit_text(&timestamp_label(item.last_active, stats.today), 13);
-        let stamp_pad = " ".repeat(13usize.saturating_sub(stamp.width()));
-        let proj = fit_text(&project_leaf(&item.workspace), proj_col);
-        let proj_pad = " ".repeat(proj_col.saturating_sub(proj.width()));
-        let title_raw = if item.title.trim().is_empty() {
-            "Untitled"
-        } else {
-            item.title.as_str()
-        };
-        let title = fit_text(&single_line(title_raw), title_col);
-        let title_pad = " ".repeat(title_col.saturating_sub(title.width()));
-        let spans = vec![
-            Span::styled(
-                marker,
-                Style::default()
-                    .fg(Palette::ACCENT())
-                    .bg(bg)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(format!("{stamp}{stamp_pad} "), dim.bg(bg)),
-            Span::styled(format!("{proj}{proj_pad} "), dim.bg(bg)),
-            Span::styled(
-                format!("{title}{title_pad}"),
-                if selected { bold().bg(bg) } else { text().bg(bg) },
-            ),
-            Span::styled(format!(" {:>8}", commas(item.prompts)), text().bg(bg)),
-            Span::styled(format!(" {:>9}", commas(item.requests)), text().bg(bg)),
-        ];
-        frame.render_widget(
-            Paragraph::new(Line::from(spans)).style(Style::default().bg(bg)),
-            row_rect,
-        );
-    }
-
-    if detail_h > 0 {
-        if let Some(selected) = sessions.get(view.sessions.selected) {
-            let detail = format!(
-                "   {} · {} tokens · {} {} · {} {} · id {}",
-                project_short(&selected.workspace),
-                compact_num(selected.tokens),
-                commas(selected.agents),
-                plural(selected.agents, "agent", "agents"),
-                commas(selected.prompts),
-                plural(selected.prompts, "prompt", "prompts"),
-                &selected.id.0[..selected.id.0.len().min(8)],
-            );
-            frame.render_widget(
-                Paragraph::new(fit_text(&detail, width)).style(dim),
-                Rect::new(area.x, area.bottom() - 1, area.width, 1),
-            );
-        }
-    }
-}
-
 fn grouped_tools(raw: &[ToolStats]) -> Vec<ToolStats> {
     let mut map: std::collections::BTreeMap<String, (u64, u64)> = std::collections::BTreeMap::new();
     for tool in raw {
@@ -394,33 +254,6 @@ fn grouped_tools(raw: &[ToolStats]) -> Vec<ToolStats> {
             .then_with(|| a.name.cmp(&b.name))
     });
     list
-}
-
-fn filtered_sessions<'a>(
-    stats: &'a Stats,
-    query: &str,
-    project: Option<&str>,
-    sort: Sort,
-) -> Vec<&'a SessionStats> {
-    let needle = query.trim().to_lowercase();
-    let mut out: Vec<&SessionStats> = stats
-        .session_list
-        .iter()
-        .filter(|s| project.is_none_or(|p| s.workspace == p))
-        .filter(|s| {
-            needle.is_empty()
-                || s.title.to_lowercase().contains(&needle)
-                || s.workspace.to_lowercase().contains(&needle)
-                || s.id.0.to_lowercase().contains(&needle)
-        })
-        .collect();
-    match sort {
-        Sort::Recent => out.sort_by_key(|s| std::cmp::Reverse(s.last_active)),
-        Sort::Requests => out.sort_by_key(|s| std::cmp::Reverse((s.requests, s.last_active))),
-        Sort::Tokens => out.sort_by_key(|s| std::cmp::Reverse((s.tokens, s.last_active))),
-        Sort::Prompts => out.sort_by_key(|s| std::cmp::Reverse((s.prompts, s.last_active))),
-    }
-    out
 }
 
 fn build_activity_grid(
@@ -862,19 +695,6 @@ fn relative_day(local_secs: i64, today: i64) -> String {
     }
 }
 
-fn timestamp_label(local_secs: i64, today: i64) -> String {
-    let day = local_secs.div_euclid(86_400);
-    let rem = local_secs.rem_euclid(86_400);
-    let hh = rem / 3_600;
-    let mm = (rem % 3_600) / 60;
-    if day == today {
-        format!("today {hh:02}:{mm:02}")
-    } else {
-        let (_, m, d) = civil_from_days(day);
-        format!("{} {d} {hh:02}:{mm:02}", month_name(m))
-    }
-}
-
 fn hour_label(hour: u8) -> String {
     match hour {
         0 => "12 am".into(),
@@ -1001,28 +821,7 @@ mod tests {
                     last_active: (today - 5) * 86_400 + 83_640,
                 },
             ],
-            session_list: vec![
-                SessionStats {
-                    id: SessionId("a094b7f7-5e4b-4cd7-b02c-f0ffa02b7f32".into()),
-                    title: "Fix looping summarized context stream bug".into(),
-                    workspace: "/work/bob-rs".into(),
-                    last_active: today * 86_400 + 43_320,
-                    prompts: 147,
-                    requests: 4_817,
-                    tokens: 1_300_000_000,
-                    agents: 17,
-                },
-                SessionStats {
-                    id: SessionId("11111111-2222-3333-4444-555555555555".into()),
-                    title: "Build openfront bot".into(),
-                    workspace: "/work/ofbot".into(),
-                    last_active: (today - 5) * 86_400 + 83_640,
-                    prompts: 120,
-                    requests: 581,
-                    tokens: 160_000_000,
-                    agents: 4,
-                },
-            ],
+            session_list: Vec::new(),
         }
     }
 
@@ -1035,7 +834,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stats_renders_full_screen_tabs_filters_projects_and_never_resumes() {
+    async fn stats_renders_full_screen_tabs_and_never_resumes() {
         let mut jobs = JoinSet::new();
         let mut app = App::new(80);
         app.sidebar = true;
@@ -1080,6 +879,7 @@ mod tests {
         // Overview covers the entire frame (no sidebar or composer chrome).
         let text = screen(&mut app, 110, 32);
         assert!(text.contains("[Overview]"), "{text}");
+        assert!(!text.contains("Sessions"), "{text}");
         assert!(text.contains("6,365 model requests"), "{text}");
         assert!(text.contains("93.9% from cache"), "{text}");
         assert!(text.contains("3 days, best 3"), "{text}");
@@ -1103,28 +903,12 @@ mod tests {
         assert!(text.contains("108"), "{text}");
         assert!(text.contains("Worth a look   LSP failed 11 of 18 calls"), "{text}");
 
-        // Projects tab -> select second project -> Enter jumps to Sessions filtered to ofbot.
+        // Projects tab wraps back to Overview on Right.
         app.key(key(KeyCode::Right), &mut jobs);
         let text = screen(&mut app, 110, 32);
         assert!(text.contains("[Projects]"), "{text}");
-        app.key(key(KeyCode::Down), &mut jobs);
-        app.key(key(KeyCode::Enter), &mut jobs);
-        let text = screen(&mut app, 110, 32);
-        assert!(text.contains("[Sessions]"), "{text}");
-        assert!(text.contains("[project: ofbot]"), "{text}");
-        assert!(text.contains("Build openfront bot"), "{text}");
-        assert!(!text.contains("Fix looping summarized"), "{text}");
-
-        // Enter on Sessions does NOT resume or close; 'c' clears project filter; '/' filters by text.
-        app.key(key(KeyCode::Enter), &mut jobs);
-        assert!(app.stats.is_some());
-        app.key(key(KeyCode::Char('c')), &mut jobs);
-        app.key(key(KeyCode::Char('/')), &mut jobs);
-        app.paste("looping\n");
-        app.key(key(KeyCode::Enter), &mut jobs);
-        let text = screen(&mut app, 110, 32);
-        assert!(text.contains("Fix looping summarized"), "{text}");
-        assert!(!text.contains("Build openfront bot"), "{text}");
+        assert!(text.contains("/work/bob-rs"), "{text}");
+        assert!(text.contains("/work/ofbot"), "{text}");
 
         // 'r' cycles range and Esc closes /stats without queuing any StopThread job.
         app.key(key(KeyCode::Char('r')), &mut jobs);

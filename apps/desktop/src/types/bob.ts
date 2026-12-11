@@ -1,0 +1,460 @@
+export type PermissionMode = "normal" | "auto_accept" | "plan";
+
+export type ReasoningEffort = "off" | "low" | "medium" | "high" | "max";
+
+export type ThreadState =
+  | "idle"
+  | "held"
+  | "active"
+  | "stopping"
+  | "interrupted"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export type OperationState =
+  | "pending"
+  | "preparing"
+  | "ready"
+  | "approval"
+  | "started"
+  | "waiting"
+  | "done"
+  | "failed"
+  | "cancelled"
+  | "unknown"
+  | "resolved"
+  | "interrupted";
+
+export type EntryKind =
+  | "submission"
+  | "assistant"
+  | "tool_call"
+  | "tool_result"
+  | "tool_error"
+  | "coordination"
+  | "recovery"
+  | "notice"
+  | "agent_started";
+
+export type ThreadActivity =
+  | { kind: "model" }
+  | { kind: "tool"; name: string }
+  | { kind: "approval" }
+  | { kind: "agent" };
+
+export interface ModelInfo {
+  id: string;
+  context_window: number;
+}
+
+export interface Profile {
+  model: string;
+  instructions: string;
+  read_only: boolean;
+  max_requests: number;
+  reasoning: ReasoningEffort;
+}
+
+export interface Policy {
+  yolo: boolean;
+  plan: boolean;
+  denied_tools: string[];
+}
+
+export interface ShellCommandGrant {
+  dialect: string;
+  program: string;
+}
+
+export interface PermissionGrant {
+  tool: string;
+  path_prefix: string | null;
+  command?: string | null;
+  shell_command?: ShellCommandGrant | null;
+}
+
+export interface PermissionRule {
+  tool: string;
+  decision: "allow" | "ask" | "require_approval" | "deny";
+}
+
+export interface PermissionPolicy {
+  default: "allow" | "ask" | "require_approval" | "deny";
+  mode: PermissionMode;
+  rules: PermissionRule[];
+  grants: PermissionGrant[];
+  allow_bash: string[];
+}
+
+export interface SessionSummary {
+  id: string;
+  thread: string;
+  ordinal: number;
+  workspace: string;
+  model: string;
+  preview: string;
+  title: string;
+  message_count: number;
+  updated_at: number;
+  human_previews: string[];
+}
+
+export interface SessionPage {
+  sessions: SessionSummary[];
+  next_before: number | null;
+}
+
+export interface SessionSnapshot {
+  id: string;
+  title: string;
+  title_revision: number;
+  thread: string;
+  workspace: string;
+  profile: Profile;
+  profile_revision: number;
+  context_epoch: number;
+  policy: Policy;
+  permissions: PermissionPolicy;
+  policy_revision: number;
+}
+
+export interface ThreadSummary {
+  id: string;
+  session: string;
+  parent_run: string | null;
+  parent_thread: string | null;
+  needs_approval: boolean;
+  activity: ThreadActivity | null;
+  name: string;
+  model: string;
+  state: ThreadState;
+  run: string | null;
+}
+
+export interface ToolResultPresentation {
+  summary: string | null;
+  body_preview: string | null;
+  exit_code: number | null;
+}
+
+export type ToolBody =
+  | { kind: "text"; text: string }
+  | { kind: "command"; command: string }
+  | { kind: "edit"; old_string: string; new_string: string }
+  | { kind: "create"; content: string };
+
+export interface ToolPresentation {
+  title: string;
+  target: string | null;
+  body: ToolBody;
+  details: string[];
+}
+
+export interface ToolSummary {
+  id: string;
+  name: string;
+  state: OperationState;
+  input_preview: Record<string, unknown>;
+  result: string | null;
+  presentation: ToolResultPresentation | null;
+}
+
+export interface EntrySender {
+  thread: string;
+  name?: string | null;
+}
+
+export interface EntrySubmission {
+  id: string;
+  state: "pending" | "consumed" | "recalled" | "cancelled";
+  ordinal: number;
+  sequence: number;
+}
+
+export interface Entry {
+  sequence: number;
+  thread: string;
+  kind: EntryKind;
+  sender?: EntrySender | null;
+  parent_guidance?: boolean;
+  submission?: EntrySubmission | null;
+  text: string;
+  artifact: string | null;
+  operation: string | null;
+  tool: ToolSummary | null;
+  is_preview: boolean;
+  visible_text_bytes?: number | null;
+  thinking?: string | null;
+}
+
+export interface Decision {
+  operation: string;
+  thread: string;
+  name: string;
+  revision: number;
+  preview: string;
+  presentation: ToolPresentation | null;
+}
+
+export interface OperationSummary {
+  id: string;
+  run: string;
+  name: string;
+  state: OperationState;
+  specification: Record<string, unknown>;
+  result: string | null;
+}
+
+export interface View {
+  policies: Array<{ session: string; policy: Policy; revision: number }>;
+  sequence: number;
+  entry_sequence: number;
+  threads: ThreadSummary[];
+  entries: Entry[];
+  decisions: Decision[];
+  operations: OperationSummary[];
+  error: string | null;
+}
+
+export interface ContextBudget {
+  context_window: number;
+  input_limit: number;
+  output_reserve: number;
+  estimated_input_tokens: number;
+  measured_input_tokens: number | null;
+}
+
+export interface ContextSnapshot {
+  profile: Profile;
+  thread: string;
+  epoch: number;
+  revision: number;
+  profile_revision: number;
+  message_count: number;
+  checkpoint: string | null;
+  compact_pending: boolean;
+  budget: ContextBudget;
+}
+
+export interface HumanQuestion {
+  operation: string;
+  revision: number;
+  question: string;
+  detail: string | null;
+  options: string[];
+}
+
+export interface PlanProposal {
+  operation: string;
+  revision: number;
+  plan: string;
+}
+
+export interface TodoItem {
+  content: string;
+  active_form: string | null;
+  status: "pending" | "in_progress" | "completed";
+}
+
+export interface ControlSnapshot {
+  questions: HumanQuestion[];
+  plans: PlanProposal[];
+  todos: TodoItem[];
+}
+
+export interface ThreadDetails {
+  thread: string;
+  depth: number;
+  launch_sequence: number;
+  workflow_operation: string | null;
+}
+
+export interface JobSummary {
+  id: string;
+  session: string;
+  thread: string;
+  operation: string | null;
+  run: string | null;
+  kind: "shell" | "task" | "workflow" | "turn";
+  state:
+    | "queued"
+    | "running"
+    | "stopping"
+    | "completed"
+    | "failed"
+    | "cancelled"
+    | "unknown";
+  title: string;
+  result: string | null;
+  started_at: number;
+  background: boolean;
+}
+
+export interface QueueSnapshot {
+  sequence: number;
+  pending: Array<{ id: string; thread: string; text: string }>;
+  submissions: EntrySubmission[];
+}
+
+export interface MetadataSnapshot {
+  sequence: number;
+  context: ContextSnapshot;
+  controls: ControlSnapshot;
+  threads: ThreadDetails[];
+  jobs: JobSummary[];
+  queue: QueueSnapshot;
+  session: SessionSnapshot;
+}
+
+export interface ApprovalOption {
+  label: string;
+  approve: boolean;
+  grant: PermissionGrant | null;
+}
+
+export interface ApprovalOptions {
+  operation: string;
+  thread: string;
+  revision: number;
+  options: ApprovalOption[];
+}
+
+export interface Usage {
+  input_tokens: number;
+  output_tokens: number;
+  cache_creation_input_tokens: number;
+  cache_read_input_tokens: number;
+}
+
+export interface ModelStats {
+  model: string;
+  requests: number;
+  failed: number;
+  usage: Usage;
+}
+
+export interface ToolStats {
+  name: string;
+  calls: number;
+  failed: number;
+}
+
+export interface ProjectStats {
+  workspace: string;
+  sessions: number;
+  requests: number;
+  tokens: number;
+  last_active: number;
+}
+
+export interface SessionStats {
+  id: string;
+  title: string;
+  workspace: string;
+  last_active: number;
+  prompts: number;
+  requests: number;
+  tokens: number;
+  agents: number;
+}
+
+export interface Stats {
+  today: number;
+  timed_since: number | null;
+  sessions: number;
+  prompts: number;
+  requests: number;
+  compactions: number;
+  tool_calls: number;
+  agents: number;
+  usage: Usage;
+  activity: Array<[number, number, number]>;
+  models: ModelStats[];
+  tools: ToolStats[];
+  projects: ProjectStats[];
+  session_list: SessionStats[];
+}
+
+export interface Diagnosis {
+  threads: number;
+  held_threads: number;
+  unknown_operations: number;
+  pending_approvals: number;
+  model_requests: number;
+  failed_model_requests: number;
+  retries: number;
+  tool_calls: number;
+  first_output_ms: number[];
+  request_ms: number[];
+  slow_tools: Array<[string, string, number]>;
+  failing_tools: Array<[string, number]>;
+  last_problem: string | null;
+  database: string | null;
+  database_bytes: number;
+}
+
+export interface LiveAttemptDto {
+  thread: string;
+  run: string;
+  operation: string;
+  revision: number;
+  activity: "waiting" | "thinking" | "answering" | "tool_call";
+  text: string;
+  reasoning: Array<{ block_id: string; text: string }>;
+  truncated: boolean;
+  elapsed_ms: number;
+  compacting: boolean;
+  stopping: boolean;
+  settled_sequence: number | null;
+  error: string | null;
+}
+
+export interface LiveSnapshotDto {
+  instance: string;
+  revision: number;
+  sequence: number;
+  attempts: LiveAttemptDto[];
+  error: string | null;
+}
+
+export interface ReadonlyTickDto {
+  session_id: string;
+  sequence: number;
+}
+
+export interface BootstrapDto {
+  database: string;
+  database_exists: boolean;
+  default_workspace: string;
+  sessions: SessionPage;
+  active_session_ids: string[];
+  workspaces: string[];
+}
+
+export interface SessionListDto {
+  page: SessionPage;
+  active_session_ids: string[];
+}
+
+export interface PreviewSessionDto {
+  session: SessionSnapshot;
+  view: View;
+  in_use: boolean;
+}
+
+export interface OpenedSessionDto {
+  mode: "live" | "read_only" | "connecting";
+  session: SessionSnapshot;
+  view: View;
+  metadata: MetadataSnapshot | null;
+  models: ModelInfo[];
+  warning: string | null;
+}
+
+export interface Receipt {
+  session: string;
+  thread: string;
+  sequence: number;
+  detail: string;
+}

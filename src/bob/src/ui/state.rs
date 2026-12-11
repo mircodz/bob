@@ -738,7 +738,6 @@ pub(super) enum HitAction {
     Picker(usize),
     StatsTab(stats::Tab),
     StatsRange,
-    StatsFilter,
     StatsRow(usize),
     Question,
     Plan,
@@ -2282,8 +2281,7 @@ impl App {
     }
     pub fn paste(&mut self, text: &str) {
         self.focus_epoch += 1;
-        if let Some(stats) = self.stats.as_mut() {
-            stats.paste(text);
+        if self.stats.is_some() {
             return;
         }
         if self.pane().is_some_and(|pane| pane.permission.is_some()) {

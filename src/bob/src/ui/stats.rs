@@ -3,7 +3,7 @@ use super::{
     tool_render, Hit, HitAction,
 };
 use anyhow::{bail, Result};
-use bob_kernel::{ModelStats, ProjectStats, SessionStats, Stats, ToolStats};
+use bob_kernel::{ModelStats, ProjectStats, Stats, ToolStats};
 use bob_ui::widgets::{fit_text, SelectList};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
@@ -22,17 +22,10 @@ pub(super) enum Tab {
     Models,
     Tools,
     Projects,
-    Sessions,
 }
 
 impl Tab {
-    pub const ALL: [Self; 5] = [
-        Self::Overview,
-        Self::Models,
-        Self::Tools,
-        Self::Projects,
-        Self::Sessions,
-    ];
+    pub const ALL: [Self; 4] = [Self::Overview, Self::Models, Self::Tools, Self::Projects];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -40,7 +33,6 @@ impl Tab {
             Self::Models => "Models",
             Self::Tools => "Tools",
             Self::Projects => "Projects",
-            Self::Sessions => "Sessions",
         }
     }
 
@@ -106,35 +98,6 @@ impl Range {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Sort {
-    #[default]
-    Recent,
-    Requests,
-    Tokens,
-    Prompts,
-}
-
-impl Sort {
-    fn cycle(self) -> Self {
-        match self {
-            Self::Recent => Self::Requests,
-            Self::Requests => Self::Tokens,
-            Self::Tokens => Self::Prompts,
-            Self::Prompts => Self::Recent,
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Recent => "last active",
-            Self::Requests => "requests",
-            Self::Tokens => "tokens",
-            Self::Prompts => "prompts",
-        }
-    }
-}
-
 #[derive(Default)]
 pub(super) struct StatsView {
     pub tab: Tab,
@@ -145,11 +108,6 @@ pub(super) struct StatsView {
     models: SelectList,
     tools: SelectList,
     projects: SelectList,
-    sessions: SelectList,
-    query: String,
-    project_filter: Option<String>,
-    filtering: bool,
-    sort: Sort,
     revision: u64,
 }
 
@@ -171,10 +129,6 @@ impl StatsView {
 
     pub fn visual_revision(&self) -> (u64, u64) {
         (self.revision, bob_ui::theme::generation())
-    }
-
-    pub fn is_filtering(&self) -> bool {
-        self.tab == Tab::Sessions && self.filtering
     }
 
     pub fn accept(&mut self, range: Range, result: std::result::Result<Stats, String>) {
@@ -199,26 +153,9 @@ impl StatsView {
         self.cache[self.range.index()].as_ref()
     }
 
-    pub fn paste(&mut self, pasted: &str) {
-        if !self.is_filtering() {
-            return;
-        }
-        let clean: String = safe(pasted)
-            .chars()
-            .filter(|ch| !matches!(ch, '\n' | '\r'))
-            .take(128usize.saturating_sub(self.query.chars().count()))
-            .collect();
-        if !clean.is_empty() {
-            self.query.push_str(&clean);
-            self.sessions.selected = 0;
-            self.revision += 1;
-        }
-    }
-
     pub fn set_tab(&mut self, tab: Tab) {
         if self.tab != tab {
             self.tab = tab;
-            self.filtering = false;
             self.revision += 1;
         }
     }
@@ -237,40 +174,6 @@ impl StatsView {
 
     pub fn key(&mut self, key: KeyEvent) -> StatsOutcome {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        if self.is_filtering() {
-            match key.code {
-                KeyCode::Esc => {
-                    self.filtering = false;
-                    self.revision += 1;
-                }
-                KeyCode::Enter | KeyCode::Down | KeyCode::Up => {
-                    self.filtering = false;
-                    self.revision += 1;
-                }
-                KeyCode::Backspace => {
-                    self.query.pop();
-                    self.sessions.selected = 0;
-                    self.revision += 1;
-                }
-                KeyCode::Char('u' | 'U') if control => {
-                    self.query.clear();
-                    self.sessions.selected = 0;
-                    self.revision += 1;
-                }
-                KeyCode::Char(ch)
-                    if !control
-                        && !key.modifiers.contains(KeyModifiers::ALT)
-                        && self.query.chars().count() < 128 =>
-                {
-                    self.query.push(ch);
-                    self.sessions.selected = 0;
-                    self.revision += 1;
-                }
-                _ => {}
-            }
-            return StatsOutcome::Stay;
-        }
-
         let len = self.active_len();
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => return StatsOutcome::Close,
@@ -284,7 +187,6 @@ impl StatsView {
             KeyCode::Char('2') => self.set_tab(Tab::Models),
             KeyCode::Char('3') => self.set_tab(Tab::Tools),
             KeyCode::Char('4') => self.set_tab(Tab::Projects),
-            KeyCode::Char('5') => self.set_tab(Tab::Sessions),
             KeyCode::Char('r') if !control => {
                 if let Some(range) = self.cycle_range() {
                     return StatsOutcome::Reload(range);
@@ -326,28 +228,6 @@ impl StatsView {
                     self.revision += 1;
                 }
             }
-            KeyCode::Enter if self.tab == Tab::Projects => {
-                self.jump_to_selected_project();
-            }
-            KeyCode::Char('/') if self.tab == Tab::Sessions => {
-                self.filtering = true;
-                self.revision += 1;
-            }
-            KeyCode::Char('s') if self.tab == Tab::Sessions && !control => {
-                self.sort = self.sort.cycle();
-                self.sessions.selected = 0;
-                self.revision += 1;
-            }
-            KeyCode::Char('c')
-                if self.tab == Tab::Sessions
-                    && !control
-                    && (!self.query.is_empty() || self.project_filter.is_some()) =>
-            {
-                self.query.clear();
-                self.project_filter = None;
-                self.sessions.selected = 0;
-                self.revision += 1;
-            }
             _ => {}
         }
         StatsOutcome::Stay
@@ -358,31 +238,13 @@ impl StatsView {
             MouseEventKind::Down(MouseButton::Left) => match action {
                 Some(HitAction::StatsTab(tab)) => self.set_tab(tab),
                 Some(HitAction::StatsRange) => return self.cycle_range(),
-                Some(HitAction::StatsFilter) if self.tab == Tab::Sessions => {
-                    self.filtering = true;
-                    self.revision += 1;
-                }
                 Some(HitAction::StatsRow(index)) => {
-                    let same = self
-                        .active_list_mut()
-                        .map(|list| {
-                            let same = list.selected == index;
-                            list.selected = index;
-                            same
-                        })
-                        .unwrap_or(false);
-                    self.filtering = false;
+                    if let Some(list) = self.active_list_mut() {
+                        list.selected = index;
+                    }
                     self.revision += 1;
-                    if same && self.tab == Tab::Projects {
-                        self.jump_to_selected_project();
-                    }
                 }
-                _ => {
-                    if self.filtering {
-                        self.filtering = false;
-                        self.revision += 1;
-                    }
-                }
+                _ => {}
             },
             MouseEventKind::ScrollUp => {
                 if let Some(list) = self.active_list_mut() {
@@ -402,27 +264,12 @@ impl StatsView {
         None
     }
 
-    fn jump_to_selected_project(&mut self) {
-        let Some(stats) = self.current() else {
-            return;
-        };
-        let Some(project) = stats.projects.get(self.projects.selected) else {
-            return;
-        };
-        self.project_filter = Some(project.workspace.clone());
-        self.sessions.selected = 0;
-        self.tab = Tab::Sessions;
-        self.filtering = false;
-        self.revision += 1;
-    }
-
     fn active_list_mut(&mut self) -> Option<&mut SelectList> {
         match self.tab {
             Tab::Overview => None,
             Tab::Models => Some(&mut self.models),
             Tab::Tools => Some(&mut self.tools),
             Tab::Projects => Some(&mut self.projects),
-            Tab::Sessions => Some(&mut self.sessions),
         }
     }
 
@@ -435,13 +282,6 @@ impl StatsView {
             Tab::Models => stats.models.len(),
             Tab::Tools => grouped_tools(&stats.tools).len(),
             Tab::Projects => stats.projects.len(),
-            Tab::Sessions => filtered_sessions(
-                stats,
-                &self.query,
-                self.project_filter.as_deref(),
-                self.sort,
-            )
-            .len(),
         }
     }
 }
@@ -472,12 +312,9 @@ pub(super) fn draw(frame: &mut Frame, view: &mut StatsView, area: Rect, hits: &m
     }
     let hints = match view.tab {
         Tab::Overview => "←/→ tabs   r range   Esc back to the conversation",
-        Tab::Models | Tab::Tools => {
+        Tab::Models | Tab::Tools | Tab::Projects => {
             "←/→ tabs   ↑/↓ scroll   r range   Esc back to the conversation"
         }
-        Tab::Projects => "←/→ tabs   ↑/↓ select   Enter sessions   r range   Esc back",
-        Tab::Sessions if view.filtering => "Type to filter   Enter apply   Ctrl+U clear   Esc done",
-        Tab::Sessions => "←/→ tabs   ↑/↓ select   / filter   s sort   c clear   r range   Esc back",
     };
     frame.render_widget(
         Paragraph::new(fit_text(hints, width)).style(Style::default().fg(Palette::FAINT())),
@@ -521,7 +358,6 @@ pub(super) fn draw(frame: &mut Frame, view: &mut StatsView, area: Rect, hits: &m
         Tab::Models => draw_models(frame, view, &stats, body, hits),
         Tab::Tools => draw_tools(frame, view, &stats, body, hits),
         Tab::Projects => draw_projects(frame, view, &stats, body, hits),
-        Tab::Sessions => draw_sessions(frame, view, &stats, body, hits),
     }
 }
 

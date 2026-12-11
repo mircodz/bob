@@ -1,0 +1,464 @@
+import React, { useEffect, useState } from "react";
+import {
+  Check,
+  CheckSquare,
+  ChevronDown,
+  ChevronRight,
+  HelpCircle,
+  ListTodo,
+  Loader2,
+  ShieldAlert,
+  Square,
+  Terminal,
+  X,
+} from "lucide-react";
+import { api } from "../api/tauri";
+import type {
+  ApprovalOptions,
+  ControlSnapshot,
+  Decision,
+  JobSummary,
+  PermissionGrant,
+  TodoItem,
+} from "../types/bob";
+import { Markdown } from "./Markdown";
+
+interface PromptDeckProps {
+  mode: "live" | "read_only" | "connecting";
+  decisions: Decision[];
+  controls: ControlSnapshot | null;
+  fallbackTodos: TodoItem[];
+  jobs: JobSummary[];
+  onRefresh: () => void;
+  onError: (message: string) => void;
+}
+
+const ApprovalCard: React.FC<{
+  decision: Decision;
+  disabled: boolean;
+  onDecide: (approve: boolean, grant: PermissionGrant | null) => Promise<void>;
+}> = ({ decision, disabled, onDecide }) => {
+  const [options, setOptions] = useState<ApprovalOptions | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    api
+      .getApprovalOptions(decision.operation, decision.revision)
+      .then((res) => {
+        if (alive) setOptions(res);
+      })
+      .catch(() => {
+        if (alive) setOptions(null);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [decision.operation, decision.revision]);
+
+  const act = async (approve: boolean, grant: PermissionGrant | null) => {
+    setBusy(true);
+    try {
+      await onDecide(approve, grant);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const pres = decision.presentation;
+  return (
+    <div className="prompt-card">
+      <div className="prompt-card-head">
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <ShieldAlert size={15} color="var(--amber)" />
+          <span>{pres ? pres.title : `Approve ${decision.name}`}</span>
+          {pres?.target && (
+            <span
+              className="badge badge-neutral"
+              style={{ maxWidth: 360, overflow: "hidden", textOverflow: "ellipsis" }}
+            >
+              {pres.target}
+            </span>
+          )}
+        </div>
+        <span className="badge badge-readonly">Approval required</span>
+      </div>
+
+      <div
+        className="tool-body"
+        style={{
+          border: "1px solid var(--border)",
+          borderRadius: 6,
+          maxHeight: 200,
+        }}
+      >
+        {pres?.body.kind === "edit" ? (
+          <div className="diff-box">
+            {pres.body.old_string.split("\n").slice(0, 30).map((l, i) => (
+              <div key={`od-${i}`} className="diff-line del">
+                - {l}
+              </div>
+            ))}
+            {pres.body.new_string.split("\n").slice(0, 30).map((l, i) => (
+              <div key={`na-${i}`} className="diff-line add">
+                + {l}
+              </div>
+            ))}
+          </div>
+        ) : pres?.body.kind === "command" ? (
+          <pre className="tool-output-pre">{pres.body.command}</pre>
+        ) : pres?.body.kind === "create" ? (
+          <pre className="tool-output-pre">{pres.body.content.slice(0, 1500)}</pre>
+        ) : (
+          <pre className="tool-output-pre">{decision.preview}</pre>
+        )}
+      </div>
+
+      <div className="prompt-actions">
+        {options && options.options.length > 0 ? (
+          options.options.map((opt, idx) => (
+            <button
+              key={idx}
+              type="button"
+              disabled={disabled || busy}
+              className={
+                !opt.approve
+                  ? "btn-danger"
+                  : opt.grant
+                    ? "btn-secondary"
+                    : "btn-primary"
+              }
+              style={{ height: 30, fontSize: 12 }}
+              onClick={() => act(opt.approve, opt.grant)}
+            >
+              {opt.approve ? <Check size={13} /> : <X size={13} />}
+              {opt.label}
+            </button>
+          ))
+        ) : (
+          <>
+            <button
+              type="button"
+              disabled={disabled || busy}
+              className="btn-primary"
+              style={{ height: 30, fontSize: 12 }}
+              onClick={() => act(true, null)}
+            >
+              <Check size={13} />
+              Approve once
+            </button>
+            <button
+              type="button"
+              disabled={disabled || busy}
+              className="btn-danger"
+              onClick={() => act(false, null)}
+            >
+              <X size={13} />
+              Deny
+            </button>
+          </>
+        )}
+      </div>
+    </div>
+  );
+};
+
+export const PromptDeck: React.FC<PromptDeckProps> = ({
+  mode,
+  decisions,
+  controls,
+  fallbackTodos,
+  jobs,
+  onRefresh,
+  onError,
+}) => {
+  const [customAnswers, setCustomAnswers] = useState<Record<string, string>>({});
+  const [planFeedback, setPlanFeedback] = useState<Record<string, string>>({});
+
+  const runningShellJobs = jobs.filter(
+    (j) => j.kind === "shell" && (j.state === "running" || j.state === "stopping")
+  );
+  const questions = controls?.questions ?? [];
+  const plans = controls?.plans ?? [];
+  const todos =
+    controls?.todos && controls.todos.length > 0 ? controls.todos : fallbackTodos;
+  const completedTodos = todos.filter((t) => t.status === "completed").length;
+  const hasUnfinishedTodos = todos.length > 0 && completedTodos < todos.length;
+  const activeTodo = todos.find((t) => t.status === "in_progress");
+
+  // Default expanded when unfinished tasks exist so TODOs stay visible cleanly
+  const [todosCollapsed, setTodosCollapsed] = useState<boolean | null>(null);
+  const todosOpen = todosCollapsed === null ? hasUnfinishedTodos : !todosCollapsed;
+
+  const disabled = mode !== "live";
+
+  if (
+    runningShellJobs.length === 0 &&
+    decisions.length === 0 &&
+    questions.length === 0 &&
+    plans.length === 0 &&
+    todos.length === 0
+  ) {
+    return null;
+  }
+
+  return (
+    <>
+      {runningShellJobs.length > 0 && (
+        <div className="shell-jobs-bar">
+          {runningShellJobs.map((job) => (
+            <div key={job.id} className="shell-job-row">
+              <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                <Loader2 size={13} color="var(--accent)" className="spin" />
+                <Terminal size={13} color="var(--text-2)" />
+                <span
+                  style={{
+                    color: "var(--text)",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  {job.title}
+                </span>
+              </div>
+              {mode === "live" && job.state === "running" && (
+                <button
+                  type="button"
+                  className="btn-danger"
+                  style={{ height: 24, padding: "0 8px", fontSize: 11.5 }}
+                  onClick={() => {
+                    api
+                      .stopJob(job.id)
+                      .then(onRefresh)
+                      .catch((e) => onError(String(e)));
+                  }}
+                >
+                  <Square size={10} />
+                  Stop
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {todos.length > 0 && (
+        <div className="todo-card">
+          <button
+            type="button"
+            className="todo-head"
+            onClick={() => setTodosCollapsed(todosOpen)}
+          >
+            <span className="todo-head-main">
+              {todosOpen ? (
+                <ChevronDown size={13} color="var(--text-3)" style={{ flexShrink: 0 }} />
+              ) : (
+                <ChevronRight size={13} color="var(--text-3)" style={{ flexShrink: 0 }} />
+              )}
+              <ListTodo size={13} color="var(--text-2)" style={{ flexShrink: 0 }} />
+              <span style={{ fontWeight: 600, color: "var(--text)", flexShrink: 0 }}>
+                Tasks
+              </span>
+              <span className="todo-count mono">
+                {completedTodos}/{todos.length}
+              </span>
+              {!todosOpen && activeTodo && (
+                <span
+                  className="todo-active-preview"
+                  title={activeTodo.active_form || activeTodo.content}
+                >
+                  · {activeTodo.active_form || activeTodo.content}
+                </span>
+              )}
+            </span>
+          </button>
+
+          {todosOpen && (
+            <div className="todo-list">
+              {todos.map((item, idx) => (
+                <div
+                  key={idx}
+                  className={`todo-item ${item.status}`}
+                  title={item.content}
+                >
+                  {item.status === "completed" ? (
+                    <CheckSquare size={13} color="var(--green)" style={{ flexShrink: 0 }} />
+                  ) : item.status === "in_progress" ? (
+                    <Loader2
+                      size={13}
+                      color="var(--accent)"
+                      className="spin"
+                      style={{ flexShrink: 0 }}
+                    />
+                  ) : (
+                    <Square size={13} color="var(--text-3)" style={{ flexShrink: 0 }} />
+                  )}
+                  <span className="todo-item-text">{item.content}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {decisions.map((decision) => (
+        <ApprovalCard
+          key={`${decision.operation}:${decision.revision}`}
+          decision={decision}
+          disabled={disabled}
+          onDecide={async (approve, grant) => {
+            try {
+              await api.decideApproval(decision.operation, decision.revision, approve, grant);
+              onRefresh();
+            } catch (e) {
+              onError(String(e));
+            }
+          }}
+        />
+      ))}
+
+      {questions.map((q) => (
+        <div key={`${q.operation}:${q.revision}`} className="prompt-card">
+          <div className="prompt-card-head">
+            <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <HelpCircle size={15} color="var(--amber)" />
+              {q.question}
+            </span>
+            <span className="badge badge-readonly">Input requested</span>
+          </div>
+          {q.detail && (
+            <div style={{ fontSize: 12.5, color: "var(--text-2)" }}>{q.detail}</div>
+          )}
+          {q.options.length > 0 && (
+            <div className="prompt-actions">
+              {q.options.map((opt, i) => (
+                <button
+                  key={i}
+                  type="button"
+                  disabled={disabled}
+                  className="btn-secondary"
+                  onClick={() => {
+                    api
+                      .answerQuestion(q.operation, q.revision, opt)
+                      .then(onRefresh)
+                      .catch((e) => onError(String(e)));
+                  }}
+                >
+                  {opt}
+                </button>
+              ))}
+            </div>
+          )}
+          <div style={{ display: "flex", gap: 8 }}>
+            <input
+              type="text"
+              className="text-input"
+              placeholder="Or type a custom answer…"
+              value={customAnswers[q.operation] || ""}
+              onChange={(e) =>
+                setCustomAnswers((prev) => ({ ...prev, [q.operation]: e.target.value }))
+              }
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && (customAnswers[q.operation] || "").trim()) {
+                  api
+                    .answerQuestion(
+                      q.operation,
+                      q.revision,
+                      customAnswers[q.operation].trim()
+                    )
+                    .then(() => {
+                      setCustomAnswers((prev) => ({ ...prev, [q.operation]: "" }));
+                      onRefresh();
+                    })
+                    .catch((err) => onError(String(err)));
+                }
+              }}
+            />
+            <button
+              type="button"
+              disabled={disabled || !(customAnswers[q.operation] || "").trim()}
+              className="btn-primary"
+              style={{ height: 34 }}
+              onClick={() => {
+                const text = (customAnswers[q.operation] || "").trim();
+                if (!text) return;
+                api
+                  .answerQuestion(q.operation, q.revision, text)
+                  .then(() => {
+                    setCustomAnswers((prev) => ({ ...prev, [q.operation]: "" }));
+                    onRefresh();
+                  })
+                  .catch((err) => onError(String(err)));
+              }}
+            >
+              Answer
+            </button>
+          </div>
+        </div>
+      ))}
+
+      {plans.map((plan) => (
+        <div key={`${plan.operation}:${plan.revision}`} className="prompt-card plan">
+          <div className="prompt-card-head">
+            <span>Implementation Plan Proposal</span>
+            <span className="badge badge-accent">Plan approval</span>
+          </div>
+          <div
+            style={{
+              maxHeight: 280,
+              overflowY: "auto",
+              padding: "10px 14px",
+              background: "var(--bg-code)",
+              border: "1px solid var(--border)",
+              borderRadius: 6,
+            }}
+          >
+            <Markdown content={plan.plan} />
+          </div>
+          <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+            <input
+              type="text"
+              className="text-input"
+              placeholder="Optional feedback if requesting changes…"
+              value={planFeedback[plan.operation] || ""}
+              onChange={(e) =>
+                setPlanFeedback((prev) => ({ ...prev, [plan.operation]: e.target.value }))
+              }
+            />
+            <button
+              type="button"
+              disabled={disabled}
+              className="btn-primary"
+              style={{ height: 34, whiteSpace: "nowrap" }}
+              onClick={() => {
+                api
+                  .decidePlan(plan.operation, plan.revision, true, null)
+                  .then(onRefresh)
+                  .catch((e) => onError(String(e)));
+              }}
+            >
+              <Check size={14} />
+              Approve Plan
+            </button>
+            <button
+              type="button"
+              disabled={disabled}
+              className="btn-secondary"
+              style={{ height: 34, whiteSpace: "nowrap" }}
+              onClick={() => {
+                const fb = (planFeedback[plan.operation] || "").trim() || null;
+                api
+                  .decidePlan(plan.operation, plan.revision, false, fb)
+                  .then(onRefresh)
+                  .catch((e) => onError(String(e)));
+              }}
+            >
+              Revise
+            </button>
+          </div>
+        </div>
+      ))}
+    </>
+  );
+};

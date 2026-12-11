@@ -540,18 +540,41 @@ fn transcript(
             },
         )?
         .collect::<Result<Vec<_>, _>>()?;
-    let mut response = json!({"view":"transcript", "thread_id":target, "direction":direction, "initial_head":cursor.head, "entries":[], "next_cursor":null, "retention":"retained_entries"});
+    let mut response = json!({
+        "view": "transcript",
+        "thread_id": target,
+        "direction": direction,
+        "initial_head": cursor.head,
+        "entries": [],
+        "next_cursor": null
+    });
     let mut entries = Vec::new();
     for (index, (sequence, kind, operation, tool_name, tool_state)) in
         rows.iter().take(limit).enumerate()
     {
         let source = entry_source(db, target, *sequence)?;
         let total = source.total(db)?;
-        let text = source.page(db, 0, ((budget.saturating_sub(1000)) / 6).clamp(4, 160))?;
-        let mut item = json!({"sequence":sequence, "kind":kind, "operation_id":operation, "text":text, "source":source.name, "preview_only":source.preview_only, "original_complete":source.original_complete, "text_truncated":text.len()<total, "total_bytes":total});
+        let text = source.page(db, 0, ((budget.saturating_sub(1000)) / 6).clamp(4, 240))?;
+        let truncated = text.len() < total;
+        let mut item = json!({
+            "sequence": sequence,
+            "kind": kind,
+            "text": text
+        });
+        if let Some(op) = operation {
+            item["operation_id"] = json!(op);
+        }
         if let Some(name) = tool_name {
             item["tool_name"] = json!(name);
             item["operation_state"] = json!(tool_state);
+        }
+        if truncated {
+            item["text_truncated"] = json!(true);
+            item["total_bytes"] = json!(total);
+        }
+        if source.preview_only {
+            item["preview_only"] = json!(true);
+            item["source"] = json!(source.name);
         }
         if let Some(routing) = &source.routing {
             item["routing"] = routing.clone();

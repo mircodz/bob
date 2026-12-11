@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const RELEASE: &str = "https://api.github.com/repos/mircodz/bob/releases/latest";
-/// Installed in this order, so a busy helper stops the update before bob changes.
-const EXECUTABLES: [&str; 2] = ["bob-exec", "bob"];
+/// Installed in this order, so a busy helper or desktop app stops the update before bob changes.
+const EXECUTABLES: [(&str, bool); 3] = [("bob-exec", true), ("bob-desktop", false), ("bob", true)];
 const TARGET: Option<&str> = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
     Some("aarch64-apple-darwin")
 } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
@@ -37,6 +37,7 @@ impl Swap {
 }
 
 struct Download {
+    name: &'static str,
     swap: Swap,
     url: String,
     sha256: String,
@@ -68,7 +69,7 @@ pub async fn run() -> Result<()> {
     let tag = release["tag_name"]
         .as_str()
         .context("the latest release has no tag")?;
-    let url = |name: &str| {
+    let asset_url = |name: &str| {
         release["assets"]
             .as_array()
             .into_iter()
@@ -76,53 +77,89 @@ pub async fn run() -> Result<()> {
             .find(|asset| asset["name"] == name)
             .and_then(|asset| asset["browser_download_url"].as_str())
             .map(str::to_owned)
-            .with_context(|| format!("release {tag} has no {name}"))
     };
+    let sums_url =
+        asset_url("SHA256SUMS").with_context(|| format!("release {tag} has no SHA256SUMS"))?;
     let sums = client
-        .get(url("SHA256SUMS")?)
+        .get(sums_url)
         .send()
         .await?
         .error_for_status()?
         .text()
         .await?;
-    let mut downloads = Vec::new();
-    for name in EXECUTABLES {
+
+    let mut all = Vec::new();
+    for (name, required) in EXECUTABLES {
         let asset = format!("{name}-{target}{}", std::env::consts::EXE_SUFFIX);
-        let expected = checksum(&sums, &asset)
-            .with_context(|| format!("SHA256SUMS does not list {asset}"))?
-            .to_owned();
-        downloads.push(Download {
+        let Some(expected) = checksum(&sums, &asset).map(str::to_owned) else {
+            if required {
+                bail!("SHA256SUMS does not list {asset}");
+            }
+            continue;
+        };
+        let Some(url) = asset_url(&asset) else {
+            if required {
+                bail!("release {tag} has no {asset}");
+            }
+            continue;
+        };
+        all.push(Download {
+            name,
             swap: Swap::new(directory, name),
-            url: url(&asset)?,
+            url,
             sha256: expected,
         });
     }
-    if downloads.iter().all(|download| {
-        std::fs::read(&download.swap.target).is_ok_and(|bytes| sha256(&bytes) == download.sha256)
-    }) {
+
+    let pending: Vec<Download> = all
+        .into_iter()
+        .filter(|download| {
+            !std::fs::read(&download.swap.target)
+                .is_ok_and(|bytes| sha256(&bytes) == download.sha256)
+        })
+        .collect();
+    if pending.is_empty() {
         println!("bob is already up to date ({tag}).");
         return Ok(());
     }
-    println!("Downloading bob {tag} for {target} …");
-    let result = download_and_install(&client, &downloads).await;
-    for download in &downloads {
+
+    let names: Vec<&str> = pending.iter().map(|d| d.name).collect();
+    println!("Downloading {} {tag} for {target} …", names.join(", "));
+    let result = download_and_install(&client, &pending).await;
+    for download in &pending {
         let _ = std::fs::remove_file(&download.swap.staged);
         if result.is_ok() {
             let _ = std::fs::remove_file(&download.swap.aside);
         }
     }
     let version = result?;
-    println!(
-        "Updated bob {} → {} in {}.",
-        env!("BOB_VERSION"),
-        version.strip_prefix("bob ").unwrap_or(&version),
-        directory.display()
-    );
-    println!("Restart any open bob sessions to use it.");
+    let has_desktop = pending.iter().any(|d| d.name == "bob-desktop");
+    if let Some(version) = version {
+        let extra = if has_desktop { " (+ desktop)" } else { "" };
+        println!(
+            "Updated bob {} → {}{extra} in {}.",
+            env!("BOB_VERSION"),
+            version.strip_prefix("bob ").unwrap_or(&version),
+            directory.display()
+        );
+        println!("Restart any open bob sessions to use it.");
+    } else if has_desktop {
+        println!("Installed bob-desktop ({tag}) in {}.", directory.display());
+        println!("Run `bob desktop` to launch it.");
+    } else {
+        println!(
+            "Updated {} ({tag}) in {}.",
+            names.join(", "),
+            directory.display()
+        );
+    }
     Ok(())
 }
 
-async fn download_and_install(client: &reqwest::Client, downloads: &[Download]) -> Result<String> {
+async fn download_and_install(
+    client: &reqwest::Client,
+    downloads: &[Download],
+) -> Result<Option<String>> {
     for download in downloads {
         let bytes = client
             .get(&download.url)
@@ -138,10 +175,15 @@ async fn download_and_install(client: &reqwest::Client, downloads: &[Download]) 
         );
         write_executable(&download.swap.staged, &bytes)?;
     }
-    let bob = &downloads.last().context("nothing to install")?.swap;
-    let version = version_of(&bob.staged)
-        .await
-        .context("the downloaded bob does not run on this machine")?;
+    let version = if let Some(bob) = downloads.iter().find(|d| d.name == "bob") {
+        Some(
+            version_of(&bob.swap.staged)
+                .await
+                .context("the downloaded bob does not run on this machine")?,
+        )
+    } else {
+        None
+    };
     install(
         &downloads
             .iter()
@@ -203,7 +245,7 @@ fn replace(swap: &Swap) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => {
             let hint = if cfg!(windows) {
-                ". If an open bob session is running a shell command, wait for it to finish and run bob update again"
+                ". If an open bob session is running a shell command or bob desktop is open, wait for it to finish (or close desktop) and run bob update again"
             } else {
                 ""
             };
@@ -232,7 +274,7 @@ fn is_leftover(file: &str) -> bool {
     let Some(file) = file.strip_suffix(std::env::consts::EXE_SUFFIX) else {
         return false;
     };
-    EXECUTABLES.iter().any(|name| {
+    EXECUTABLES.iter().any(|(name, _)| {
         file.strip_prefix(name)
             .and_then(|rest| rest.strip_prefix('.'))
             .and_then(|rest| {
@@ -292,9 +334,13 @@ mod tests {
 
     #[test]
     fn checksums_are_found_by_asset_name() {
-        let sums = "aaa  bob-aarch64-apple-darwin\nbbb *bob-exec-aarch64-apple-darwin\n";
+        let sums = "aaa  bob-aarch64-apple-darwin\nbbb *bob-exec-aarch64-apple-darwin\nccc  bob-desktop-aarch64-apple-darwin\n";
         assert_eq!(checksum(sums, "bob-aarch64-apple-darwin"), Some("aaa"));
         assert_eq!(checksum(sums, "bob-exec-aarch64-apple-darwin"), Some("bbb"));
+        assert_eq!(
+            checksum(sums, "bob-desktop-aarch64-apple-darwin"),
+            Some("ccc")
+        );
         assert_eq!(checksum(sums, "bob"), None);
     }
 
@@ -303,8 +349,10 @@ mod tests {
         let suffix = std::env::consts::EXE_SUFFIX;
         assert!(is_leftover(&format!("bob.123.old{suffix}")));
         assert!(is_leftover(&format!("bob-exec.9.new{suffix}")));
+        assert!(is_leftover(&format!("bob-desktop.42.old{suffix}")));
         assert!(!is_leftover(&format!("bob{suffix}")));
         assert!(!is_leftover(&format!("bob-exec{suffix}")));
+        assert!(!is_leftover(&format!("bob-desktop{suffix}")));
         assert!(!is_leftover(&format!("bob.old{suffix}")));
         assert!(!is_leftover(&format!("bobcat.1.old{suffix}")));
     }
@@ -318,6 +366,17 @@ mod tests {
         assert_eq!(read(&bob.target), "new bob");
         assert_eq!(read(&bob.aside), "old bob");
         assert!(!helper.staged.exists() && !bob.staged.exists());
+    }
+
+    #[test]
+    fn install_can_add_new_desktop_binary_without_existing_target() {
+        let directory = TestDir::new("install-desktop");
+        let desktop = Swap::new(&directory.0, "bob-desktop");
+        std::fs::write(&desktop.staged, "new desktop").unwrap();
+        install(&[&desktop]).unwrap();
+        assert_eq!(read(&desktop.target), "new desktop");
+        assert!(!desktop.staged.exists());
+        assert!(!desktop.aside.exists());
     }
 
     #[test]

@@ -293,22 +293,28 @@ fn history_pages_stay_compact_inspectable_and_source_preserving() {
     .to_string();
     let entry = entry("read_history", &source);
     for width in [40, 100] {
-        for expanded in [false, true] {
-            let rendered = rows(&entry, expanded, width);
-            let shown = screen(&rendered);
-            assert!(shown.contains("Read history"));
-            assert!(shown.contains("1 history entries"));
-            assert!(!shown.contains("retained conversation content"));
-            assert!(!shown.contains("\"entries\""));
-            assert!(rendered.len() <= 7);
-            assert_inspectable(&rendered, "read_history");
-        }
+        let collapsed = rows(&entry, false, width);
+        let collapsed_shown = screen(&collapsed);
+        assert!(collapsed_shown.contains("Read history"));
+        assert!(!collapsed_shown.contains("history entry"));
+        assert!(!collapsed_shown.contains("retained conversation content"));
+        assert_eq!(collapsed.len(), 2);
+        assert_inspectable(&collapsed, "read_history");
+
+        let expanded = rows(&entry, true, width);
+        let expanded_shown = screen(&expanded);
+        assert!(expanded_shown.contains("Read history"));
+        assert!(expanded_shown.contains("1 history entry"));
+        assert!(!expanded_shown.contains("retained conversation content"));
+        assert!(!expanded_shown.contains("\"entries\""));
+        assert!(expanded.len() <= 7);
+        assert_inspectable(&expanded, "read_history");
     }
     assert_eq!(entry.text, source);
     let mut clipped = entry.clone();
     clipped.text = "{\"entries\":[".into();
     clipped.is_preview = true;
-    let rendered = rows(&clipped, false, 100);
+    let rendered = rows(&clipped, true, 100);
     assert!(screen(&rendered).contains("Retained history page"));
     assert_inspectable(&rendered, "read_history");
     let mut failed = entry;
