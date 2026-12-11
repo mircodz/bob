@@ -217,11 +217,9 @@ impl Reader {
                         let result = match &context {
                             Some(ctx) => {
                                 let catalog = ctx.catalog.lock().unwrap().clone();
-                                let models: Vec<_> = catalog.iter().map(|entry| entry.model.clone()).collect();
                                 crate::runtime::context_snapshot_from(
                                     &store.db,
                                     ctx.executor.as_ref(),
-                                    &models,
                                     &catalog,
                                     &ctx.tools,
                                     &thread,
@@ -237,13 +235,11 @@ impl Reader {
                             ensure!(tracked.len() <= 1024, "too many tracked submissions");
                             let ctx = context.as_ref().context("reader context unavailable")?;
                             let catalog = ctx.catalog.lock().unwrap().clone();
-                            let models: Vec<_> = catalog.iter().map(|entry| entry.model.clone()).collect();
                             let _snapshot = store.db.unchecked_transaction()?;
                             let sequence = crate::runtime::durable_sequence(&store.db)?;
                             let context = crate::runtime::context_snapshot_from(
                                 &store.db,
                                 ctx.executor.as_ref(),
-                                &models,
                                 &catalog,
                                 &ctx.tools,
                                 &thread,

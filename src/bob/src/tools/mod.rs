@@ -40,6 +40,9 @@ pub struct ToolService {
     files: Mutex<FileState>,
     configured_shell: Option<ShellSelection>,
     discovery_home: Option<PathBuf>,
+    #[cfg(unix)]
+    helper_image: native_worker::HelperImageCache,
+    verified_pwsh: std::sync::Mutex<std::collections::HashSet<(PathBuf, String)>>,
 }
 fn descriptors() -> Vec<ToolDescriptor> {
     [
@@ -371,6 +374,9 @@ impl ToolService {
             files: Mutex::new(FileState::default()),
             configured_shell,
             discovery_home,
+            #[cfg(unix)]
+            helper_image: std::sync::Mutex::new(None),
+            verified_pwsh: std::sync::Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -770,7 +776,16 @@ impl ToolService {
             _ => {}
         }
         if matches!(bound.action, Action::Shell { .. }) {
-            return shell::execute(&invocation, &bound, cancel, progress).await;
+            return shell::execute(
+                &invocation,
+                &bound,
+                cancel,
+                progress,
+                #[cfg(unix)]
+                Some(&self.helper_image),
+                &self.verified_pwsh,
+            )
+            .await;
         }
         file::execute(
             &self.files,

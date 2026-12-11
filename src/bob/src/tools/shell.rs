@@ -112,6 +112,8 @@ pub(super) async fn execute(
     bound: &Bound,
     cancel: &watch::Receiver<bool>,
     progress: Option<bob_kernel::ToolProgress>,
+    #[cfg(unix)] helper_cache: Option<&native_worker::HelperImageCache>,
+    verified_pwsh: &std::sync::Mutex<std::collections::HashSet<(PathBuf, String)>>,
 ) -> Result<ToolOutcome> {
     let Action::Shell {
         executable,
@@ -131,6 +133,12 @@ pub(super) async fn execute(
         "shell executable changed since preparation"
     );
     verify_root(invocation, bound)?;
+    let is_pwsh = shell_kind(dialect)? == ShellKind::Pwsh;
+    let pwsh_verified = is_pwsh
+        && verified_pwsh
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&(executable.clone(), snapshot.sha256.clone()));
     let request = ShellRequest {
         workspace: bound.root.clone(),
         workspace_identity: bound.root_identity.clone(),
@@ -139,25 +147,42 @@ pub(super) async fn execute(
         dialect: dialect.clone(),
         timeout_seconds: effective_timeout(&input),
         command: input.command,
+        pwsh_verified,
     };
-    {
-        let helper = helper
-            .as_ref()
-            .context("shell requires a bound native worker")?;
-        ensure!(
-            fs::canonicalize(&helper.path)? == helper.path
-                && executable_snapshot(&helper.path)? == helper.snapshot,
-            "native worker changed since preparation"
-        );
-        native_worker::execute_with_progress(
-            &helper.path,
-            &helper.snapshot.sha256,
-            request,
-            cancel.clone(),
-            progress,
-        )
-        .await
+    let helper = helper
+        .as_ref()
+        .context("shell requires a bound native worker")?;
+    ensure!(
+        fs::canonicalize(&helper.path)? == helper.path
+            && executable_snapshot(&helper.path)? == helper.snapshot,
+        "native worker changed since preparation"
+    );
+    #[cfg(unix)]
+    let outcome = native_worker::execute_with_progress_cached(
+        &helper.path,
+        &helper.snapshot.sha256,
+        request,
+        cancel.clone(),
+        progress,
+        helper_cache,
+    )
+    .await?;
+    #[cfg(not(unix))]
+    let outcome = native_worker::execute_with_progress(
+        &helper.path,
+        &helper.snapshot.sha256,
+        request,
+        cancel.clone(),
+        progress,
+    )
+    .await?;
+    if is_pwsh && !pwsh_verified && !outcome.interrupted {
+        verified_pwsh
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((executable.clone(), snapshot.sha256.clone()));
     }
+    Ok(outcome)
 }
 
 #[cfg(test)]

@@ -383,7 +383,12 @@ pub async fn open_with_titles(options: LaunchOptions, auto_titles: bool) -> Resu
             let session = handle.session(selected.id).await?;
             let mut profile = session.profile.clone();
             profile.model = model;
-            profile.instructions = instructions;
+            if bob_core::agent::prompt::instructions_changed_meaningfully(
+                &session.profile.instructions,
+                &instructions,
+            ) {
+                profile.instructions = instructions;
+            }
             profile.reasoning = reasoning;
             profile.max_requests = config.max_turns.unwrap_or(profile.max_requests);
             let mut policy = session.policy.clone();

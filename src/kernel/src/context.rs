@@ -2,13 +2,36 @@ use crate::contracts::*;
 use crate::model::*;
 use crate::store::*;
 use anyhow::ensure;
-use bob_types::{ContentBlock, Message};
+use bob_types::{ContentBlock, Message, ToolSpec};
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
 use std::collections::HashSet;
+
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn estimate_json<T: Serialize + ?Sized>(value: &T) -> anyhow::Result<usize> {
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(counter.0.div_ceil(4))
+}
+
+pub(crate) fn estimate_overhead_tokens(system: &str, tools: &[&ToolSpec]) -> anyhow::Result<usize> {
+    Ok(estimate_text(system) + estimate_json(tools)? + 16)
+}
 
 pub fn estimate_input_tokens(request: &RequestSpec) -> anyhow::Result<usize> {
     Ok(estimate_text(&request.system)
-        + estimate_text(&encode(&request.tools)?)
+        + estimate_json(&request.tools)?
         + request.messages.iter().map(estimate_message).sum::<usize>()
         + 16)
 }
@@ -64,7 +87,7 @@ pub(crate) fn estimate_message(message: &Message) -> usize {
         .map(|block| match block {
             ContentBlock::Text { text } => estimate_text(text),
             ContentBlock::ToolUse { id, name, input } => {
-                estimate_text(id) + estimate_text(name) + estimate_text(&input.to_string())
+                estimate_text(id) + estimate_text(name) + estimate_json(input).unwrap_or(0)
             }
             ContentBlock::ToolResult {
                 tool_use_id,
@@ -76,7 +99,7 @@ pub(crate) fn estimate_message(message: &Message) -> usize {
                 signature,
             } => estimate_text(thinking) + estimate_text(signature),
             ContentBlock::RedactedThinking { data } => estimate_text(data),
-            ContentBlock::ReasoningItem { item } => estimate_text(&item.to_string()),
+            ContentBlock::ReasoningItem { item } => estimate_json(item).unwrap_or(0),
         })
         .sum::<usize>()
         + 4

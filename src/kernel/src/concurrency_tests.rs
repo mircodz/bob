@@ -1038,3 +1038,165 @@ async fn high_concurrency_runs_above_old_sixteen_cap_and_serves_metadata_snapsho
         .any(|entry| entry.kind == EntryKind::Assistant && entry.text == "all 32 done"));
     shutdown(&handle).await;
 }
+
+#[tokio::test]
+async fn hundred_concurrent_streaming_agents_finish_and_keep_metadata_responsive() {
+    const COUNT: usize = 100;
+    struct HundredExecutor {
+        models: Vec<ModelInfo>,
+        root_calls: AtomicUsize,
+        children_entered: Semaphore,
+        children_release: Semaphore,
+    }
+
+    #[async_trait]
+    impl Executor for HundredExecutor {
+        fn models(&self) -> Vec<ModelInfo> {
+            self.models.clone()
+        }
+        fn tools(&self) -> Vec<ToolDescriptor> {
+            Vec::new()
+        }
+        async fn generate(
+            &self,
+            request: RequestSpec,
+            _: watch::Receiver<bool>,
+            progress: ModelProgress,
+        ) -> anyhow::Result<Completion> {
+            let is_root = request.messages.iter().any(|message| {
+                message.content.iter().any(|block| {
+                    matches!(block, ContentBlock::Text { text } if text.contains("fan out 100"))
+                })
+            });
+            if is_root {
+                let call = self.root_calls.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    let batch = |start: usize, end: usize| {
+                        (start..end)
+                            .map(|index| {
+                                serde_json::json!({
+                                    "description": format!("Agent {index}"),
+                                    "prompt": format!("Complete task {index}"),
+                                })
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    return Ok(Completion {
+                        message: Message {
+                            role: Role::Assistant,
+                            content: (0..4)
+                                .map(|group| {
+                                    let start = group * 25;
+                                    ContentBlock::ToolUse {
+                                        id: format!("batch-{group}"),
+                                        name: "task".into(),
+                                        input: serde_json::json!({ "tasks": batch(start, start + 25) }),
+                                    }
+                                })
+                                .collect(),
+                        },
+                        stop_reason: StopReason::ToolUse,
+                        usage: Default::default(),
+                    });
+                }
+                return Ok(Completion {
+                    message: Message {
+                        role: Role::Assistant,
+                        content: vec![ContentBlock::Text {
+                            text: "all 100 done".into(),
+                        }],
+                    },
+                    stop_reason: StopReason::EndTurn,
+                    usage: Default::default(),
+                });
+            }
+            progress.emit(ModelUpdate::Text("streaming".into())).await?;
+            self.children_entered.add_permits(1);
+            self.children_release.acquire().await.unwrap().forget();
+            Ok(Completion {
+                message: Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::Text { text: "ok".into() }],
+                },
+                stop_reason: StopReason::EndTurn,
+                usage: Default::default(),
+            })
+        }
+        async fn prepare(&self, _: Invocation) -> anyhow::Result<PreparedTool> {
+            anyhow::bail!("unexpected external tool preparation")
+        }
+        async fn execute(
+            &self,
+            _: PreparedTool,
+            _: watch::Receiver<bool>,
+        ) -> anyhow::Result<ToolOutcome> {
+            anyhow::bail!("unexpected external tool execution")
+        }
+    }
+
+    let (dir, store, root, models) = fixture();
+    drop(store);
+    let path = dir.0.join("lab.db");
+    let executor = Arc::new(HundredExecutor {
+        models,
+        root_calls: AtomicUsize::new(0),
+        children_entered: Semaphore::new(0),
+        children_release: Semaphore::new(0),
+    });
+    let handle = Runtime::open(&path, executor.clone()).await.unwrap();
+    let mut watch = handle.subscribe();
+    handle
+        .activate_session(root.session.clone(), vec![submit(&root, "fan out 100")])
+        .await
+        .unwrap();
+
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        executor.children_entered.acquire_many(COUNT as u32),
+    )
+    .await
+    .expect("all 100 concurrent agents did not start simultaneously")
+    .unwrap()
+    .forget();
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let active = watch
+                .borrow_and_update()
+                .attempts
+                .iter()
+                .filter(|attempt| attempt.settled_sequence.is_none() && attempt.text == "streaming")
+                .count();
+            if active == COUNT {
+                break;
+            }
+            watch.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("live snapshot did not report all 100 streaming attempts");
+
+    let metadata_start = std::time::Instant::now();
+    let snapshot = handle
+        .metadata_snapshot(root.session.clone(), root.thread.clone(), Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(snapshot.threads.len(), COUNT + 1);
+    assert!(
+        metadata_start.elapsed() < Duration::from_secs(2),
+        "metadata_snapshot took {:?} with 100 active agents",
+        metadata_start.elapsed()
+    );
+
+    executor.children_release.add_permits(COUNT);
+    completed(&handle, &root).await;
+    let view = handle
+        .view(Some(root.thread.clone()), None, 100)
+        .await
+        .unwrap();
+    assert!(view
+        .entries
+        .iter()
+        .any(|entry| entry.kind == EntryKind::Assistant && entry.text == "all 100 done"));
+    shutdown(&handle).await;
+}

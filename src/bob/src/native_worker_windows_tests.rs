@@ -283,6 +283,7 @@ exit {exit_code}
         dialect: kind.name().into(),
         command,
         timeout_seconds: Some(20.0),
+        pwsh_verified: false,
     }
 }
 

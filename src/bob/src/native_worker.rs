@@ -4,6 +4,10 @@ pub use crate::native_fs as filesystem;
 mod contention_tests;
 #[path = "native_image.rs"]
 mod image;
+pub(crate) type BoundImage = image::Image;
+#[cfg(unix)]
+pub(crate) type HelperImageCache =
+    std::sync::Mutex<Option<(PathBuf, String, std::sync::Arc<BoundImage>)>>;
 
 use anyhow::{bail, ensure, Context, Result};
 use bob_core::core::process::{
@@ -47,6 +51,8 @@ pub struct ShellRequest {
     pub dialect: String,
     pub command: String,
     pub timeout_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pwsh_verified: bool,
 }
 
 impl ShellRequest {
@@ -155,6 +161,89 @@ pub async fn execute_with_progress(
     helper: &Path,
     helper_sha256: &str,
     request: ShellRequest,
+    cancel: watch::Receiver<bool>,
+    progress: Option<ToolProgress>,
+) -> Result<ToolOutcome> {
+    #[cfg(unix)]
+    {
+        execute_with_progress_cached(helper, helper_sha256, request, cancel, progress, None).await
+    }
+    #[cfg(not(unix))]
+    {
+        execute_with_progress_inner(helper, helper_sha256, request, cancel, progress).await
+    }
+}
+
+#[cfg(unix)]
+pub(crate) async fn execute_with_progress_cached(
+    helper: &Path,
+    helper_sha256: &str,
+    request: ShellRequest,
+    mut cancel: watch::Receiver<bool>,
+    progress: Option<ToolProgress>,
+    cache: Option<&HelperImageCache>,
+) -> Result<ToolOutcome> {
+    if cancelled_now(&cancel) {
+        return Ok(not_started());
+    }
+    request.validate()?;
+    let timeout = request
+        .timeout_seconds
+        .map(|seconds| Duration::from_secs_f64(seconds) + STARTUP_TIMEOUT + CLEANUP_TIMEOUT);
+    let mut payload = serde_json::to_vec(&request)?;
+    ensure!(
+        payload.len() < REQUEST_LIMIT,
+        "worker request exceeds protocol limit"
+    );
+    payload.push(b'\n');
+    let helper_image = bind_helper_image(helper, helper_sha256, cache).await?;
+    let mut command = helper_image.command()?;
+    configure_helper_launch(&mut command);
+    let child = command.spawn().context("spawn native shell worker")?;
+    run_helper_child(child, payload, timeout, &mut cancel, progress).await
+}
+
+#[cfg(unix)]
+async fn bind_helper_image(
+    helper: &Path,
+    helper_sha256: &str,
+    cache: Option<&HelperImageCache>,
+) -> Result<std::sync::Arc<BoundImage>> {
+    if let Some(cache) = cache {
+        let cached = {
+            let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().and_then(|(path, sha, img)| {
+                (path == helper && sha == helper_sha256).then(|| img.clone())
+            })
+        };
+        if let Some(img) = cached {
+            if img.command().is_ok() {
+                return Ok(img);
+            }
+        }
+    }
+    let path = helper.to_path_buf();
+    let sha = helper_sha256.to_owned();
+    let bound = tokio::task::spawn_blocking(move || image::Image::bind(&path, &sha))
+        .await
+        .context("helper image binding panicked")??;
+    let bound = std::sync::Arc::new(bound);
+    if let Some(cache) = cache {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some((
+            helper.to_path_buf(),
+            helper_sha256.to_owned(),
+            bound.clone(),
+        ));
+    }
+    Ok(bound)
+}
+
+#[cfg(not(unix))]
+async fn execute_with_progress_inner(
+    helper: &Path,
+    helper_sha256: &str,
+    request: ShellRequest,
     mut cancel: watch::Receiver<bool>,
     progress: Option<ToolProgress>,
 ) -> Result<ToolOutcome> {
@@ -171,14 +260,28 @@ pub async fn execute_with_progress(
         "worker request exceeds protocol limit"
     );
     payload.push(b'\n');
-    let helper_image = image::Image::bind(helper, helper_sha256)?;
+    let path = helper.to_path_buf();
+    let sha = helper_sha256.to_owned();
+    let helper_image = tokio::task::spawn_blocking(move || image::Image::bind(&path, &sha))
+        .await
+        .context("helper image binding panicked")??;
     let mut command = helper_image.command()?;
     configure_helper_launch(&mut command);
     let child = command.spawn().context("spawn native shell worker")?;
+    run_helper_child(child, payload, timeout, &mut cancel, progress).await
+}
+
+async fn run_helper_child(
+    child: Child,
+    payload: Vec<u8>,
+    timeout: Option<Duration>,
+    cancel: &mut watch::Receiver<bool>,
+    progress: Option<ToolProgress>,
+) -> Result<ToolOutcome> {
     let mut worker = Worker::new(child);
     let sent = tokio::select! {
         biased;
-        _ = bob_kernel::cancelled(&mut cancel) => false,
+        _ = bob_kernel::cancelled(cancel) => false,
         result = tokio::time::timeout(STARTUP_TIMEOUT, async {
             worker.control.as_mut().context("worker stdin unavailable")?.write_all(&payload).await?;
             Ok::<_, anyhow::Error>(())
@@ -187,7 +290,7 @@ pub async fn execute_with_progress(
     let result = if sent {
         tokio::select! {
             biased;
-            _ = bob_kernel::cancelled(&mut cancel) => {
+            _ = bob_kernel::cancelled(cancel) => {
                 worker.control.take();
                 worker.finish(Some(CLEANUP_TIMEOUT), None).await
             }
@@ -801,7 +904,10 @@ async fn run_owned(
         _ = &mut stop => return Ok(not_started()),
         _ = std::future::ready(()) => {}
     }
-    if kind == ShellKind::Pwsh && !pwsh_verified(&request.executable, &request.executable_sha256) {
+    if kind == ShellKind::Pwsh
+        && !request.pwsh_verified
+        && !pwsh_verified(&request.executable, &request.executable_sha256)
+    {
         let mut command = executable.command()?;
         let args = invocation_args(
             Path::new(command.as_std().get_program()),
@@ -849,11 +955,19 @@ async fn run_owned(
         _ = std::future::ready(()) => {}
     }
     let mut command = executable.command()?;
-    let args = invocation_args(
-        Path::new(command.as_std().get_program()),
-        kind,
-        &request.command,
-    )?;
+    let args = {
+        let program = Path::new(command.as_std().get_program());
+        if kind == ShellKind::Pwsh && can_prefix_pwsh_utf8(&request.command) {
+            let utf8_script = format!(
+                "[Console]::OutputEncoding = $OutputEncoding = [Text.UTF8Encoding]::new($false)\n{}",
+                request.command
+            );
+            invocation_args(program, kind, &utf8_script)
+                .or_else(|_| invocation_args(program, kind, &request.command))?
+        } else {
+            invocation_args(program, kind, &request.command)?
+        }
+    };
     command
         .args(args)
         .stdin(Stdio::null())
@@ -927,6 +1041,16 @@ fn mark_pwsh_verified(executable: &Path, sha256: &str) {
         .lock()
         .unwrap()
         .insert((executable.to_path_buf(), sha256.to_owned()));
+}
+
+fn can_prefix_pwsh_utf8(command: &str) -> bool {
+    let trimmed = command.trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    !lower.starts_with("using ")
+        && !lower.starts_with("using\t")
+        && !lower.starts_with("param(")
+        && !lower.starts_with("param ")
+        && !lower.starts_with("#requires")
 }
 
 fn bind_cwd(command: &mut Command, workspace: &filesystem::Directory) -> Result<()> {
@@ -1646,6 +1770,7 @@ mod tests {
                 timeout_seconds: Some(60.0),
                 command: "sleep 60 & printf '%s %s %s\\n' \"$PPID\" \"$$\" \"$!\" > pids; wait"
                     .into(),
+                pwsh_verified: false,
             }
         }
 
