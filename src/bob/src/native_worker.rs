@@ -4,6 +4,7 @@ pub use crate::native_fs as filesystem;
 mod contention_tests;
 #[path = "native_image.rs"]
 mod image;
+#[cfg(unix)]
 pub(crate) type BoundImage = image::Image;
 #[cfg(unix)]
 pub(crate) type HelperImageCache =
