@@ -715,12 +715,9 @@ impl LspManager {
 
     async fn restart_slot_if_closed(&self, index: usize) -> Option<LspClient> {
         let slot = self.servers.get(index)?;
-        if let Some(client) = slot.client.lock().unwrap().clone() {
-            if !client.is_closed() {
-                return Some(client);
-            }
-        } else {
-            return None;
+        let client = slot.client.lock().unwrap().clone()?;
+        if !client.is_closed() {
+            return Some(client);
         }
         let _guard = slot.restart_lock.lock().await;
         if let Some(client) = slot.client.lock().unwrap().clone() {

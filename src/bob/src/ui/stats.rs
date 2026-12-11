@@ -257,12 +257,14 @@ impl StatsView {
                     self.sessions.selected = 0;
                     self.revision += 1;
                 }
-                KeyCode::Char(ch) if !control && !key.modifiers.contains(KeyModifiers::ALT) => {
-                    if self.query.chars().count() < 128 {
-                        self.query.push(ch);
-                        self.sessions.selected = 0;
-                        self.revision += 1;
-                    }
+                KeyCode::Char(ch)
+                    if !control
+                        && !key.modifiers.contains(KeyModifiers::ALT)
+                        && self.query.chars().count() < 128 =>
+                {
+                    self.query.push(ch);
+                    self.sessions.selected = 0;
+                    self.revision += 1;
                 }
                 _ => {}
             }
@@ -336,13 +338,15 @@ impl StatsView {
                 self.sessions.selected = 0;
                 self.revision += 1;
             }
-            KeyCode::Char('c') if self.tab == Tab::Sessions && !control => {
-                if !self.query.is_empty() || self.project_filter.is_some() {
-                    self.query.clear();
-                    self.project_filter = None;
-                    self.sessions.selected = 0;
-                    self.revision += 1;
-                }
+            KeyCode::Char('c')
+                if self.tab == Tab::Sessions
+                    && !control
+                    && (!self.query.is_empty() || self.project_filter.is_some()) =>
+            {
+                self.query.clear();
+                self.project_filter = None;
+                self.sessions.selected = 0;
+                self.revision += 1;
             }
             _ => {}
         }
