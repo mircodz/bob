@@ -41,9 +41,6 @@ pub(crate) fn copilot_opaque(signature: &str) -> Option<&str> {
     signature.strip_prefix(COPILOT_SIGNATURE)
 }
 
-/// Malformed streamed arguments keep their raw text and parse error under this key.
-pub const TOOL_ARGS_PARSE_ERROR_KEY: &str = "__bob_tool_args_parse_error__";
-
 pub(crate) fn complete_tool_input(
     id: &str,
     name: &str,
@@ -76,23 +73,6 @@ pub(crate) fn complete_tool_input(
     Ok(value)
 }
 
-/// Empty arguments become `{}`; malformed JSON retains its raw text and error
-/// under [`TOOL_ARGS_PARSE_ERROR_KEY`].
-pub fn parse_tool_input(raw: &str) -> Value {
-    if raw.is_empty() {
-        return serde_json::json!({});
-    }
-    match serde_json::from_str::<Value>(raw) {
-        Ok(v) => v,
-        Err(e) => serde_json::json!({
-            TOOL_ARGS_PARSE_ERROR_KEY: {
-                "raw": raw,
-                "error": e.to_string(),
-            }
-        }),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,20 +89,6 @@ mod tests {
         assert_eq!(map_stop_reason("stop"), StopReason::EndTurn);
         assert_eq!(map_stop_reason(""), StopReason::EndTurn);
         assert_eq!(map_stop_reason("future_reason"), StopReason::EndTurn);
-    }
-
-    #[test]
-    fn parse_tool_input_distinguishes_empty_valid_and_broken() {
-        assert_eq!(parse_tool_input(""), json!({}));
-        assert_eq!(
-            parse_tool_input(r#"{"shape":"map_reduce","items":["a"]}"#),
-            json!({"shape":"map_reduce","items":["a"]})
-        );
-        let broken = parse_tool_input(r#"{"shape":"map_re"#);
-        assert_eq!(
-            broken[TOOL_ARGS_PARSE_ERROR_KEY]["raw"],
-            r#"{"shape":"map_re"#
-        );
     }
 
     #[test]
@@ -200,19 +166,6 @@ mod tests {
             assert!(complete_tool_input("call-1", "unadvertised", "", &tools).is_err());
             assert!(complete_tool_input("", "inspection", "", &tools).is_err());
             assert!(complete_tool_input("call-1", "", "", &tools).is_err());
-        }
-    }
-
-    #[test]
-    fn malformed_arguments_preserve_raw_evidence() {
-        for raw in [" ", "{\"path\":\"日本語", "{} trailing"] {
-            let parsed = parse_tool_input(raw);
-            assert_eq!(parsed.as_object().unwrap().len(), 1);
-            assert_eq!(parsed[TOOL_ARGS_PARSE_ERROR_KEY]["raw"], raw);
-            assert!(!parsed[TOOL_ARGS_PARSE_ERROR_KEY]["error"]
-                .as_str()
-                .unwrap()
-                .is_empty());
         }
     }
 }

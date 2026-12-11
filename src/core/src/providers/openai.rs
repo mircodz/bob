@@ -292,39 +292,6 @@ impl Provider for OpenAiProvider {
         self.context_window
             .unwrap_or_else(|| crate::providers::provider::context_window_for(&self.model))
     }
-    async fn generate(&self, opts: GenerateOptions) -> anyhow::Result<Completion> {
-        crate::providers::provider::generate_with_retry(self, opts, &|_| {}).await
-    }
-
-    async fn generate_once(&self, opts: GenerateOptions) -> anyhow::Result<Completion> {
-        let body = self.build_body(&opts, false);
-        let label = self.label();
-        let res = tokio::time::timeout(self.timeouts.startup, self.send_authed(&body, label))
-            .await
-            .map_err(|_| anyhow::anyhow!("{label} startup deadline exceeded"))??;
-        let data: Value = tokio::time::timeout(
-            self.timeouts.idle,
-            crate::providers::provider::response_json(res),
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("{label} response body deadline exceeded"))??;
-        let choice = &data["choices"][0];
-        let cached = data["usage"]["prompt_tokens_details"]["cached_tokens"]
-            .as_u64()
-            .unwrap_or(0);
-        let prompt = data["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
-        Ok(Completion {
-            message: from_api_message(&choice["message"]),
-            stop_reason: map_finish(choice["finish_reason"].as_str().unwrap_or("stop")),
-            usage: Usage {
-                // prompt_tokens includes cache reads; input_tokens counts fresh input only.
-                input_tokens: prompt.saturating_sub(cached),
-                output_tokens: data["usage"]["completion_tokens"].as_u64().unwrap_or(0),
-                cache_read_input_tokens: cached,
-                cache_creation_input_tokens: 0,
-            },
-        })
-    }
 
     async fn stream(&self, opts: GenerateOptions) -> anyhow::Result<mpsc::Receiver<StreamEvent>> {
         let body = self.build_body(&opts, true);
@@ -706,45 +673,6 @@ fn classify_block(b: &ContentBlock) -> OpenAiBlock {
         ContentBlock::RedactedThinking { .. } | ContentBlock::ReasoningItem { .. } => {
             OpenAiBlock::SkipUnsupported
         }
-    }
-}
-
-fn from_api_message(msg: &Value) -> Message {
-    let mut content: Vec<ContentBlock> = Vec::new();
-    let reasoning = msg["reasoning_text"]
-        .as_str()
-        .or_else(|| msg["reasoning_content"].as_str())
-        .unwrap_or("");
-    let signature = msg["reasoning_opaque"]
-        .as_str()
-        .filter(|opaque| !opaque.is_empty())
-        .map(crate::providers::codec::copilot_signature);
-    if !reasoning.is_empty() || signature.is_some() {
-        content.push(ContentBlock::Thinking {
-            thinking: reasoning.to_string(),
-            signature: signature.unwrap_or_default(),
-        });
-    }
-    if let Some(c) = msg["content"].as_str() {
-        if !c.is_empty() {
-            content.push(ContentBlock::Text {
-                text: c.to_string(),
-            });
-        }
-    }
-    if let Some(calls) = msg["tool_calls"].as_array() {
-        for tc in calls {
-            let args = tc["function"]["arguments"].as_str().unwrap_or("");
-            content.push(ContentBlock::ToolUse {
-                id: tc["id"].as_str().unwrap_or("").to_string(),
-                name: tc["function"]["name"].as_str().unwrap_or("").to_string(),
-                input: crate::providers::codec::parse_tool_input(args),
-            });
-        }
-    }
-    Message {
-        role: Role::Assistant,
-        content,
     }
 }
 
@@ -1146,54 +1074,6 @@ mod tests {
                     json!({"role":"tool","tool_call_id":"call-b","content":"not found"}),
                     json!({"role":"tool","tool_call_id":"call-a","content":"[]"}),
                 ]
-            );
-        }
-
-        #[test]
-        fn response_decoding_keeps_call_identity_and_tags_only_broken_arguments() {
-            let message = from_api_message(&json!({"content":"日本語 😀","tool_calls":[
-                {"id":"call-1","function":{"name":"read_file","arguments":"{\"path\":\"日本語.rs\"}"}},
-                {"id":"call-2","function":{"name":"read_file","arguments":"{\"path\":"}}
-            ]}));
-            assert_eq!(message.role, Role::Assistant);
-            assert_eq!(message.content.len(), 3);
-            assert!(
-                matches!(&message.content[0], ContentBlock::Text { text } if text == "日本語 😀")
-            );
-            assert!(
-                matches!(&message.content[1], ContentBlock::ToolUse { id, name, input }
-                if id == "call-1" && name == "read_file" && input == &json!({"path":"日本語.rs"}))
-            );
-            let ContentBlock::ToolUse { id, name, input } = &message.content[2] else {
-                panic!("missing malformed call: {message:?}");
-            };
-            assert_eq!(id, "call-2");
-            assert_eq!(name, "read_file");
-            assert_eq!(
-                input[crate::providers::codec::TOOL_ARGS_PARSE_ERROR_KEY]["raw"],
-                "{\"path\":"
-            );
-        }
-
-        #[test]
-        fn response_decoding_keeps_deepseek_reasoning_ahead_of_the_answer() {
-            let message =
-                from_api_message(&json!({"reasoning_content":"Think","content":"Answer"}));
-            assert_eq!(
-                serde_json::to_value(&message).unwrap(),
-                json!({"role":"assistant","content":[
-                    {"type":"thinking","thinking":"Think","signature":""},
-                    {"type":"text","text":"Answer"}
-                ]})
-            );
-            let message = from_api_message(&json!({"reasoning_content":"","content":"Answer"}));
-            assert!(matches!(&message.content[..], [ContentBlock::Text { .. }]));
-            let message = from_api_message(
-                &json!({"reasoning_text":"Think","reasoning_opaque":"blob","content":"Answer"}),
-            );
-            assert_eq!(
-                serde_json::to_value(&message.content[0]).unwrap(),
-                json!({"type":"thinking","thinking":"Think","signature":"copilot:blob"})
             );
         }
     }

@@ -1,5 +1,8 @@
 //! Provider-neutral message and request types; no engine dependencies.
 
+pub mod schema;
+pub use schema::CompiledSchema;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 

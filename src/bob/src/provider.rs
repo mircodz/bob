@@ -358,12 +358,6 @@ mod tests {
         fn model(&self) -> &str {
             "advertised"
         }
-        async fn generate(&self, _: GenerateOptions) -> Result<Completion> {
-            panic!("retrying method must not be used")
-        }
-        async fn generate_once(&self, _: GenerateOptions) -> Result<Completion> {
-            panic!("non-streaming method must not be used")
-        }
         async fn stream(&self, options: GenerateOptions) -> Result<mpsc::Receiver<StreamEvent>> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.options.lock().unwrap().push(options);

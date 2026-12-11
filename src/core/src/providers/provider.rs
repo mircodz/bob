@@ -1,4 +1,4 @@
-use crate::core::types::{Completion, GenerateOptions, StreamEvent};
+use crate::core::types::{GenerateOptions, StreamEvent};
 use anyhow::Context;
 use async_trait::async_trait;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,8 +20,9 @@ impl Default for StreamTimeouts {
     }
 }
 
-// Large enough that a slow consumer buffers instead of aborting the reply.
-pub(crate) const STREAM_EVENT_CAPACITY: usize = 1 << 20;
+// Large enough that a slow consumer buffers instead of aborting the reply,
+// while bounding memory when hundreds of streams run concurrently.
+pub(crate) const STREAM_EVENT_CAPACITY: usize = 16_384;
 pub(crate) const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
 pub(crate) struct StreamSender {
@@ -94,9 +95,6 @@ pub struct ModelEntry {
     pub context_window: Option<usize>,
 }
 
-pub(crate) const MAX_RETRIES: u32 = 10;
-pub(crate) const RETRY_DELAY: Duration = Duration::from_secs(10);
-
 pub(crate) async fn send_once(
     req: reqwest::RequestBuilder,
     label: &str,
@@ -142,19 +140,6 @@ pub fn retry_after_delay(message: &str) -> Option<Duration> {
     Some(Duration::from_millis(ms.min(120_000)))
 }
 
-fn jittered_delay(base: Duration) -> Duration {
-    let mut byte = [0u8; 1];
-    let _ = getrandom::getrandom(&mut byte);
-    // ±20% jitter so parallel agents hitting a shared 429 do not retry in lockstep.
-    let factor = 80 + (u64::from(byte[0]) % 41);
-    Duration::from_millis((base.as_millis() as u64).saturating_mul(factor) / 100)
-}
-
-pub(crate) async fn response_json(res: reqwest::Response) -> anyhow::Result<serde_json::Value> {
-    let body = response_bytes(res).await?;
-    serde_json::from_slice(&body).context("invalid response JSON")
-}
-
 async fn response_bytes(mut res: reqwest::Response) -> anyhow::Result<Vec<u8>> {
     let mut body = Vec::new();
     while let Some(chunk) = res.chunk().await? {
@@ -164,37 +149,6 @@ async fn response_bytes(mut res: reqwest::Response) -> anyhow::Result<Vec<u8>> {
         body.extend_from_slice(&chunk);
     }
     Ok(body)
-}
-
-pub(crate) async fn generate_with_retry(
-    provider: &dyn Provider,
-    opts: GenerateOptions,
-    on_retry: &(dyn Fn(u32) + Sync),
-) -> anyhow::Result<Completion> {
-    let mut retries = 0;
-    loop {
-        match provider.generate_once(opts.clone()).await {
-            Err(error) => {
-                let text = format!("{error:#}");
-                if is_transient_error(&text) {
-                    if retries < MAX_RETRIES {
-                        retries += 1;
-                        on_retry(retries);
-                        let base = retry_after_delay(&text).unwrap_or(RETRY_DELAY);
-                        tokio::time::sleep(jittered_delay(base)).await;
-                        continue;
-                    }
-                    return Err(retries_exhausted(error));
-                }
-                return Err(error);
-            }
-            Ok(completion) => return Ok(completion),
-        }
-    }
-}
-
-pub(crate) fn retries_exhausted(error: anyhow::Error) -> anyhow::Error {
-    anyhow::anyhow!("provider request failed after {MAX_RETRIES} retries: {error:#}")
 }
 
 pub fn is_context_overflow(error: &anyhow::Error) -> bool {
@@ -335,34 +289,14 @@ pub(crate) fn has_status_code(hay: &str, code: &str) -> bool {
 pub trait Provider: Send + Sync {
     fn name(&self) -> &str;
     fn model(&self) -> &str;
-    async fn generate(&self, opts: GenerateOptions) -> anyhow::Result<Completion>;
-    /// Single attempt for callers that own retry progress and cancellation.
-    async fn generate_once(&self, opts: GenerateOptions) -> anyhow::Result<Completion> {
-        self.generate(opts).await
-    }
     /// Single streaming attempt; dropping the bounded receiver cancels its work.
     /// Slow consumers receive an explicit terminal error on overflow, never a partial success.
     /// The consumer owns retries, including midstream failures.
     async fn stream(&self, opts: GenerateOptions) -> anyhow::Result<mpsc::Receiver<StreamEvent>>;
 
-    async fn list_models(&self) -> anyhow::Result<Vec<String>> {
-        Ok(vec![])
-    }
-
     /// Context windows are input-token budgets; backend limits override heuristics.
     async fn list_models_detailed(&self) -> anyhow::Result<Vec<ModelEntry>> {
-        Ok(self
-            .list_models()
-            .await?
-            .into_iter()
-            .map(|id| {
-                let window = context_window_for(&id);
-                ModelEntry {
-                    id,
-                    context_window: Some(window),
-                }
-            })
-            .collect())
+        Ok(vec![])
     }
 
     /// Maximum input tokens for the active model, used to size compaction.

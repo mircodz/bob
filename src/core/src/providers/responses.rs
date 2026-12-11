@@ -170,23 +170,6 @@ impl Provider for ResponsesProvider {
         Ok(self.model_catalog.clone())
     }
 
-    async fn generate(&self, opts: GenerateOptions) -> anyhow::Result<Completion> {
-        crate::providers::provider::generate_with_retry(self, opts, &|_| {}).await
-    }
-
-    async fn generate_once(&self, opts: GenerateOptions) -> anyhow::Result<Completion> {
-        let mut rx = self.stream(opts).await?;
-        let mut completion = None;
-        while let Some(evt) = rx.recv().await {
-            match evt {
-                StreamEvent::MessageStop { completion: c } => completion = Some(c),
-                StreamEvent::Error { message } => anyhow::bail!("{}", message),
-                _ => {}
-            }
-        }
-        completion.ok_or_else(|| anyhow::anyhow!("responses stream ended without completion"))
-    }
-
     async fn stream(&self, opts: GenerateOptions) -> anyhow::Result<mpsc::Receiver<StreamEvent>> {
         let body = self.build_body(&opts);
         let provider = self.clone();

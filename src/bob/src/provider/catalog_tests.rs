@@ -23,9 +23,6 @@ impl Provider for CatalogLeaf {
     fn model(&self) -> &str {
         &self.model
     }
-    async fn generate(&self, _: GenerateOptions) -> Result<Completion> {
-        panic!("catalog must not generate")
-    }
     async fn stream(&self, _: GenerateOptions) -> Result<mpsc::Receiver<StreamEvent>> {
         panic!("catalog must not stream")
     }

@@ -214,37 +214,6 @@ impl Provider for AnthropicProvider {
         &self.model
     }
 
-    async fn generate(&self, opts: GenerateOptions) -> anyhow::Result<Completion> {
-        crate::providers::provider::generate_with_retry(self, opts, &|_| {}).await
-    }
-
-    async fn generate_once(&self, opts: GenerateOptions) -> anyhow::Result<Completion> {
-        let body = self.build_body(&opts, false);
-        let res = tokio::time::timeout(self.timeouts.startup, self.send_authed(&body))
-            .await
-            .map_err(|_| anyhow::anyhow!("anthropic startup deadline exceeded"))??;
-        let data: Value = tokio::time::timeout(
-            self.timeouts.idle,
-            crate::providers::provider::response_json(res),
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("anthropic response body deadline exceeded"))??;
-        Ok(Completion {
-            message: from_api_message(&data),
-            stop_reason: map_stop_reason(data["stop_reason"].as_str().unwrap_or("end_turn")),
-            usage: Usage {
-                input_tokens: data["usage"]["input_tokens"].as_u64().unwrap_or(0),
-                output_tokens: data["usage"]["output_tokens"].as_u64().unwrap_or(0),
-                cache_creation_input_tokens: data["usage"]["cache_creation_input_tokens"]
-                    .as_u64()
-                    .unwrap_or(0),
-                cache_read_input_tokens: data["usage"]["cache_read_input_tokens"]
-                    .as_u64()
-                    .unwrap_or(0),
-            },
-        })
-    }
-
     async fn stream(&self, opts: GenerateOptions) -> anyhow::Result<mpsc::Receiver<StreamEvent>> {
         let body = self.build_body(&opts, true);
         let provider = self.clone();
@@ -473,7 +442,9 @@ impl Provider for AnthropicProvider {
         Ok(rx)
     }
 
-    async fn list_models(&self) -> anyhow::Result<Vec<String>> {
+    async fn list_models_detailed(
+        &self,
+    ) -> anyhow::Result<Vec<crate::providers::provider::ModelEntry>> {
         let url = self.base_url.replace("/messages", "/models");
         let req = self
             .client
@@ -498,7 +469,16 @@ impl Provider for AnthropicProvider {
             .unwrap_or_default();
         ids.sort();
         ids.dedup();
-        Ok(ids)
+        Ok(ids
+            .into_iter()
+            .map(|id| {
+                let window = crate::providers::provider::context_window_for(&id);
+                crate::providers::provider::ModelEntry {
+                    id,
+                    context_window: Some(window),
+                }
+            })
+            .collect())
     }
 }
 
@@ -607,40 +587,6 @@ fn block_to_wire(b: &ContentBlock) -> BlockWire {
         }
         // OpenAI Responses-specific; Anthropic has no representation — drop it.
         ContentBlock::ReasoningItem { .. } => BlockWire::Skip,
-    }
-}
-
-fn from_api_message(data: &Value) -> Message {
-    let content = data["content"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .map(|b| match b["type"].as_str() {
-                    Some("text") => ContentBlock::Text {
-                        text: b["text"].as_str().unwrap_or("").to_string(),
-                    },
-                    Some("tool_use") => ContentBlock::ToolUse {
-                        id: b["id"].as_str().unwrap_or("").to_string(),
-                        name: b["name"].as_str().unwrap_or("").to_string(),
-                        input: b["input"].clone(),
-                    },
-                    Some("thinking") => ContentBlock::Thinking {
-                        thinking: b["thinking"].as_str().unwrap_or("").to_string(),
-                        signature: b["signature"].as_str().unwrap_or("").to_string(),
-                    },
-                    Some("redacted_thinking") => ContentBlock::RedactedThinking {
-                        data: b["data"].as_str().unwrap_or("").to_string(),
-                    },
-                    _ => ContentBlock::Text {
-                        text: String::new(),
-                    },
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    Message {
-        role: Role::Assistant,
-        content,
     }
 }
 
@@ -961,25 +907,6 @@ mod tests {
                 json!({"role":"user","content":[
                     {"type":"tool_result","tool_use_id":"call-2","content":"日本語\nnot found","is_error":true},
                     {"type":"tool_result","tool_use_id":"call-1","content":"😀","is_error":false}
-                ]})
-            );
-        }
-
-        #[test]
-        fn response_decoding_preserves_all_supported_blocks_in_order() {
-            let message = from_api_message(&json!({"content":[
-                {"type":"thinking","thinking":"考える","signature":"opaque-signature"},
-                {"type":"redacted_thinking","data":"opaque-data"},
-                {"type":"text","text":"日本語 😀"},
-                {"type":"tool_use","id":"call-1","name":"read_file","input":{"path":"日本語.rs"}}
-            ]}));
-            assert_eq!(
-                serde_json::to_value(message).unwrap(),
-                json!({"role":"assistant","content":[
-                    {"type":"thinking","thinking":"考える","signature":"opaque-signature"},
-                    {"type":"redacted_thinking","data":"opaque-data"},
-                    {"type":"text","text":"日本語 😀"},
-                    {"type":"tool_use","id":"call-1","name":"read_file","input":{"path":"日本語.rs"}}
                 ]})
             );
         }
