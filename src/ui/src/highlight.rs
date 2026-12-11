@@ -18,6 +18,20 @@ static HIGHLIGHTER: Lazy<Highlighter> = Lazy::new(|| Highlighter {
     themes: ThemeSet::load_defaults(),
 });
 
+static WARM_UP: std::sync::Once = std::sync::Once::new();
+
+/// Preload syntax and theme tables off the UI thread so the first highlighted
+/// code block does not stall interactive rendering.
+pub fn warm_up() {
+    WARM_UP.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("bob-syntect".into())
+            .spawn(|| {
+                let _ = &*HIGHLIGHTER;
+            });
+    });
+}
+
 const HIGHLIGHT_LINE_BYTES: usize = 2048;
 const HIGHLIGHT_BLOCK_BYTES: usize = 256 * 1024;
 

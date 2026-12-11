@@ -489,7 +489,7 @@ pub(super) fn specs(pane: &Pane, root: bool) -> Vec<(Spec, i64)> {
         }
         if visibility::hidden_tool(entry)
             || !pane.submission_visible(entry)
-            || visibility::superseded_waiting_notice(entries, index)
+            || visibility::waiting_notice(entry)
         {
             continue;
         }
@@ -532,16 +532,18 @@ pub(super) fn specs(pane: &Pane, root: bool) -> Vec<(Spec, i64)> {
         if super::inline::long(entry) && super::inline::streaming(pane, entry) {
             continue;
         }
-        if visibility::thinking_only(entry) && !pane.expanded_thinking.contains(&entry.sequence) {
-            if let Some((Spec::Entry(previous), sequence)) = specs.last_mut() {
+        let has_collapsed_thinking =
+            matches!(entry.kind, EntryKind::Assistant | EntryKind::Recovery)
+                && entry.thinking.is_some()
+                && !pane.expanded_thinking.contains(&entry.sequence);
+        if has_collapsed_thinking {
+            if let Some((Spec::Entry(previous), _)) = specs.last() {
                 if visibility::thinking_only(&entries[*previous])
                     && !pane
                         .expanded_thinking
                         .contains(&entries[*previous].sequence)
                 {
-                    *previous = index;
-                    *sequence = entry.sequence;
-                    continue;
+                    specs.pop();
                 }
             }
         }
@@ -1524,12 +1526,20 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
                 .as_ref()
                 .filter(|_| !current.more_below)
                 .map_or(&[][..], |cache| cache.rows.as_slice());
+            let durable_rows = effective_durable_rows(pane, &current.rows, live_rows);
             let activity = if current.more_below {
                 &[][..]
             } else {
                 activity_rows.as_slice()
             };
-            pane.viewport.rows.truncate(current.rows.len());
+            if pane.viewport.rows.len() > durable_rows.len() {
+                pane.viewport.rows.truncate(durable_rows.len());
+            } else if pane.viewport.rows.len() < durable_rows.len() {
+                let start = pane.viewport.rows.len();
+                pane.viewport
+                    .rows
+                    .extend(durable_rows[start..].iter().map(|row| row.anchor.clone()));
+            }
             pane.viewport.rows.extend(
                 live_rows
                     .iter()
@@ -1553,13 +1563,13 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
             .as_ref()
             .filter(|_| !cache.more_below)
             .map_or(&[][..], |cache| cache.rows.as_slice());
+        let durable_rows = effective_durable_rows(pane, &cache.rows, live_rows);
         let activity = if cache.more_below {
             &[][..]
         } else {
             activity_rows.as_slice()
         };
-        for (y, row) in cache
-            .rows
+        for (y, row) in durable_rows
             .iter()
             .chain(live_rows)
             .chain(activity)
@@ -2210,6 +2220,39 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
     control_render::draw_picker(frame, app, main, composer, &mut hits);
     app.hits = hits;
     sanitize_buffer(frame.buffer_mut());
+}
+
+fn effective_durable_rows<'a>(pane: &Pane, durable: &'a [Row], live: &[Row]) -> &'a [Row] {
+    let live_starts_collapsed_thinking = matches!(
+        live.first(),
+        Some(Row {
+            hit: HitAction::LiveThinking(op),
+            ..
+        }) if !pane.expanded_live_thinking.contains(op)
+    );
+    if live_starts_collapsed_thinking && durable.len() >= 2 {
+        let tail = &durable[durable.len() - 2..];
+        if let (
+            Row {
+                hit: HitAction::Thinking(seq_a),
+                anchor: Anchor { line: 0, .. },
+                ..
+            },
+            Row {
+                hit: HitAction::Thinking(seq_b),
+                anchor: Anchor {
+                    line: usize::MAX, ..
+                },
+                ..
+            },
+        ) = (&tail[0], &tail[1])
+        {
+            if seq_a == seq_b && !pane.expanded_thinking.contains(seq_a) {
+                return &durable[..durable.len() - 2];
+            }
+        }
+    }
+    durable
 }
 
 pub(super) fn sidebar_thread_style(thread: &ThreadSummary) -> (ratatui::style::Color, bool) {

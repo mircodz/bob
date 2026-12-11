@@ -802,10 +802,24 @@ pub(super) fn tool_with_input_state(
                 used += 1;
             }
         }
+        if !command_clipped && !failed && tool.state == OperationState::Waiting {
+            if let Some(last) = rows.last_mut() {
+                last.line.spans.push(Span::styled(
+                    " · waiting",
+                    Style::default().fg(Palette::DIM()),
+                ));
+            }
+        }
     } else {
         if !detail.is_empty() {
             header.push(Span::styled(
                 format!(" {}", preview(&detail, 72)),
+                Style::default().fg(Palette::DIM()),
+            ));
+        }
+        if !failed && tool.state == OperationState::Waiting {
+            header.push(Span::styled(
+                " · waiting",
                 Style::default().fg(Palette::DIM()),
             ));
         }

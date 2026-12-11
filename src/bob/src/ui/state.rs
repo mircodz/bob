@@ -3358,7 +3358,9 @@ impl App {
                 pane.committed_operations = view
                     .entries
                     .iter()
-                    .filter(|entry| entry.kind == EntryKind::Assistant)
+                    .filter(|entry| {
+                        matches!(entry.kind, EntryKind::Assistant | EntryKind::Recovery)
+                    })
                     .filter_map(|entry| entry.operation.clone())
                     .collect();
                 pane.entry_sequence = view.entry_sequence;
@@ -3483,7 +3485,9 @@ impl App {
                         pane.committed_operations = view
                             .entries
                             .iter()
-                            .filter(|entry| entry.kind == EntryKind::Assistant)
+                            .filter(|entry| {
+                                matches!(entry.kind, EntryKind::Assistant | EntryKind::Recovery)
+                            })
                             .filter_map(|entry| entry.operation.clone())
                             .collect();
                         pane.loaded_before = Some(pane.query_before());

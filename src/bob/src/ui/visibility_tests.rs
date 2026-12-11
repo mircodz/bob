@@ -382,3 +382,47 @@ fn model_failures_render_as_one_header_line_with_their_cause() {
         "{shown}"
     );
 }
+
+#[test]
+fn waiting_notices_stay_out_of_the_transcript_even_when_latest() {
+    let mut call = entry(1, "bash", OperationState::Waiting, EntryKind::ToolCall);
+    call.text = r#"{"command":"echo hi"}"#.into();
+    let tool = call.tool.as_mut().unwrap();
+    tool.input_preview = json!({"command": "echo hi"});
+    tool.presentation = None;
+    let mut notice = entry(2, "", OperationState::Done, EntryKind::Notice);
+    notice.operation = None;
+    notice.tool = None;
+    notice.text = "bash is waiting for an earlier tool call to finish.".into();
+    let shown = screen(&pane(vec![call, notice]), true);
+    assert!(shown.contains("· waiting"), "{shown}");
+    assert!(
+        !shown.contains("is waiting for an earlier tool call"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn collapsed_thinking_only_before_reply_with_thinking_renders_once() {
+    let mut prior = entry(1, "", OperationState::Done, EntryKind::Assistant);
+    prior.operation = None;
+    prior.tool = None;
+    prior.text = String::new();
+    prior.thinking = Some("first thought".into());
+
+    let hidden_todo = entry(2, "todo_write", OperationState::Done, EntryKind::ToolCall);
+
+    let mut reply = entry(3, "", OperationState::Done, EntryKind::Assistant);
+    reply.operation = None;
+    reply.tool = None;
+    reply.text = "Done!".into();
+    reply.thinking = Some("second thought".into());
+
+    let shown = screen(&pane(vec![prior, hidden_todo, reply]), true);
+    let thinking_lines = shown
+        .lines()
+        .filter(|line| line.trim() == "Thinking")
+        .count();
+    assert_eq!(thinking_lines, 1, "{shown}");
+    assert!(shown.contains("Done!"), "{shown}");
+}

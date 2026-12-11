@@ -158,6 +158,7 @@ async fn initialize(
 }
 
 pub(crate) async fn run(options: Options, terminal_titles: bool) -> Result<()> {
+    bob_ui::highlight::warm_up();
     let crash_notice = crate::crash::directory().and_then(|directory| {
         let notice = crate::crash::unseen_notice(&directory);
         crate::crash::install(directory);

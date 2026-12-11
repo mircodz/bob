@@ -36,10 +36,8 @@ pub(super) fn hidden_tool(entry: &Entry) -> bool {
     }
 }
 
-pub(super) fn superseded_waiting_notice(entries: &[Entry], index: usize) -> bool {
-    let entry = &entries[index];
+pub(super) fn waiting_notice(entry: &Entry) -> bool {
     entry.kind == EntryKind::Notice
-        && index + 1 < entries.len()
         && (entry.text.contains(" is waiting for a running ")
             || entry
                 .text

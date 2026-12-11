@@ -191,11 +191,14 @@ fn attempt_visible(pane: &Pane, thread: &ThreadId, attempt: &LiveAttempt) -> boo
     }
     if let Some(entry) = pane.view.as_ref().and_then(|view| {
         view.entries.iter().find(|entry| {
-            entry.kind == bob_kernel::EntryKind::Assistant
-                && entry.operation.as_ref() == Some(&attempt.operation)
+            matches!(
+                entry.kind,
+                bob_kernel::EntryKind::Assistant | bob_kernel::EntryKind::Recovery
+            ) && entry.operation.as_ref() == Some(&attempt.operation)
         })
     }) {
-        return !super::inline::ready(pane, entry);
+        return entry.kind == bob_kernel::EntryKind::Assistant
+            && !super::inline::ready(pane, entry);
     }
     let sequence = pane.view.as_ref().map_or(0, |view| view.sequence);
     !pane.committed_operations.contains(&attempt.operation)
