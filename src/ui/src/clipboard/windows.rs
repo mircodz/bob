@@ -268,8 +268,10 @@ pub(super) fn read() -> io::Result<ClipboardContent> {
     // 4. Plain Unicode text (CF_UNICODETEXT).
     if let Some(raw) = read_format_bytes(CF_UNICODETEXT) {
         let units: Vec<u16> = raw
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
             .collect();
         let len = units.iter().position(|&u| u == 0).unwrap_or(units.len());
         let text = String::from_utf16_lossy(&units[..len]);
