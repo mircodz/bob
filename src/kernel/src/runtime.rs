@@ -295,6 +295,17 @@ impl Handle {
     ) -> anyhow::Result<View> {
         self.reader.transcript_after(thread, after, limit).await
     }
+    pub async fn transcript_around(
+        &self,
+        thread: Option<ThreadId>,
+        around: i64,
+        before_limit: usize,
+        after_limit: usize,
+    ) -> anyhow::Result<View> {
+        self.reader
+            .transcript_around(thread, around, before_limit, after_limit)
+            .await
+    }
     pub async fn entry_text(
         &self,
         thread: ThreadId,
@@ -2535,10 +2546,26 @@ fn finish_delegation(
             .ok()
             .is_some_and(|value| value["status"] == "failed");
     finish_tool_entry(tx, id, text, failed)?;
-    if let Some(readable) = matches!(name, "task" | "explore")
+    let mut presentation_json: Option<String> = None;
+    if let Some(mut readable) = matches!(name, "task" | "explore")
         .then(|| crate::delegation::readable_reports(text))
         .flatten()
     {
+        if readable.len() > MAX_ARTIFACT {
+            let suffix = "\n[Display output truncated at retention limit.]";
+            let mut end = MAX_ARTIFACT - suffix.len();
+            while !readable.is_char_boundary(end) {
+                end -= 1;
+            }
+            readable.truncate(end);
+            readable.push_str(suffix);
+        }
+        let preview = crate::titles::prefix(&readable, 2048).to_owned();
+        presentation_json = Some(encode(&crate::ToolResultPresentation {
+            summary: None,
+            body_preview: Some(preview),
+            exit_code: None,
+        })?);
         let readable = artifact(tx, &readable)?;
         tx.execute(
             "UPDATE operations SET display_result=?1 WHERE id=?2",
@@ -2546,8 +2573,12 @@ fn finish_delegation(
         )?;
     }
     tx.execute(
-        "UPDATE operations SET state=?2 WHERE id=?1",
-        params![id, if failed { "failed" } else { "done" }],
+        "UPDATE operations SET state=?2,presentation=COALESCE(?3,presentation) WHERE id=?1",
+        params![
+            id,
+            if failed { "failed" } else { "done" },
+            presentation_json
+        ],
     )?;
     Ok(())
 }
@@ -2698,24 +2729,42 @@ mod tests {
                 (tool.spec.name, schema)
             })
             .collect();
-        let title = "t".repeat(crate::delegation::TITLE_CHARS);
-        let long = "界".repeat(crate::delegation::TITLE_CHARS + 1);
+        let desc = "t".repeat(crate::delegation::MAX_DESCRIPTION_CHARS);
+        let long_desc = "界".repeat(crate::delegation::MAX_DESCRIPTION_CHARS + 1);
+        let name = "t".repeat(crate::delegation::MAX_NAME_CHARS);
+        let long_name = "界".repeat(crate::delegation::MAX_NAME_CHARS + 1);
+        let mid_sentence = "Map the TUI loop and everything that scales with history";
         for (tool, input, valid) in [
             (
                 "task",
-                json!({"tasks":[{"description":title,"prompt":"p"}]}),
+                json!({"tasks":[{"description":mid_sentence,"prompt":"p"}]}),
                 true,
             ),
             (
                 "task",
-                json!({"tasks":[{"description":long,"prompt":"p"}]}),
+                json!({"tasks":[{"description":desc,"prompt":"p"}]}),
+                true,
+            ),
+            (
+                "task",
+                json!({"tasks":[{"description":long_desc,"prompt":"p"}]}),
                 false,
             ),
-            ("explore", json!({"description":title,"query":"q"}), true),
-            ("explore", json!({"description":long,"query":"q"}), false),
+            (
+                "explore",
+                json!({"description":mid_sentence,"query":"q"}),
+                true,
+            ),
+            ("explore", json!({"description":desc,"query":"q"}), true),
+            (
+                "explore",
+                json!({"description":long_desc,"query":"q"}),
+                false,
+            ),
             ("explore", json!({"query":"q"}), false),
-            ("spawn_agent", json!({"name":title,"task":"t"}), true),
-            ("spawn_agent", json!({"name":long,"task":"t"}), false),
+            ("spawn_agent", json!({"name":mid_sentence,"task":"t"}), true),
+            ("spawn_agent", json!({"name":name,"task":"t"}), true),
+            ("spawn_agent", json!({"name":long_name,"task":"t"}), false),
             (
                 "spawn_agent",
                 json!({"name":"n","task":"t","description":"unused"}),
@@ -2727,13 +2776,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn long_task_description_launches_and_normalizes_cleanly() {
+        let (_dir, store, receipt, models) = fixture();
+        let mut actor = Actor::new_owned(store, Arc::new(NoDispatch(models))).unwrap();
+        let run = start_run(&actor, &receipt.thread);
+        let (done, _) = mpsc::channel(64);
+        let description = "Investigate why long descriptions failed tool schema validation in task batches and normalize them safely for sidebar display without losing readability or crashing on UTF-8 boundaries 界🦀 extra words at the end";
+        assert!(description.chars().count() > crate::delegation::MAX_NAME_CHARS);
+        assert!(description.chars().count() <= crate::delegation::MAX_DESCRIPTION_CHARS);
+        let input = json!({"tasks":[{"description":description,"prompt":"inspect only"}]});
+        let id = OperationId::new();
+        actor
+            .store
+            .db
+            .execute(
+                "INSERT INTO operations(id,run,thread,name,kind,call_id,input,state) VALUES(?1,?2,?3,'task','tool',?1,?4,'pending')",
+                params![id, run, receipt.thread, encode(&input).unwrap()],
+            )
+            .unwrap();
+        let op = Op {
+            id: id.clone(),
+            run: run.clone(),
+            thread: receipt.thread.clone(),
+            name: "task".into(),
+            kind: "tool".into(),
+            input,
+            state: "pending".into(),
+            prepared: None,
+            revision: 0,
+        };
+        actor.dispatch_tool(op, &done).unwrap();
+        let state: String = actor
+            .store
+            .db
+            .query_row("SELECT state FROM operations WHERE id=?1", [&id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(state, "waiting");
+        let child_name: String = actor
+            .store
+            .db
+            .query_row(
+                "SELECT t.name FROM agents a JOIN threads t ON t.id=a.thread WHERE a.operation=?1",
+                [&id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(child_name.chars().count() <= crate::delegation::MAX_NAME_CHARS);
+        assert!(child_name.ends_with('…'));
+    }
+
+    #[tokio::test]
     async fn a_collecting_call_is_not_rechecked_against_a_newer_schema() {
         let (_dir, store, receipt, models) = fixture();
         let mut actor = Actor::new_owned(store, Arc::new(NoDispatch(models))).unwrap();
         let run = start_run(&actor, &receipt.thread);
         let (done, _) = mpsc::channel(64);
         // Accepted before titles were capped, while its agent still works.
-        let description = "Map the TUI loop and everything that scales with history";
+        let description = "x".repeat(crate::delegation::MAX_DESCRIPTION_CHARS + 1);
         let input = json!({"tasks":[{"description":description,"prompt":"inspect only"}]});
         let mut states = Vec::new();
         for state in ["waiting", "pending"] {

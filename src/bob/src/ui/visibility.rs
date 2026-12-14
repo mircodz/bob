@@ -36,12 +36,13 @@ pub(super) fn hidden_tool(entry: &Entry) -> bool {
     }
 }
 
-pub(super) fn waiting_notice(entry: &Entry) -> bool {
+pub(super) fn hidden_notice(entry: &Entry) -> bool {
     entry.kind == EntryKind::Notice
         && (entry.text.contains(" is waiting for a running ")
             || entry
                 .text
-                .contains(" is waiting for an earlier tool call to finish."))
+                .contains(" is waiting for an earlier tool call to finish.")
+            || entry.text.starts_with("Shell continues in background"))
 }
 
 pub(super) fn thinking_only(entry: &Entry) -> bool {

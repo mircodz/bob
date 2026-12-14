@@ -36,12 +36,73 @@ export const COLLAPSIBLE_WORK_TOOLS = new Set([
   "memory",
 ]);
 
+const AGENT_REPORT_RE =
+  /^Agent\s+[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\s+(completed|failed|cancelled|unknown|running|queued|interrupted):\s*([\s\S]*)$/i;
+const CHILD_ALERT_RE =
+  /^Agent\s+[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\s+(failed|cancelled|unknown):\s*([\s\S]*)$/i;
+const BG_JOB_ALERT_RE =
+  /^(Task|Workflow)\s+job\s+\S+\s+(failed|unknown):\s*([\s\S]*)$/i;
+
+export interface ChildReportAlert {
+  state: "failed" | "cancelled" | "unknown";
+  body: string;
+  senderName?: string;
+}
+
+export function parseChildReportAlert(entry: Entry): ChildReportAlert | null {
+  if (entry.kind !== "coordination") return null;
+  const senderName = entry.sender?.name?.trim() || undefined;
+  const m = CHILD_ALERT_RE.exec(entry.text);
+  if (m) {
+    return {
+      state: m[1].toLowerCase() as "failed" | "cancelled" | "unknown",
+      body: m[2].trim(),
+      senderName,
+    };
+  }
+  if (
+    entry.text.startsWith("Job ") &&
+    entry.text.includes(" interrupted; outcome unknown")
+  ) {
+    return {
+      state: "unknown",
+      body: entry.text,
+      senderName: "Background shell",
+    };
+  }
+  const jm = BG_JOB_ALERT_RE.exec(entry.text);
+  if (jm) {
+    const kindLabel = jm[1];
+    const state = jm[2].toLowerCase() as "failed" | "unknown";
+    let body = jm[3].trim();
+    body = body.replace(/\nUse job_output with id=\S+[\s\S]*$/i, "").trim();
+    const formatted = formatDelegationMarkdown(kindLabel.toLowerCase(), body);
+    return {
+      state,
+      body: formatted || body,
+      senderName: `${kindLabel} batch`,
+    };
+  }
+  return null;
+}
+
 export function isEntryVisible(entry: Entry, isRoot: boolean): boolean {
   if (entry.tool && HIDDEN_ALL_TOOLS.has(entry.tool.name)) {
     return false;
   }
+  if (entry.kind === "notice") {
+    if (
+      entry.text.startsWith("Shell continues in background") ||
+      entry.text.includes(" is waiting for a running ") ||
+      entry.text.includes(" is waiting for an earlier tool call to finish.")
+    ) {
+      return false;
+    }
+  }
   if (isRoot) {
-    if (entry.kind === "coordination") return false;
+    if (entry.kind === "coordination") {
+      return parseChildReportAlert(entry) !== null;
+    }
     if (entry.tool && HIDDEN_ROOT_TOOLS.has(entry.tool.name)) return false;
   }
   if (entry.kind === "assistant") {
@@ -317,8 +378,146 @@ export function cleanErrorText(raw: string): string {
     .trim();
 }
 
+const MARKDOWN_RENDER_TOOLS = new Set([
+  "task",
+  "explore",
+  "read_agent",
+  "workflow",
+  "web_fetch",
+]);
+
+export function isMarkdownTool(toolName: string): boolean {
+  return MARKDOWN_RENDER_TOOLS.has(toolName);
+}
+
+function formatDelegationMarkdown(toolName: string, raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  if (toolName === "read_agent") {
+    const single = AGENT_REPORT_RE.exec(trimmed);
+    if (single) {
+      const state = single[1].toLowerCase();
+      const body = single[2].trim();
+      return body ? `**Agent · ${state}**\n\n${body}` : `**Agent · ${state}**`;
+    }
+    return trimmed.replace(/^===\s+(.+?)\s+\([0-9a-f-]{36}\)\s+===$/gim, "### $1");
+  }
+
+  if (toolName === "task" || toolName === "explore") {
+    if (!trimmed.startsWith("{")) {
+      return trimmed;
+    }
+    try {
+      const obj = JSON.parse(trimmed) as {
+        message?: string;
+        status?: string;
+        agents?: Array<{
+          name?: string;
+          thread_id?: string;
+          status?: string;
+          output?: unknown;
+          note?: string | null;
+          output_omitted?: boolean;
+        }>;
+      };
+      if (Array.isArray(obj.agents)) {
+        const sorted = [...obj.agents].sort((a, b) => {
+          const af = a.status === "failed" || a.status === "unknown" ? 0 : 1;
+          const bf = b.status === "failed" || b.status === "unknown" ? 0 : 1;
+          return af - bf;
+        });
+        const sections = sorted.map((a) => {
+          const heading = `### ${a.name || "Agent"} · ${a.status || "unknown"}`;
+          let body = "";
+          if (typeof a.output === "string" && a.output.trim()) {
+            body = a.output.trim();
+          } else if (a.output !== null && a.output !== undefined) {
+            body = `\`\`\`json\n${JSON.stringify(a.output, null, 2)}\n\`\`\``;
+          } else if (a.note) {
+            body = `_${a.note}_`;
+          }
+          return body ? `${heading}\n\n${body}` : heading;
+        });
+        return sections.join("\n\n---\n\n");
+      }
+      if (typeof obj.message === "string" && obj.message.trim()) {
+        return obj.message.trim();
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  if (toolName === "workflow") {
+    if (!trimmed.startsWith("{")) return trimmed;
+    try {
+      const obj = JSON.parse(trimmed) as {
+        status?: string;
+        error?: string | null;
+        output?: unknown;
+        agents?: Array<{
+          name?: string;
+          status?: string;
+          output?: unknown;
+          note?: string | null;
+        }>;
+      };
+      const parts: string[] = [];
+      if (obj.error) {
+        parts.push(`**Error:** ${obj.error}`);
+      }
+      if (obj.output !== null && obj.output !== undefined) {
+        if (typeof obj.output === "string") {
+          parts.push(obj.output.trim());
+        } else if (
+          typeof obj.output === "object" &&
+          !Array.isArray(obj.output) &&
+          typeof (obj.output as Record<string, unknown>).reduced === "string"
+        ) {
+          parts.push(String((obj.output as Record<string, unknown>).reduced).trim());
+        } else {
+          parts.push(`\`\`\`json\n${JSON.stringify(obj.output, null, 2)}\n\`\`\``);
+        }
+      }
+      if (Array.isArray(obj.agents)) {
+        const failedAgents = obj.agents.filter(
+          (a) => a.status === "failed" || a.status === "cancelled" || a.status === "unknown"
+        );
+        for (const a of failedAgents) {
+          const body =
+            typeof a.output === "string" && a.output.trim()
+              ? a.output.trim()
+              : a.note || "";
+          parts.push(
+            body
+              ? `### ${a.name || "Step"} · ${a.status}\n\n${body}`
+              : `### ${a.name || "Step"} · ${a.status}`
+          );
+        }
+      }
+      if (parts.length > 0) return parts.join("\n\n");
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
+
 export function formatToolBody(toolName: string, raw: string, isError: boolean): string {
   if (!raw) return "";
+
+  if (
+    toolName === "task" ||
+    toolName === "explore" ||
+    toolName === "read_agent" ||
+    toolName === "workflow"
+  ) {
+    const md = formatDelegationMarkdown(toolName, raw);
+    if (md !== null) return md;
+  }
+
   if (isError) return cleanErrorText(raw);
 
   const trimmed = raw.trim();
@@ -455,11 +654,47 @@ export function formatToolBody(toolName: string, raw: string, isError: boolean):
   }
 
   if (toolName === "read_file") {
-    // Strip trailing <project-instruction>…</project-instruction> attachment blocks
-    return raw.replace(/\n*<project-instruction>[\s\S]*?<\/project-instruction>\s*/g, "").trimEnd();
+    // Strip model-facing <project-instruction> blocks and offset/limit paging hints
+    return raw
+      .replace(/\n*<project-instruction>[\s\S]*?<\/project-instruction>\s*/g, "")
+      .replace(/\n*\.\.\.\s*\[output truncated;\s*use offset=\d+ and limit to read further\]\s*$/gi, "")
+      .replace(/\.\.\.\s*\[line truncated;\s*use offset=\d+ and column_offset=\d+ to continue\]/gi, "…")
+      .trimEnd();
   }
 
   return raw;
+}
+
+export function formatToolInputFallback(
+  toolName: string,
+  inputPreview: Record<string, unknown> | undefined,
+  state?: string
+): string {
+  const isDone = state === "done" || state === "resolved";
+  if (!inputPreview) return isDone ? "(no output)" : "";
+
+  if (toolName === "bash" || toolName === "shell") {
+    const cmd = typeof inputPreview.command === "string" ? inputPreview.command.trimEnd() : "";
+    const truncated = inputPreview.preview_truncated === true;
+    if (cmd) {
+      const cmdBlock = `$ ${cmd}${truncated ? "\n…" : ""}`;
+      return isDone ? `${cmdBlock}\n\n(no output)` : cmdBlock;
+    }
+    return isDone ? "(no output)" : "";
+  }
+
+  const cleaned: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(inputPreview)) {
+    if (v === null || v === undefined || k === "preview_truncated") continue;
+    cleaned[k] = v;
+  }
+  const keys = Object.keys(cleaned);
+  if (keys.length === 0) return isDone ? "(no output)" : "";
+  if (keys.length === 1 && typeof cleaned[keys[0]] === "string") {
+    const val = (cleaned[keys[0]] as string).trimEnd();
+    return isDone ? `${val}\n\n(no output)` : val;
+  }
+  return JSON.stringify(cleaned, null, 2);
 }
 
 const FILE_MUTATION_TOOLS = new Set([

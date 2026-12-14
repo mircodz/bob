@@ -201,3 +201,41 @@ pub struct GitStatusDto {
     pub dirty: usize,
     pub files: Vec<GitFileDto>,
 }
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ClipboardImageDto {
+    pub filename: String,
+    pub media_type: String,
+    pub data_base64: String,
+    pub bytes: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ClipboardReadDto {
+    Empty,
+    Images { images: Vec<ClipboardImageDto> },
+    Text { text: String },
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct MemoryItemDto {
+    pub id: i64,
+    pub scope: String,
+    pub directory: Option<String>,
+    pub content: String,
+    pub pinned: bool,
+    pub enabled: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub in_prompt: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct MemorySnapshotDto {
+    pub active_repo: Option<String>,
+    pub context_limit_chars: usize,
+    pub context_used_chars: usize,
+    pub max_entry_chars: usize,
+    pub entries: Vec<MemoryItemDto>,
+}

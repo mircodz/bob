@@ -29,7 +29,7 @@ pub(super) fn group_indices(entries: &[Entry]) -> Vec<Vec<usize>> {
         }
     };
     for (index, entry) in entries.iter().enumerate() {
-        if super::visibility::hidden_tool(entry) || super::visibility::waiting_notice(entry) {
+        if super::visibility::hidden_tool(entry) || super::visibility::hidden_notice(entry) {
             continue;
         }
         if let Some(tool) = &entry.tool {

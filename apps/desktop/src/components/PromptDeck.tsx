@@ -29,10 +29,83 @@ interface PromptDeckProps {
   controls: ControlSnapshot | null;
   fallbackTodos: TodoItem[];
   jobs: JobSummary[];
+  hideTodos?: boolean;
   onRefresh: () => void;
   onError: (message: string) => void;
   onInspectJob?: (job: JobSummary) => void;
 }
+
+export const TodoShelf: React.FC<{ todos: TodoItem[]; embedded?: boolean }> = ({
+  todos,
+  embedded = false,
+}) => {
+  const completedTodos = todos.filter((t) => t.status === "completed").length;
+  const hasUnfinishedTodos = todos.length > 0 && completedTodos < todos.length;
+  const activeTodo = todos.find((t) => t.status === "in_progress");
+
+  // Default expanded when unfinished tasks exist so TODOs stay visible cleanly
+  const [todosCollapsed, setTodosCollapsed] = useState<boolean | null>(null);
+  const todosOpen = todosCollapsed === null ? hasUnfinishedTodos : !todosCollapsed;
+
+  if (todos.length === 0) return null;
+
+  return (
+    <div className={`todo-card ${embedded ? "embedded" : ""}`}>
+      <button
+        type="button"
+        className="todo-head"
+        onClick={() => setTodosCollapsed(todosOpen)}
+      >
+        <span className="todo-head-main">
+          {todosOpen ? (
+            <ChevronDown size={13} color="var(--text-3)" style={{ flexShrink: 0 }} />
+          ) : (
+            <ChevronRight size={13} color="var(--text-3)" style={{ flexShrink: 0 }} />
+          )}
+          <ListTodo size={13} color="var(--text-2)" style={{ flexShrink: 0 }} />
+          <span style={{ fontWeight: 600, color: "var(--text)", flexShrink: 0 }}>
+            Tasks
+          </span>
+          <span className="todo-count mono">
+            {completedTodos}/{todos.length}
+          </span>
+          {!todosOpen && activeTodo && (
+            <span
+              className="todo-active-preview"
+              title={activeTodo.active_form || activeTodo.content}
+            >
+              · {activeTodo.active_form || activeTodo.content}
+            </span>
+          )}
+        </span>
+      </button>
+
+      {todosOpen && (
+        <div className="todo-list">
+          {todos.map((item, idx) => (
+            <div
+              key={idx}
+              className={`todo-item ${item.status}`}
+              title={item.content}
+            >
+              <span
+                className={`todo-checkbox ${item.status}`}
+                aria-hidden="true"
+              >
+                {item.status === "completed" ? (
+                  <Check size={10} strokeWidth={3} />
+                ) : item.status === "in_progress" ? (
+                  <span className="todo-checkbox-dot" />
+                ) : null}
+              </span>
+              <span className="todo-item-text">{item.content}</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
 
 const ApprovalCard: React.FC<{
   sessionId: string;
@@ -89,8 +162,8 @@ const ApprovalCard: React.FC<{
       <div
         className="tool-body"
         style={{
-          border: "1px solid var(--border)",
-          borderRadius: 6,
+          margin: 0,
+          borderRadius: "var(--radius-sm)",
           maxHeight: 200,
         }}
       >
@@ -172,6 +245,7 @@ export const PromptDeck: React.FC<PromptDeckProps> = ({
   controls,
   fallbackTodos,
   jobs,
+  hideTodos = false,
   onRefresh,
   onError,
   onInspectJob,
@@ -187,15 +261,11 @@ export const PromptDeck: React.FC<PromptDeckProps> = ({
   );
   const questions = controls?.questions ?? [];
   const plans = controls?.plans ?? [];
-  const todos =
-    controls?.todos && controls.todos.length > 0 ? controls.todos : fallbackTodos;
-  const completedTodos = todos.filter((t) => t.status === "completed").length;
-  const hasUnfinishedTodos = todos.length > 0 && completedTodos < todos.length;
-  const activeTodo = todos.find((t) => t.status === "in_progress");
-
-  // Default expanded when unfinished tasks exist so TODOs stay visible cleanly
-  const [todosCollapsed, setTodosCollapsed] = useState<boolean | null>(null);
-  const todosOpen = todosCollapsed === null ? hasUnfinishedTodos : !todosCollapsed;
+  const todos = hideTodos
+    ? []
+    : controls?.todos && controls.todos.length > 0
+      ? controls.todos
+      : fallbackTodos;
 
   const disabled = mode !== "live";
 
@@ -279,62 +349,7 @@ export const PromptDeck: React.FC<PromptDeckProps> = ({
         </div>
       )}
 
-      {todos.length > 0 && (
-        <div className="todo-card">
-          <button
-            type="button"
-            className="todo-head"
-            onClick={() => setTodosCollapsed(todosOpen)}
-          >
-            <span className="todo-head-main">
-              {todosOpen ? (
-                <ChevronDown size={13} color="var(--text-3)" style={{ flexShrink: 0 }} />
-              ) : (
-                <ChevronRight size={13} color="var(--text-3)" style={{ flexShrink: 0 }} />
-              )}
-              <ListTodo size={13} color="var(--text-2)" style={{ flexShrink: 0 }} />
-              <span style={{ fontWeight: 600, color: "var(--text)", flexShrink: 0 }}>
-                Tasks
-              </span>
-              <span className="todo-count mono">
-                {completedTodos}/{todos.length}
-              </span>
-              {!todosOpen && activeTodo && (
-                <span
-                  className="todo-active-preview"
-                  title={activeTodo.active_form || activeTodo.content}
-                >
-                  · {activeTodo.active_form || activeTodo.content}
-                </span>
-              )}
-            </span>
-          </button>
-
-          {todosOpen && (
-            <div className="todo-list">
-              {todos.map((item, idx) => (
-                <div
-                  key={idx}
-                  className={`todo-item ${item.status}`}
-                  title={item.content}
-                >
-                  <span
-                    className={`todo-checkbox ${item.status}`}
-                    aria-hidden="true"
-                  >
-                    {item.status === "completed" ? (
-                      <Check size={10} strokeWidth={3} />
-                    ) : item.status === "in_progress" ? (
-                      <span className="todo-checkbox-dot" />
-                    ) : null}
-                  </span>
-                  <span className="todo-item-text">{item.content}</span>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
+      {todos.length > 0 && <TodoShelf todos={todos} />}
 
       {decisions.map((decision) => (
         <ApprovalCard
@@ -452,8 +467,7 @@ export const PromptDeck: React.FC<PromptDeckProps> = ({
               overflowY: "auto",
               padding: "10px 14px",
               background: "var(--bg-code)",
-              border: "1px solid var(--border)",
-              borderRadius: 6,
+              borderRadius: "var(--radius-sm)",
             }}
           >
             <Markdown content={plan.plan} />

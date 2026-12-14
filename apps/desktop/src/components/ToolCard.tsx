@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { ChevronDown, ChevronRight, Maximize2 } from "lucide-react";
 import { api } from "../api/tauri";
 import type { Entry, OperationState } from "../types/bob";
@@ -6,14 +6,20 @@ import {
   cleanErrorText,
   extractFileEditDelta,
   formatToolBody,
+  formatToolInputFallback,
   formatToolTitle,
+  isMarkdownTool,
   isRedundantToolSummary,
 } from "../utils/format";
+import { Markdown } from "./Markdown";
 
 interface ToolCardProps {
   entry: Entry;
   nested?: boolean;
-  onInspect?: (title: string, text: string) => void;
+  initialExpanded?: boolean;
+  forceExpanded?: boolean;
+  onExpandedChange?: (expanded: boolean) => void;
+  onInspect?: (title: string, text: string, markdown?: boolean) => void;
 }
 
 const FILE_DIFF_TOOLS = new Set(["edit_file", "multi_edit", "write_file", "create_file"]);
@@ -120,11 +126,50 @@ function renderInlineDiff(
 }
 
 export const ToolCard: React.FC<ToolCardProps> = React.memo(
-  ({ entry, nested = false, onInspect }) => {
+  ({
+    entry,
+    nested = false,
+    initialExpanded = false,
+    forceExpanded = false,
+    onExpandedChange,
+    onInspect,
+  }) => {
     const tool = entry.tool;
-    const [expanded, setExpanded] = useState(false);
+    const [expanded, setExpanded] = useState(initialExpanded || forceExpanded);
     const [fullOutput, setFullOutput] = useState<string | null>(null);
     const [loading, setLoading] = useState(false);
+
+    useEffect(() => {
+      if (forceExpanded && !expanded) {
+        setExpanded(true);
+        onExpandedChange?.(true);
+      }
+    }, [expanded, forceExpanded, onExpandedChange]);
+
+    // Fetch full output (including Markdown display_result for task/explore)
+    // whenever expanded via click, initialExpanded, or forceExpanded.
+    const toolId = tool?.id ?? null;
+    const toolHasResult = Boolean(tool?.result);
+    const fallbackPreview = tool?.presentation?.body_preview || entry.text || "";
+    useEffect(() => {
+      if (!expanded || !toolId || !toolHasResult || fullOutput !== null) return;
+      let cancelled = false;
+      setLoading(true);
+      api
+        .getToolOutput(toolId)
+        .then((text) => {
+          if (!cancelled) setFullOutput(text);
+        })
+        .catch(() => {
+          if (!cancelled) setFullOutput(fallbackPreview);
+        })
+        .finally(() => {
+          if (!cancelled) setLoading(false);
+        });
+      return () => {
+        cancelled = true;
+      };
+    }, [expanded, fallbackPreview, fullOutput, toolHasResult, toolId]);
 
     if (!tool) return null;
 
@@ -173,21 +218,13 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
         Object.keys(tool.input_preview || {}).length > 0
     );
 
-    const toggleExpand = async () => {
+    const renderAsMarkdown = isMarkdownTool(tool.name);
+
+    const toggleExpand = () => {
       if (!hasExpandable) return;
       const next = !expanded;
       setExpanded(next);
-      if (next && fullOutput === null && tool.result) {
-        setLoading(true);
-        try {
-          const text = await api.getToolOutput(tool.id);
-          setFullOutput(text);
-        } catch {
-          setFullOutput(pres?.body_preview || entry.text || "");
-        } finally {
-          setLoading(false);
-        }
-      }
+      onExpandedChange?.(next);
     };
 
     const handleInspect = async (e: React.MouseEvent) => {
@@ -195,14 +232,14 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
       if (!onInspect) return;
       const label = display.target ? `${display.verb} ${display.target}` : display.verb;
       if (fullOutput !== null) {
-        onInspect(label, formatToolBody(tool.name, fullOutput, isError));
+        onInspect(label, formatToolBody(tool.name, fullOutput, isError), renderAsMarkdown);
         return;
       }
       if (tool.result) {
         try {
           const text = await api.getToolOutput(tool.id);
           setFullOutput(text);
-          onInspect(label, formatToolBody(tool.name, text, isError));
+          onInspect(label, formatToolBody(tool.name, text, isError), renderAsMarkdown);
           return;
         } catch {
           // fall through
@@ -210,11 +247,9 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
       }
       onInspect(
         label,
-        formatToolBody(
-          tool.name,
-          pres?.body_preview || entry.text || JSON.stringify(tool.input_preview, null, 2),
-          isError
-        )
+        formatToolBody(tool.name, pres?.body_preview || entry.text, isError) ||
+          formatToolInputFallback(tool.name, tool.input_preview, tool.state),
+        renderAsMarkdown
       );
     };
 
@@ -285,10 +320,16 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
             ) : diffPreview ? (
               diffPreview
             ) : formattedBody ? (
-              <pre className="tool-output-pre">{formattedBody}</pre>
+              renderAsMarkdown ? (
+                <div className="tool-markdown-body">
+                  <Markdown content={formattedBody} />
+                </div>
+              ) : (
+                <pre className="tool-output-pre">{formattedBody}</pre>
+              )
             ) : (
               <pre className="tool-output-pre">
-                {JSON.stringify(tool.input_preview, null, 2)}
+                {formatToolInputFallback(tool.name, tool.input_preview, tool.state)}
               </pre>
             )}
           </div>

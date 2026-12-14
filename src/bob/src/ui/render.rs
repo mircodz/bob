@@ -384,13 +384,7 @@ pub(super) fn failure_cause(detail: &str) -> String {
 }
 
 fn agent_failure(entry: &Entry) -> Option<(&str, &str)> {
-    if entry.kind != EntryKind::Coordination {
-        return None;
-    }
-    let (id, report) = entry.text.strip_prefix("Agent ")?.split_once(' ')?;
-    uuid::Uuid::parse_str(id).ok()?;
-    let (state, body) = report.split_once(": ")?;
-    matches!(state, "failed" | "cancelled").then_some((state, body))
+    entry.child_report_alert()
 }
 
 fn append_notice(rows: &mut Vec<Row>, notice: &state::Notice, width: u16) {
@@ -505,7 +499,7 @@ pub(super) fn specs(pane: &Pane, root: bool) -> Vec<(Spec, i64)> {
         }
         if visibility::hidden_tool(entry)
             || !pane.submission_visible(entry)
-            || visibility::waiting_notice(entry)
+            || visibility::hidden_notice(entry)
         {
             continue;
         }
@@ -937,20 +931,36 @@ fn entry_rows_with_attempt(
     let mut lines = match kind {
         EntryKind::Coordination => {
             if let Some((state, body)) = agent_failure {
+                let op_state = match state {
+                    "failed" => OperationState::Failed,
+                    "unknown" => OperationState::Unknown,
+                    _ => OperationState::Cancelled,
+                };
+                let verb = match state {
+                    "failed" => "Agent failed",
+                    "unknown" => "Agent interrupted",
+                    _ => "Agent stopped",
+                };
+                let label = entry
+                    .sender
+                    .as_ref()
+                    .and_then(|s| s.name.as_deref())
+                    .filter(|n| !n.trim().is_empty())
+                    .map(|n| safe(n).split_whitespace().collect::<Vec<_>>().join(" "))
+                    .unwrap_or_default();
                 let mut lines = vec![header(
-                    "Agent report".into(),
-                    if state == "failed" {
-                        OperationState::Failed
+                    if label.is_empty() {
+                        "Agent report".into()
                     } else {
-                        OperationState::Cancelled
+                        verb.into()
                     },
-                    String::new(),
+                    op_state,
+                    label,
                 )];
-                lines.extend(
-                    safe(body)
-                        .lines()
-                        .map(|line| Line::styled(line.to_owned(), text())),
-                );
+                lines.extend(markdown::markdown(body).into_iter().map(|mut line| {
+                    line.spans.insert(0, Span::raw("  "));
+                    line
+                }));
                 lines
             } else if let Some(sender) = &entry.sender {
                 let name = sender
@@ -2180,7 +2190,10 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
             .count();
         let held = visible_threads
             .iter()
-            .filter(|thread| thread.parent_thread.is_some() && thread.state == ThreadState::Held)
+            .filter(|thread| {
+                thread.parent_thread.is_some()
+                    && matches!(thread.state, ThreadState::Held | ThreadState::Interrupted)
+            })
             .count();
         let mut header = format!("  AGENTS · {running} running");
         if waiting > 0 {

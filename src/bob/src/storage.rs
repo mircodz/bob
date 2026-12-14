@@ -249,6 +249,17 @@ pub(crate) fn open_memories(database: &Path) -> Result<SqliteMemoryRepository> {
     SqliteMemoryRepository::open(memory_database(&database))
 }
 
+/// Open the standalone SQLite memory repository associated with `database` for UI inspection/editing.
+/// Creates parent directories if needed so Memories works even before a session has been started.
+pub fn open_memories_store(database: &Path) -> Result<SqliteMemoryRepository> {
+    let database = canonical_database(database)?;
+    let path = memory_database(&database);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    SqliteMemoryRepository::open(path)
+}
+
 #[derive(Default)]
 pub(crate) struct DeferredMemories {
     repository: OnceLock<SqliteMemoryRepository>,
@@ -288,6 +299,30 @@ impl MemoryRepository for DeferredMemories {
 
     fn forget(&self, scope: &MemoryScope, id: i64) -> Result<bool> {
         self.repository()?.forget(scope, id)
+    }
+
+    fn list_all(&self) -> Result<Vec<MemoryEntry>> {
+        self.repository()?.list_all()
+    }
+
+    fn update(&self, id: i64, content: &str) -> Result<Option<MemoryEntry>> {
+        self.repository()?.update(id, content)
+    }
+
+    fn set_pinned(&self, id: i64, pinned: bool) -> Result<Option<MemoryEntry>> {
+        self.repository()?.set_pinned(id, pinned)
+    }
+
+    fn set_enabled(&self, id: i64, enabled: bool) -> Result<Option<MemoryEntry>> {
+        self.repository()?.set_enabled(id, enabled)
+    }
+
+    fn move_scope(&self, id: i64, target: &MemoryScope) -> Result<Option<MemoryEntry>> {
+        self.repository()?.move_scope(id, target)
+    }
+
+    fn delete_by_id(&self, id: i64) -> Result<bool> {
+        self.repository()?.delete_by_id(id)
     }
 }
 

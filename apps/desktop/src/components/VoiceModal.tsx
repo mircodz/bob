@@ -90,7 +90,7 @@ export const VoiceModal: React.FC<VoiceModalProps> = ({
         </p>
 
         {!status?.supported ? (
-          <div className="banner-strip" style={{ borderRadius: 6, border: "1px solid var(--border)" }}>
+          <div className="banner-strip" style={{ borderRadius: "var(--radius-sm)" }}>
             Local voice dictation is supported on macOS and Windows.
           </div>
         ) : (

@@ -3,6 +3,7 @@ import { Activity, FolderOpen, Plus, X } from "lucide-react";
 import { api } from "../api/tauri";
 import type { Diagnosis, ReasoningEffort } from "../types/bob";
 import { formatBytes, formatDuration, percentile, workspaceName } from "../utils/format";
+import { Markdown } from "./Markdown";
 
 export const NewSessionModal: React.FC<{
   defaultWorkspace: string;
@@ -243,10 +244,13 @@ export const DiagnoseModal: React.FC<{
 export const InspectorModal: React.FC<{
   title: string;
   text?: string;
+  markdown?: boolean;
   imageUrl?: string;
   imageMeta?: string;
   onClose: () => void;
-}> = ({ title, text, imageUrl, imageMeta, onClose }) => {
+}> = ({ title, text, markdown = false, imageUrl, imageMeta, onClose }) => {
+  const [showRaw, setShowRaw] = useState(false);
+
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div
@@ -271,14 +275,26 @@ export const InspectorModal: React.FC<{
               <span className="badge badge-neutral mono">{imageMeta}</span>
             )}
           </div>
-          <button
-            type="button"
-            className="btn-ghost"
-            style={{ width: 26, height: 26, padding: 0, flexShrink: 0 }}
-            onClick={onClose}
-          >
-            <X size={15} />
-          </button>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+            {markdown && !imageUrl && (
+              <button
+                type="button"
+                className="btn-ghost"
+                style={{ height: 24, padding: "0 8px", fontSize: 11.2 }}
+                onClick={() => setShowRaw((v) => !v)}
+              >
+                {showRaw ? "Rendered" : "Raw"}
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn-ghost"
+              style={{ width: 26, height: 26, padding: 0, flexShrink: 0 }}
+              onClick={onClose}
+            >
+              <X size={15} />
+            </button>
+          </div>
         </div>
         {imageUrl ? (
           <div className="image-lightbox-wrap">
@@ -289,11 +305,17 @@ export const InspectorModal: React.FC<{
             className="tool-body"
             style={{
               maxHeight: "66vh",
-              border: "1px solid var(--border)",
-              borderRadius: 6,
+              margin: 0,
+              borderRadius: "var(--radius-sm)",
             }}
           >
-            <pre className="tool-output-pre">{text ?? ""}</pre>
+            {markdown && !showRaw ? (
+              <div className="tool-markdown-body">
+                <Markdown content={text ?? ""} />
+              </div>
+            ) : (
+              <pre className="tool-output-pre">{text ?? ""}</pre>
+            )}
           </div>
         )}
       </div>

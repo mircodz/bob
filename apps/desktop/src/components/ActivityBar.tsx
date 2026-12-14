@@ -2,6 +2,7 @@ import React from "react";
 import {
   Activity,
   BarChart3,
+  Brain,
   GitBranch,
   MessageSquare,
   Mic,
@@ -12,7 +13,7 @@ import {
 } from "lucide-react";
 
 interface ActivityBarProps {
-  nav: "sessions" | "stats";
+  nav: "sessions" | "stats" | "memories";
   sidebarOpen: boolean;
   hasWaitingTabs: boolean;
   gitDirtyCount: number;
@@ -28,6 +29,7 @@ interface ActivityBarProps {
   onOpenGit: () => void;
   onOpenJobs: () => void;
   onClickStats: () => void;
+  onClickMemories: () => void;
   onOpenVoice: () => void;
   onOpenDiagnose: () => void;
   onToggleTheme: () => void;
@@ -50,6 +52,7 @@ export const ActivityBar: React.FC<ActivityBarProps> = ({
   onOpenGit,
   onOpenJobs,
   onClickStats,
+  onClickMemories,
   onOpenVoice,
   onOpenDiagnose,
   onToggleTheme,
@@ -58,6 +61,7 @@ export const ActivityBar: React.FC<ActivityBarProps> = ({
   const modKey = isMac ? "⌘" : "Ctrl+";
   const sessionsActive = nav === "sessions" && sidebarOpen;
   const statsActive = nav === "stats";
+  const memoriesActive = nav === "memories";
 
   return (
     <nav className="activity-bar" aria-label="Primary navigation">
@@ -127,6 +131,16 @@ export const ActivityBar: React.FC<ActivityBarProps> = ({
           aria-label="Usage & Telemetry"
         >
           <BarChart3 size={18} strokeWidth={1.75} />
+        </button>
+
+        <button
+          type="button"
+          className={`activity-btn ${memoriesActive ? "active" : ""}`}
+          onClick={onClickMemories}
+          title="Memories · /memory"
+          aria-label="Memories"
+        >
+          <Brain size={18} strokeWidth={1.75} />
         </button>
       </div>
 

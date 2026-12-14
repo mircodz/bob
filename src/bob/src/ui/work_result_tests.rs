@@ -257,6 +257,52 @@ fn omitted_task_output_is_explicit_and_inspectable() {
 }
 
 #[test]
+fn expanded_task_explore_and_read_agent_render_markdown_inline() {
+    let md = "## parser explorer · completed\n\n**Found issue:** see `src/parser.rs:42`.\n\n- First bullet\n- Second bullet";
+    for name in ["task", "explore"] {
+        // Direct display_result Markdown loaded on inline expand.
+        let direct = entry(name, md);
+        let rendered = rows(&direct, true, 100);
+        let shown = screen(&rendered);
+        assert!(shown.contains("Found issue:"), "{name}: {shown}");
+        assert!(!shown.contains("**Found issue:**"), "{name}: {shown}");
+        assert!(shown.contains("src/parser.rs:42"), "{name}: {shown}");
+        assert_inspectable(&rendered, name);
+
+        // Truncated JSON preview with Markdown presentation.body_preview.
+        let mut clipped = entry(name, r#"{"status":"success","agents":[{"name":"parser""#);
+        clipped.is_preview = true;
+        clipped.tool.as_mut().unwrap().presentation = Some(bob_kernel::ToolResultPresentation {
+            summary: None,
+            body_preview: Some(md.into()),
+            exit_code: None,
+        });
+        let rendered = rows(&clipped, true, 100);
+        let shown = screen(&rendered);
+        assert!(shown.contains("Found issue:"), "{name} preview: {shown}");
+        assert!(
+            !shown.contains("Result preview incomplete"),
+            "{name} preview: {shown}"
+        );
+        assert!(
+            !shown.contains("**Found issue:**"),
+            "{name} preview: {shown}"
+        );
+        assert_inspectable(&rendered, name);
+    }
+
+    let id = uuid::Uuid::new_v4();
+    let read = entry("read_agent", &format!("Agent {id} completed: {md}"));
+    let rendered = rows(&read, true, 100);
+    let shown = screen(&rendered);
+    assert!(shown.contains("Agent · completed"), "{shown}");
+    assert!(shown.contains("Found issue:"), "{shown}");
+    assert!(!shown.contains("**Found issue:**"), "{shown}");
+    assert!(!shown.contains(&id.to_string()), "{shown}");
+    assert_inspectable(&rendered, "read_agent");
+}
+
+#[test]
 fn background_launch_and_agent_listing_are_compact() {
     let source = json!({"job_id":"job-1", "message":"Tasks launched; successful and failed results remain inspectable."}).to_string();
     let rendered = rows(&entry("task", &source), false, 120);

@@ -1,7 +1,29 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Command, FolderGit2, Search, X } from "lucide-react";
-import type { SessionSummary, SessionTabStatus } from "../types/bob";
+import { Command, FolderGit2, Loader2, MessageSquareText, Search, X } from "lucide-react";
+import { api } from "../api/tauri";
+import type { ContentSearchMatch, SessionSummary, SessionTabStatus } from "../types/bob";
 import { formatRelativeTime, workspaceName } from "../utils/format";
+
+export function renderHighlightedText(text: string, query: string): React.ReactNode {
+  const terms = query
+    .trim()
+    .split(/\s+/)
+    .filter((t) => t.length > 0);
+  if (terms.length === 0) return text;
+  const escaped = terms.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const re = new RegExp(`(${escaped.join("|")})`, "gi");
+  const parts = text.split(re);
+  if (parts.length <= 1) return text;
+  return parts.map((part, i) =>
+    i % 2 === 1 ? (
+      <mark key={i} className="search-mark">
+        {part}
+      </mark>
+    ) : (
+      part
+    )
+  );
+}
 
 export interface PaletteAction {
   id: string;
@@ -22,6 +44,11 @@ interface CommandPaletteProps {
   currentSessionId: string | null;
   openTabStatuses?: Record<string, SessionTabStatus>;
   onSelectSession: (sessionId: string) => void;
+  onSelectMessageMatch?: (
+    sessionId: string,
+    threadId: string,
+    sequence: number | null
+  ) => void;
   onClose: () => void;
 }
 
@@ -64,12 +91,44 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   currentSessionId,
   openTabStatuses,
   onSelectSession,
+  onSelectMessageMatch,
   onClose,
 }) => {
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
+  const [contentMatches, setContentMatches] = useState<ContentSearchMatch[]>([]);
+  const [searchingContent, setSearchingContent] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!onSelectMessageMatch || trimmed.length < 2 || trimmed.startsWith("/")) {
+      setContentMatches([]);
+      setSearchingContent(false);
+      return;
+    }
+    let alive = true;
+    setSearchingContent(true);
+    const timer = window.setTimeout(() => {
+      api
+        .searchContent({ query: trimmed, limit: 10 })
+        .then((page) => {
+          if (!alive) return;
+          setContentMatches(page.matches.filter((m) => m.sequence !== null));
+        })
+        .catch(() => {
+          if (alive) setContentMatches([]);
+        })
+        .finally(() => {
+          if (alive) setSearchingContent(false);
+        });
+    }, 180);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [onSelectMessageMatch, query]);
 
   const rows = useMemo<PaletteRow[]>(() => {
     const q = query.trim();
@@ -160,11 +219,45 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       sessionMatches.sort((a, b) => b.score - a.score);
     }
 
+    const messageRows: PaletteRow[] =
+      q.length >= 2 && !q.startsWith("/") && onSelectMessageMatch
+        ? contentMatches.map((m, i) => {
+            const roleLabel =
+              m.kind === "submission"
+                ? "You"
+                : m.kind === "assistant"
+                  ? "Bob"
+                  : m.thread_name || m.kind;
+            return {
+              key: `msg:${m.session_id}:${m.thread_id}:${m.sequence ?? i}`,
+              group: "Message Matches",
+              label: `${m.title || "Untitled session"} · ${roleLabel}`,
+              detail: m.snippet,
+              badge: workspaceName(m.workspace),
+              onSelect: () => {
+                onClose();
+                onSelectMessageMatch(m.session_id, m.thread_id, m.sequence);
+              },
+            };
+          })
+        : [];
+
     return [
       ...actionMatches.map((m) => m.row),
       ...sessionMatches.slice(0, sessionLimit).map((m) => m.row),
+      ...messageRows,
     ];
-  }, [actions, currentSessionId, onClose, onSelectSession, openTabStatuses, query, sessions]);
+  }, [
+    actions,
+    contentMatches,
+    currentSessionId,
+    onClose,
+    onSelectMessageMatch,
+    onSelectSession,
+    openTabStatuses,
+    query,
+    sessions,
+  ]);
 
   useEffect(() => {
     setActiveIndex(0);
@@ -220,7 +313,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             ref={inputRef}
             type="text"
             className="palette-input"
-            placeholder="Type a command, /slash action, or session name…"
+            placeholder="Type a command, session name, or search messages…"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
@@ -237,14 +330,27 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
         <div ref={listRef} className="palette-list">
           {rows.length === 0 ? (
-            <div className="palette-empty">No matching commands or sessions</div>
+            <div className="palette-empty">
+              {searchingContent ? (
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <Loader2 size={12} className="spin" />
+                  Searching messages…
+                </span>
+              ) : (
+                "No matching commands, sessions, or messages"
+              )}
+            </div>
           ) : (
             rows.map((row, idx) => {
               const showGroup = row.group !== lastGroup;
               lastGroup = row.group;
               return (
                 <React.Fragment key={row.key}>
-                  {showGroup && <div className="palette-group">{row.group}</div>}
+                  {showGroup && (
+                    <div className="palette-group">
+                      <span>{row.group}</span>
+                    </div>
+                  )}
                   <button
                     type="button"
                     data-idx={idx}
@@ -260,17 +366,34 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                         {row.group === "Switch Session" && (
                           <FolderGit2 size={12} color="var(--text-3)" style={{ flexShrink: 0 }} />
                         )}
+                        {row.group === "Message Matches" && (
+                          <MessageSquareText
+                            size={12}
+                            color="var(--accent-text)"
+                            style={{ flexShrink: 0 }}
+                          />
+                        )}
                         <span className="palette-item-label">{row.label}</span>
                         {row.slash && <span className="palette-slash mono">{row.slash}</span>}
                         {row.badge && <span className="badge badge-accent">{row.badge}</span>}
                       </div>
-                      <div className="palette-item-detail">{row.detail}</div>
+                      <div className="palette-item-detail">
+                        {row.group === "Message Matches"
+                          ? renderHighlightedText(row.detail, query)
+                          : row.detail}
+                      </div>
                     </div>
                     {row.shortcut && <kbd className="kbd-chip">{row.shortcut}</kbd>}
                   </button>
                 </React.Fragment>
               );
             })
+          )}
+          {searchingContent && rows.length > 0 && (
+            <div className="palette-searching-row">
+              <Loader2 size={11} className="spin" />
+              <span>Searching messages across sessions…</span>
+            </div>
           )}
         </div>
 

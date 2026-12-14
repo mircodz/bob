@@ -78,6 +78,19 @@ impl SessionCatalog {
     ) -> anyhow::Result<View> {
         self.store.transcript_after(thread, after, limit, None)
     }
+    pub fn transcript_around(
+        &self,
+        thread: Option<ThreadId>,
+        around: i64,
+        before_limit: usize,
+        after_limit: usize,
+    ) -> anyhow::Result<View> {
+        self.store
+            .transcript_around(thread, around, before_limit, after_limit, None)
+    }
+    pub fn search_content(&self, query: ContentSearchQuery) -> anyhow::Result<ContentSearchPage> {
+        search_content(&self.store.db, query)
+    }
     pub fn artifact(&self, id: ArtifactId, offset: usize, limit: usize) -> anyhow::Result<String> {
         self.store.artifact_page(&id, offset, limit)
     }
@@ -92,6 +105,9 @@ impl SessionCatalog {
         limit: usize,
     ) -> anyhow::Result<TextPage> {
         self.store.entry_text(&thread, sequence, offset, limit)
+    }
+    pub fn thread_turns(&self, thread: ThreadId) -> anyhow::Result<Vec<ThreadTurn>> {
+        self.store.thread_turns(&thread)
     }
     pub fn tool_output(
         &self,
@@ -178,6 +194,326 @@ fn one_line(text: &str, limit: usize) -> String {
     } else {
         text
     }
+}
+
+pub(crate) fn search_content(
+    db: &Connection,
+    query: ContentSearchQuery,
+) -> anyhow::Result<ContentSearchPage> {
+    use crate::history::{boundary, Content};
+    use crate::history_projection as projection;
+    use std::collections::{HashMap, HashSet};
+
+    let raw_query = query.query.trim().to_owned();
+    if raw_query.is_empty() {
+        return Ok(ContentSearchPage {
+            query: raw_query,
+            matches: Vec::new(),
+            next_before_sequence: None,
+            has_more: false,
+        });
+    }
+    let terms: Vec<String> = raw_query
+        .split_whitespace()
+        .take(16)
+        .map(str::to_lowercase)
+        .collect();
+    if terms.is_empty() {
+        return Ok(ContentSearchPage {
+            query: raw_query,
+            matches: Vec::new(),
+            next_before_sequence: None,
+            has_more: false,
+        });
+    }
+    let phrase = terms.join(" ");
+    let limit = if query.limit == 0 {
+        30
+    } else {
+        query.limit.clamp(1, 100)
+    };
+    let in_session = query.session.is_some() || query.thread.is_some();
+
+    let mut matches: Vec<ContentSearchMatch> = Vec::new();
+    let mut title_cache: HashMap<String, String> = HashMap::new();
+    let has_titles = crate::titles::has_schema(db)?;
+
+    // Phase 1: Stored session title matches (only on first page of cross-session searches;
+    // untitled sessions derive fallback titles from their first prompt, which Phase 2 covers).
+    if !in_session && query.before_sequence.is_none() && has_titles {
+        let mut stmt = db.prepare(
+            "SELECT s.id,t.id,t.name,s.workspace,s.updated_at,st.title
+             FROM sessions s
+             JOIN threads t ON t.session=s.id AND t.parent_run IS NULL
+             JOIN session_titles st ON st.session=s.id
+             WHERE (?1 IS NULL OR s.workspace=?1) AND trim(st.title)!=''
+             ORDER BY s.updated_at DESC LIMIT 500",
+        )?;
+        let rows = stmt.query_map([query.workspace.as_deref()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })?;
+        for row in rows {
+            if matches.len() >= limit / 3 && matches.len() >= 5 {
+                break;
+            }
+            let (sid, tid, tname, workspace, updated_at, title) = row?;
+            title_cache.insert(sid.clone(), title.clone());
+            if let Some(snippet) = extract_search_snippet(&title, &terms, &phrase) {
+                matches.push(ContentSearchMatch {
+                    session_id: SessionId(sid),
+                    thread_id: ThreadId(tid),
+                    thread_name: tname,
+                    is_root_thread: true,
+                    sequence: None,
+                    kind: "title".to_owned(),
+                    title,
+                    workspace,
+                    updated_at,
+                    snippet,
+                });
+            }
+        }
+    }
+
+    // Phase 2: Message / entry scan in newest-first order with fast SQLite pre-filtering.
+    let first_ascii = terms
+        .iter()
+        .filter(|t| t.is_ascii() && !t.is_empty())
+        .max_by_key(|t| t.len())
+        .cloned();
+    let kind_filter = if in_session {
+        "e.kind IN ('submission','assistant','coordination','tool_call','tool_result','tool_error','notice','recovery')"
+    } else {
+        "e.kind IN ('submission','assistant','coordination')"
+    };
+    let ascii_prefilter = if first_ascii.is_some() {
+        if in_session {
+            " AND (instr(lower(e.text),?5)>0 OR instr(lower(COALESCE(o.name,'')),?5)>0 OR instr(lower(substr(COALESCE(o.input,''),1,4096)),?5)>0 OR (e.kind IN ('submission','assistant','coordination') AND length(e.text)>=2048))"
+        } else {
+            " AND (instr(lower(e.text),?5)>0 OR length(e.text)>=2048)"
+        }
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT e.seq,e.thread,e.kind,e.text,e.submission,COALESCE(sub.state,''),
+                t.session,t.name,t.parent_run IS NULL,s.workspace,s.updated_at,
+                e.operation,o.name,CASE WHEN o.input IS NOT NULL THEN substr(o.input,1,4096) END
+         FROM entries e
+         JOIN threads t ON t.id=e.thread
+         JOIN sessions s ON s.id=t.session
+         LEFT JOIN submissions sub ON sub.id=e.submission
+         LEFT JOIN operations o ON o.id=e.operation
+         WHERE e.seq<?1
+           AND (?2 IS NULL OR s.workspace=?2)
+           AND (?3 IS NULL OR s.id=?3)
+           AND (?4 IS NULL OR e.thread=?4)
+           AND {kind_filter}
+           AND COALESCE(sub.state,'') NOT IN ('recalled','cancelled')
+           AND COALESCE(o.name,'') NOT IN ('job_status','job_output','todo_write')
+           {ascii_prefilter}
+         ORDER BY e.seq DESC
+         LIMIT 4001"
+    );
+
+    const MAX_FULL_READ_BYTES: usize = 4 * 1024 * 1024;
+    let mut read_budget = MAX_FULL_READ_BYTES;
+    let mut seen_submissions: HashSet<(String, String)> = HashSet::new();
+    let mut seen_operations: HashSet<(String, String)> = HashSet::new();
+    let mut last_scanned_seq: Option<i64> = None;
+    let mut hit_row_cap = false;
+
+    let mut stmt = db.prepare(&sql)?;
+    let before_seq = query.before_sequence.unwrap_or(i64::MAX);
+    let mut scanned = 0usize;
+
+    let mut rows = if let Some(ref needle) = first_ascii {
+        stmt.query(params![
+            before_seq,
+            query.workspace.as_deref(),
+            query.session.as_ref().map(|s| s.0.as_str()),
+            query.thread.as_ref().map(|t| t.0.as_str()),
+            needle.as_str()
+        ])?
+    } else {
+        stmt.query(params![
+            before_seq,
+            query.workspace.as_deref(),
+            query.session.as_ref().map(|s| s.0.as_str()),
+            query.thread.as_ref().map(|t| t.0.as_str()),
+        ])?
+    };
+
+    while let Some(r) = rows.next()? {
+        scanned += 1;
+        if scanned > 4000 {
+            hit_row_cap = true;
+            break;
+        }
+        let seq: i64 = r.get(0)?;
+        let thread_str: String = r.get(1)?;
+        let kind: String = r.get(2)?;
+        let preview_text: String = r.get(3)?;
+        let submission_id: Option<String> = r.get(4)?;
+        let _sub_state: String = r.get(5)?;
+        let session_str: String = r.get(6)?;
+        let thread_name: String = r.get(7)?;
+        let is_root_thread: bool = r.get(8)?;
+        let workspace: String = r.get(9)?;
+        let updated_at: i64 = r.get(10)?;
+        let op_id: Option<String> = r.get(11)?;
+        let op_name: Option<String> = r.get(12)?;
+        let op_input: Option<String> = r.get(13)?;
+
+        if matches.len() >= limit {
+            hit_row_cap = true;
+            break;
+        }
+        last_scanned_seq = Some(seq);
+
+        // Deduplicate multiple rows for the same submission (e.g. pending + consumed).
+        if let Some(ref sub_id) = submission_id {
+            if !seen_submissions.insert((thread_str.clone(), sub_id.clone())) {
+                continue;
+            }
+        }
+        // Skip internal notices and hidden polling tools that never render in UI/TUI transcripts.
+        if kind == "notice"
+            && (preview_text.starts_with("Shell continues in background")
+                || preview_text.contains(" is waiting for a running ")
+                || preview_text.contains(" is waiting for an earlier tool call to finish."))
+        {
+            continue;
+        }
+        if matches!(
+            op_name.as_deref(),
+            Some("job_status" | "job_output" | "todo_write")
+        ) {
+            continue;
+        }
+
+        // Deduplicate paired tool_call / tool_result rows in in-session search.
+        if matches!(kind.as_str(), "tool_call" | "tool_result" | "tool_error") {
+            if let Some(ref oid) = op_id {
+                if !seen_operations.insert((thread_str.clone(), oid.clone())) {
+                    continue;
+                }
+            }
+        }
+
+        let thread_id = ThreadId(thread_str.clone());
+        if kind == "coordination"
+            && !projection::canonical(db, &thread_id, submission_id.as_deref())?
+        {
+            continue;
+        }
+
+        let mut snippet = extract_search_snippet(&preview_text, &terms, &phrase);
+        if snippet.is_none() && (op_name.is_some() || op_input.is_some()) {
+            let combined = format!(
+                "{} {}",
+                op_name.as_deref().unwrap_or(""),
+                op_input.as_deref().unwrap_or("")
+            );
+            snippet = extract_search_snippet(&combined, &terms, &phrase);
+        }
+        if snippet.is_none()
+            && matches!(kind.as_str(), "submission" | "assistant" | "coordination")
+            && preview_text.len() >= 2048
+            && read_budget > 16 * 1024
+        {
+            if let Some(projected) = projection::project(db, &thread_id, seq, &mut read_budget)? {
+                if let Content::Text(full_text) = &projected.source.content {
+                    snippet = extract_search_snippet(full_text, &terms, &phrase);
+                }
+            }
+        }
+
+        let Some(snippet) = snippet else {
+            continue;
+        };
+
+        let title = if let Some(cached) = title_cache.get(&session_str) {
+            cached.clone()
+        } else {
+            let sid = SessionId(session_str.clone());
+            let root_tid: Option<String> = db
+                .query_row(
+                    "SELECT id FROM threads WHERE session=?1 AND parent_run IS NULL LIMIT 1",
+                    [&session_str],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let resolved = match root_tid {
+                Some(rt) => crate::titles::effective(db, &sid, &ThreadId(rt))?.0,
+                None => String::new(),
+            };
+            title_cache.insert(session_str.clone(), resolved.clone());
+            resolved
+        };
+
+        matches.push(ContentSearchMatch {
+            session_id: SessionId(session_str),
+            thread_id,
+            thread_name,
+            is_root_thread,
+            sequence: Some(seq),
+            kind,
+            title,
+            workspace,
+            updated_at,
+            snippet,
+        });
+    }
+
+    let has_more = hit_row_cap && last_scanned_seq.is_some();
+    let next_before_sequence = has_more.then_some(last_scanned_seq).flatten();
+
+    fn extract_search_snippet(text: &str, terms: &[String], phrase: &str) -> Option<String> {
+        let lower = text.to_lowercase();
+        if !terms.iter().all(|term| lower.contains(term)) {
+            return None;
+        }
+        let folded_at = lower
+            .find(phrase)
+            .or_else(|| terms.iter().filter_map(|t| lower.find(t)).min())
+            .unwrap_or(0);
+        let match_at = text
+            .char_indices()
+            .zip(lower.char_indices())
+            .find(|(_, (lo, _))| *lo >= folded_at)
+            .map_or(0, |((orig, _), _)| orig);
+        let start = boundary(text, match_at.saturating_sub(70));
+        let end = boundary(text, (start + 220).min(text.len()));
+        let core = text[start..end]
+            .replace(['\r', '\n', '\t'], " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut out = String::new();
+        if start > 0 {
+            out.push('…');
+        }
+        out.push_str(&core);
+        if end < text.len() {
+            out.push('…');
+        }
+        Some(out)
+    }
+
+    Ok(ContentSearchPage {
+        query: raw_query,
+        matches,
+        next_before_sequence,
+        has_more,
+    })
 }
 
 pub(crate) fn session(db: &Connection, id: &SessionId) -> anyhow::Result<SessionSnapshot> {
@@ -534,4 +870,122 @@ pub(crate) fn record_usage(
 ) -> anyhow::Result<()> {
     db.execute("INSERT INTO usage(operation,thread,model,compact,input,output,cache_write,cache_read) SELECT id,thread,COALESCE(json_extract(input,'$.model'),name),name='compact',?2,?3,?4,?5 FROM operations WHERE id=?1",params![operation,usage.input_tokens,usage.output_tokens,usage.cache_creation_input_tokens,usage.cache_read_input_tokens])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_content_and_transcript_around_cover_cross_session_and_window_jumps() {
+        let (dir, mut store, s1, models) = crate::store::tests::fixture();
+        let ws_alpha = dir.0.join("alpha");
+        let ws_beta = dir.0.join("beta");
+        std::fs::create_dir_all(&ws_alpha).unwrap();
+        std::fs::create_dir_all(&ws_beta).unwrap();
+        let ws_alpha_str = ws_alpha.to_string_lossy().into_owned();
+        let ws_beta_str = ws_beta.to_string_lossy().into_owned();
+        store
+            .db
+            .execute(
+                "UPDATE sessions SET workspace=?1 WHERE id=?2",
+                params![ws_alpha_str, s1.session],
+            )
+            .unwrap();
+        let s2 = store
+            .command(
+                &Command::CreateSession {
+                    id: CommandId::new(),
+                    workspace: ws_beta_str.clone(),
+                    profile: Profile {
+                        model: models[0].id.clone(),
+                        instructions: String::new(),
+                        read_only: false,
+                        max_requests: 32,
+                        reasoning: bob_types::ReasoningEffort::Off,
+                    },
+                    policy: Policy::default(),
+                },
+                &models,
+            )
+            .unwrap();
+
+        for i in 0..8 {
+            store
+                .command(
+                    &Command::Submit {
+                        id: CommandId::new(),
+                        thread: s1.thread.clone(),
+                        text: format!(
+                            "alpha turn {i} {}",
+                            if i == 3 { "needle_token_xyz" } else { "filler" }
+                        ),
+                    },
+                    &models,
+                )
+                .unwrap();
+        }
+        store
+            .command(
+                &Command::Submit {
+                    id: CommandId::new(),
+                    thread: s2.thread.clone(),
+                    text: "beta mentions needle_token_xyz and second_word".into(),
+                },
+                &models,
+            )
+            .unwrap();
+        drop(store);
+
+        let catalog = SessionCatalog::open(&dir.0.join("lab.db")).unwrap();
+        let all = catalog
+            .search_content(ContentSearchQuery {
+                query: "needle_token_xyz".into(),
+                limit: 20,
+                ..Default::default()
+            })
+            .unwrap();
+        let msg_hits: Vec<_> = all
+            .matches
+            .iter()
+            .filter(|m| m.sequence.is_some())
+            .collect();
+        assert_eq!(msg_hits.len(), 2);
+        // Newest-first: s2 comes before s1
+        assert_eq!(msg_hits[0].session_id, s2.session);
+        assert_eq!(msg_hits[1].session_id, s1.session);
+
+        // Multi-term AND narrows to s2 only
+        let and_res = catalog
+            .search_content(ContentSearchQuery {
+                query: "needle_token_xyz second_word".into(),
+                limit: 20,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(and_res.matches.len(), 1);
+        assert_eq!(and_res.matches[0].session_id, s2.session);
+
+        // Workspace filter narrows to alpha only
+        let ws_res = catalog
+            .search_content(ContentSearchQuery {
+                query: "needle_token_xyz".into(),
+                workspace: Some(ws_alpha_str),
+                limit: 20,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(ws_res.matches.len(), 1);
+        let target_seq = ws_res.matches[0].sequence.unwrap();
+
+        // transcript_around returns contiguous entries before, at, and after target_seq
+        let around = catalog
+            .transcript_around(Some(s1.thread.clone()), target_seq, 2, 2)
+            .unwrap();
+        let seqs: Vec<i64> = around.entries.iter().map(|e| e.sequence).collect();
+        assert!(seqs.contains(&target_seq));
+        assert!(seqs.iter().any(|&s| s < target_seq));
+        assert!(seqs.iter().any(|&s| s > target_seq));
+        assert!(seqs.windows(2).all(|w| w[0] < w[1]));
+    }
 }

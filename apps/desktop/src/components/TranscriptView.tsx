@@ -10,25 +10,40 @@ import {
   ArrowDown,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   FileDiff,
   Image as ImageIcon,
   Loader2,
+  Maximize2,
+  Search,
   Sparkles,
+  X,
 } from "lucide-react";
 import { api } from "../api/tauri";
-import type { AttachmentSummary, Entry, LiveAttemptDto } from "../types/bob";
+import type {
+  AttachmentSummary,
+  ContentSearchMatch,
+  Entry,
+  LiveAttemptDto,
+  ThreadTurn,
+} from "../types/bob";
 import {
   COLLAPSIBLE_WORK_TOOLS,
   formatBytes,
   formatRecoveryNotice,
+  formatToolTitle,
   isEntryVisible,
   isFullContrastNotice,
+  parseChildReportAlert,
   summarizeToolGroup,
   summarizeTurnChanges,
+  type ChildReportAlert,
   type TurnDiffSummary,
 } from "../utils/format";
 import { Markdown } from "./Markdown";
 import { ToolCard } from "./ToolCard";
+import { TurnTimeline } from "./TurnTimeline";
+import { useVirtualList } from "./useVirtualList";
 
 // Bounded in-memory data-URL cache for historical image thumbnails
 const attachmentDataCache = new Map<string, string>();
@@ -43,6 +58,8 @@ function cacheAttachmentUrl(id: string, url: string) {
   }
 }
 
+type FindFilter = "all" | "text" | "tools" | "errors";
+
 interface TranscriptViewProps {
   sessionId: string;
   entries: Entry[];
@@ -54,7 +71,19 @@ interface TranscriptViewProps {
   hasMoreBefore: boolean;
   loadingMore: boolean;
   onLoadMore: () => void;
-  onInspect: (title: string, text: string) => void;
+  hasMoreAfter?: boolean;
+  loadingNewer?: boolean;
+  onLoadNewer?: () => void;
+  onJumpToLatest?: () => void;
+  highlightSequence?: number | null;
+  highlightToken?: number;
+  highlightAlign?: "center" | "start";
+  turns?: ThreadTurn[] | null;
+  findOpen?: boolean;
+  findFocusToken?: number;
+  onCloseFind?: () => void;
+  onJumpToSequence?: (sequence: number, align?: "center" | "start") => void;
+  onInspect: (title: string, text: string, markdown?: boolean) => void;
   onInspectImage?: (title: string, imageUrl: string, meta?: string) => void;
 }
 
@@ -62,11 +91,144 @@ type DisplayItem =
   | { kind: "entry"; entry: Entry }
   | { kind: "retry_group"; entry: Entry; count: number }
   | { kind: "tool_group"; entries: Entry[] }
-  | { kind: "turn_diff"; key: string; summary: TurnDiffSummary };
+  | { kind: "turn_diff"; key: string; sequence: number; summary: TurnDiffSummary };
+
+function getDisplayItemSequence(item: DisplayItem): number {
+  switch (item.kind) {
+    case "turn_diff":
+      return item.sequence;
+    case "tool_group":
+      return item.entries[0].sequence;
+    case "retry_group":
+    case "entry":
+      return item.entry.sequence;
+  }
+}
+
+function findTurnIndexForSequence(turns: ThreadTurn[], sequence: number): number {
+  if (turns.length === 0) return 0;
+  let lo = 0;
+  let hi = turns.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >>> 1;
+    if (turns[mid].sequence <= sequence) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return lo;
+}
+
+function getDisplayItemKey(item: DisplayItem): string {
+  switch (item.kind) {
+    case "turn_diff":
+      return item.key;
+    case "tool_group":
+      return `grp-${item.entries[0].sequence}`;
+    case "retry_group":
+      return `retry-${item.entry.sequence}`;
+    case "entry":
+      return `e-${item.entry.sequence}`;
+  }
+}
+
+function estimateDisplayItemHeight(item: DisplayItem): number {
+  if (item.kind === "turn_diff") return 52;
+  if (item.kind === "tool_group") return 56;
+  if (item.kind === "retry_group") return 56;
+  const e = item.entry;
+  if (e.kind === "submission" || e.kind === "coordination") {
+    const alert = e.kind === "coordination" ? parseChildReportAlert(e) : null;
+    if (alert) {
+      const bodyLines = Math.max(1, Math.min(20, Math.ceil(alert.body.length / 80)));
+      return alert.state === "cancelled" ? 56 : 72 + bodyLines * 20;
+    }
+    const lines = Math.max(1, e.text.split("\n").length + Math.floor(e.text.length / 72));
+    const attHeight = e.attachments && e.attachments.length > 0 ? 124 : 0;
+    return Math.min(640, 52 + lines * 21 + attHeight);
+  }
+  if (e.kind === "assistant") {
+    const lines = Math.max(1, e.text.split("\n").length + Math.floor(e.text.length / 86));
+    const thinkPad = e.thinking && e.thinking.trim() ? 30 : 0;
+    return Math.min(1200, 48 + lines * 22 + thinkPad);
+  }
+  if (e.tool) return 56;
+  if (e.kind === "recovery") return 56;
+  return 42;
+}
+
+function itemContainsSequence(item: DisplayItem, seq: number): boolean {
+  if (item.kind === "entry" || item.kind === "retry_group") {
+    return item.entry.sequence === seq;
+  }
+  if (item.kind === "tool_group") {
+    return item.entries.some((e) => e.sequence === seq);
+  }
+  return false;
+}
+
+function isErrorItem(item: DisplayItem): boolean {
+  if (item.kind === "retry_group") return true;
+  if (item.kind !== "entry") return false;
+  const e = item.entry;
+  if (e.kind === "tool_error" || e.kind === "recovery") return true;
+  if (e.kind === "coordination") {
+    const alert = parseChildReportAlert(e);
+    if (alert && (alert.state === "failed" || alert.state === "unknown")) return true;
+  }
+  if (e.tool && (e.tool.state === "failed" || e.tool.state === "unknown")) return true;
+  if (typeof e.tool?.presentation?.exit_code === "number" && e.tool.presentation.exit_code !== 0) {
+    return true;
+  }
+  return false;
+}
+
+function itemSearchableText(item: DisplayItem): string {
+  if (item.kind === "turn_diff") {
+    return item.summary.files.map((f) => f.path).join(" ");
+  }
+  if (item.kind === "tool_group") {
+    return item.entries
+      .map((e) => {
+        const t = e.tool;
+        if (!t) return e.text;
+        const disp = formatToolTitle(t);
+        return `${disp.verb} ${disp.target ?? ""} ${t.name} ${t.presentation?.summary ?? ""} ${e.text}`;
+      })
+      .join("\n");
+  }
+  const e = item.entry;
+  if (e.tool) {
+    const disp = formatToolTitle(e.tool);
+    const previewStr = e.tool.input_preview ? JSON.stringify(e.tool.input_preview) : "";
+    return `${disp.verb} ${disp.target ?? ""} ${e.tool.name} ${e.tool.presentation?.summary ?? ""} ${e.tool.presentation?.body_preview ?? ""} ${previewStr} ${e.text}`;
+  }
+  return `${e.text}\n${e.thinking ?? ""}\n${e.sender?.name ?? ""}`;
+}
+
+function itemMatchesFilter(item: DisplayItem, filter: FindFilter): boolean {
+  if (filter === "all") return true;
+  if (filter === "errors") return isErrorItem(item);
+  if (filter === "tools") {
+    if (item.kind === "tool_group" || item.kind === "turn_diff") return true;
+    return item.kind === "entry" && Boolean(item.entry.tool);
+  }
+  // "text"
+  if (item.kind !== "entry") return false;
+  return (
+    item.entry.kind === "submission" ||
+    item.entry.kind === "assistant" ||
+    item.entry.kind === "coordination"
+  );
+}
 
 function isRetryNotice(entry: Entry): boolean {
   if (entry.kind !== "notice" && entry.kind !== "recovery") return false;
-  return /retrying in \d+s/i.test(entry.text) || /model request interrupted/i.test(entry.text);
+  return (
+    /retrying in \d+s/i.test(entry.text) ||
+    /transient provider failure/i.test(entry.text)
+  );
 }
 
 function isCollapsibleTool(entry: Entry): boolean {
@@ -93,8 +255,10 @@ function isCollapsibleTool(entry: Entry): boolean {
 const RecoveryRow: React.FC<{
   entry: Entry;
   count?: number;
-}> = React.memo(({ entry, count = 1 }) => {
-  const [open, setOpen] = useState(false);
+  initialOpen?: boolean;
+  onOpenChange?: (open: boolean) => void;
+}> = React.memo(({ entry, count = 1, initialOpen = false, onOpenChange }) => {
+  const [open, setOpen] = useState(initialOpen);
   const parsed = useMemo(() => formatRecoveryNotice(entry.text), [entry.text]);
 
   if (!parsed) {
@@ -116,7 +280,14 @@ const RecoveryRow: React.FC<{
       <button
         type="button"
         className="tool-head"
-        onClick={() => hasDetail && setOpen((v) => !v)}
+        onClick={() => {
+          if (!hasDetail) return;
+          setOpen((v) => {
+            const next = !v;
+            onOpenChange?.(next);
+            return next;
+          });
+        }}
         style={hasDetail ? undefined : { cursor: "default" }}
         title={hasDetail ? "Click to inspect error details" : undefined}
       >
@@ -148,19 +319,117 @@ const RecoveryRow: React.FC<{
 });
 RecoveryRow.displayName = "RecoveryRow";
 
+const AgentAlertRow: React.FC<{
+  alert: ChildReportAlert;
+  initialOpen?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  onInspect: (title: string, text: string, markdown?: boolean) => void;
+}> = React.memo(({ alert, initialOpen, onOpenChange, onInspect }) => {
+  const defaultOpen = initialOpen ?? alert.state !== "cancelled";
+  const [open, setOpen] = useState(defaultOpen);
+  const verb =
+    alert.state === "failed"
+      ? "Agent failed"
+      : alert.state === "unknown"
+        ? "Agent interrupted"
+        : "Agent stopped";
+  const bullet =
+    alert.state === "failed"
+      ? "failed"
+      : alert.state === "unknown"
+        ? "approval"
+        : "neutral";
+  const fullTitle = alert.senderName ? `${verb} · ${alert.senderName}` : verb;
+
+  return (
+    <div className={`tool-row ${alert.state === "failed" ? "error" : ""}`}>
+      <button
+        type="button"
+        className="tool-head"
+        onClick={() =>
+          setOpen((v) => {
+            const next = !v;
+            onOpenChange?.(next);
+            return next;
+          })
+        }
+        title="Click to expand or collapse agent report"
+      >
+        <div className="tool-head-left">
+          <span className={`tool-bullet ${bullet}`} />
+          <span className="tool-verb">{verb}</span>
+          {alert.senderName && <span className="tool-target">{alert.senderName}</span>}
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+          {open && alert.body && (
+            <span
+              role="button"
+              tabIndex={0}
+              className="btn-ghost"
+              style={{ height: 22, padding: "0 5px" }}
+              title="Open full report"
+              onClick={(e) => {
+                e.stopPropagation();
+                onInspect(fullTitle, alert.body, true);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.stopPropagation();
+                  onInspect(fullTitle, alert.body, true);
+                }
+              }}
+            >
+              <Maximize2 size={12} />
+            </span>
+          )}
+          {open ? (
+            <ChevronDown size={13} color="var(--text-3)" />
+          ) : (
+            <ChevronRight size={13} color="var(--text-3)" />
+          )}
+        </div>
+      </button>
+      {open && alert.body && (
+        <div className="tool-body">
+          <div className="tool-markdown-body">
+            <Markdown content={alert.body} />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+});
+AgentAlertRow.displayName = "AgentAlertRow";
+
 const ToolGroupRow: React.FC<{
   entries: Entry[];
-  onInspect: (title: string, text: string) => void;
-}> = React.memo(({ entries, onInspect }) => {
-  const [open, setOpen] = useState(false);
+  initialOpen?: boolean;
+  forceOpen?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  onInspect: (title: string, text: string, markdown?: boolean) => void;
+}> = React.memo(({ entries, initialOpen = false, forceOpen = false, onOpenChange, onInspect }) => {
+  const [open, setOpen] = useState(initialOpen || forceOpen);
   const summary = useMemo(() => summarizeToolGroup(entries), [entries]);
+
+  useEffect(() => {
+    if (forceOpen && !open) {
+      setOpen(true);
+      onOpenChange?.(true);
+    }
+  }, [forceOpen, onOpenChange, open]);
 
   return (
     <div className="tool-row">
       <button
         type="button"
         className="tool-head"
-        onClick={() => setOpen((v) => !v)}
+        onClick={() =>
+          setOpen((v) => {
+            const next = !v;
+            onOpenChange?.(next);
+            return next;
+          })
+        }
         title="Click to expand grouped tool calls"
       >
         <div className="tool-head-left">
@@ -203,9 +472,11 @@ ToolGroupRow.displayName = "ToolGroupRow";
 
 const TurnDiffPill: React.FC<{
   summary: TurnDiffSummary;
-  onInspect: (title: string, text: string) => void;
-}> = React.memo(({ summary, onInspect }) => {
-  const [open, setOpen] = useState(false);
+  initialOpen?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  onInspect: (title: string, text: string, markdown?: boolean) => void;
+}> = React.memo(({ summary, initialOpen = false, onOpenChange, onInspect }) => {
+  const [open, setOpen] = useState(initialOpen);
   const [openFile, setOpenFile] = useState<string | null>(null);
   const fileCount = summary.files.length;
 
@@ -214,7 +485,13 @@ const TurnDiffPill: React.FC<{
       <button
         type="button"
         className={`turn-diff-pill ${open ? "open" : ""}`}
-        onClick={() => setOpen((v) => !v)}
+        onClick={() =>
+          setOpen((v) => {
+            const next = !v;
+            onOpenChange?.(next);
+            return next;
+          })
+        }
         title="Show files changed in this turn"
       >
         <FileDiff size={12} color="var(--text-3)" />
@@ -280,53 +557,79 @@ TurnDiffPill.displayName = "TurnDiffPill";
 const AssistantEntryRow: React.FC<{
   entry: Entry;
   threadId: string;
-}> = React.memo(({ entry, threadId }) => {
-  const [thinkingOpen, setThinkingOpen] = useState(false);
-  const [fullText, setFullText] = useState<string | null>(null);
-  const [loadingFull, setLoadingFull] = useState(false);
+  initialThinkingOpen?: boolean;
+  forceThinkingOpen?: boolean;
+  onThinkingOpenChange?: (open: boolean) => void;
+}> = React.memo(
+  ({
+    entry,
+    threadId,
+    initialThinkingOpen = false,
+    forceThinkingOpen = false,
+    onThinkingOpenChange,
+  }) => {
+    const [thinkingOpen, setThinkingOpen] = useState(
+      initialThinkingOpen || forceThinkingOpen
+    );
+    const [fullText, setFullText] = useState<string | null>(null);
+    const [loadingFull, setLoadingFull] = useState(false);
 
-  const loadFull = async () => {
-    if (loadingFull) return;
-    setLoadingFull(true);
-    try {
-      const text = await api.getEntryText(threadId, entry.sequence);
-      setFullText(text);
-    } finally {
-      setLoadingFull(false);
-    }
-  };
+    useEffect(() => {
+      if (forceThinkingOpen && !thinkingOpen) {
+        setThinkingOpen(true);
+        onThinkingOpenChange?.(true);
+      }
+    }, [forceThinkingOpen, onThinkingOpenChange, thinkingOpen]);
 
-  const body = fullText ?? entry.text;
+    const loadFull = async () => {
+      if (loadingFull) return;
+      setLoadingFull(true);
+      try {
+        const text = await api.getEntryText(threadId, entry.sequence);
+        setFullText(text);
+      } finally {
+        setLoadingFull(false);
+      }
+    };
 
-  return (
-    <div className="msg-assistant">
-      {entry.thinking && entry.thinking.trim() && (
-        <>
+    const body = fullText ?? entry.text;
+
+    return (
+      <div className="msg-assistant">
+        {entry.thinking && entry.thinking.trim() && (
+          <>
+            <button
+              type="button"
+              className="thinking-toggle"
+              onClick={() =>
+                setThinkingOpen((v) => {
+                  const next = !v;
+                  onThinkingOpenChange?.(next);
+                  return next;
+                })
+              }
+            >
+              Thinking
+            </button>
+            {thinkingOpen && <div className="thinking-body">{entry.thinking}</div>}
+          </>
+        )}
+        {body.trim() && <Markdown content={body} />}
+        {entry.is_preview && fullText === null && (
           <button
             type="button"
-            className="thinking-toggle"
-            onClick={() => setThinkingOpen((v) => !v)}
+            className="btn-secondary"
+            style={{ alignSelf: "flex-start", height: 26, fontSize: 12 }}
+            onClick={loadFull}
+            disabled={loadingFull}
           >
-            Thinking
+            {loadingFull ? "Loading full message…" : "Show full message"}
           </button>
-          {thinkingOpen && <div className="thinking-body">{entry.thinking}</div>}
-        </>
-      )}
-      {body.trim() && <Markdown content={body} />}
-      {entry.is_preview && fullText === null && (
-        <button
-          type="button"
-          className="btn-secondary"
-          style={{ alignSelf: "flex-start", height: 26, fontSize: 12 }}
-          onClick={loadFull}
-          disabled={loadingFull}
-        >
-          {loadingFull ? "Loading full message…" : "Show full message"}
-        </button>
-      )}
-    </div>
-  );
-});
+        )}
+      </div>
+    );
+  }
+);
 AssistantEntryRow.displayName = "AssistantEntryRow";
 
 const EntryAttachmentThumb: React.FC<{
@@ -459,6 +762,166 @@ const HumanEntryRow: React.FC<{
 });
 HumanEntryRow.displayName = "HumanEntryRow";
 
+interface VirtualRowItemProps {
+  item: DisplayItem;
+  vKey: string;
+  sessionId: string;
+  threadId: string;
+  rowHighlightClass: string;
+  isActiveFind: boolean;
+  isJumpPulse: boolean;
+  hasFindTerms: boolean;
+  matchInThinkingOnly: boolean;
+  initialOpen: boolean;
+  initialThinkingOpen: boolean;
+  setExpandedFlag: (key: string, open: boolean) => void;
+  onInspect: (title: string, text: string, markdown?: boolean) => void;
+  onInspectImage?: (title: string, imageUrl: string, meta?: string) => void;
+  rowRef: (el: HTMLDivElement | null) => void;
+}
+
+const VirtualRowItem = React.memo<VirtualRowItemProps>(
+  ({
+    item,
+    vKey,
+    sessionId,
+    threadId,
+    rowHighlightClass,
+    isActiveFind,
+    isJumpPulse,
+    hasFindTerms,
+    matchInThinkingOnly,
+    initialOpen,
+    initialThinkingOpen,
+    setExpandedFlag,
+    onInspect,
+    onInspectImage,
+    rowRef,
+  }) => {
+    const handleOpenChange = useCallback(
+      (open: boolean) => setExpandedFlag(vKey, open),
+      [setExpandedFlag, vKey]
+    );
+    const handleThinkOpenChange = useCallback(
+      (open: boolean) => setExpandedFlag(`${vKey}:think`, open),
+      [setExpandedFlag, vKey]
+    );
+
+    let content: React.ReactNode;
+    if (item.kind === "turn_diff") {
+      content = (
+        <TurnDiffPill
+          summary={item.summary}
+          initialOpen={initialOpen}
+          onOpenChange={handleOpenChange}
+          onInspect={onInspect}
+        />
+      );
+    } else if (item.kind === "tool_group") {
+      content = (
+        <ToolGroupRow
+          entries={item.entries}
+          initialOpen={initialOpen}
+          forceOpen={isActiveFind || isJumpPulse}
+          onOpenChange={handleOpenChange}
+          onInspect={onInspect}
+        />
+      );
+    } else if (item.kind === "retry_group") {
+      content = (
+        <RecoveryRow
+          entry={item.entry}
+          count={item.count}
+          initialOpen={initialOpen}
+          onOpenChange={handleOpenChange}
+        />
+      );
+    } else {
+      const entry = item.entry;
+      const childAlert =
+        entry.kind === "coordination" ? parseChildReportAlert(entry) : null;
+      if (childAlert) {
+        content = (
+          <AgentAlertRow
+            alert={childAlert}
+            initialOpen={initialOpen || undefined}
+            onOpenChange={handleOpenChange}
+            onInspect={onInspect}
+          />
+        );
+      } else if (entry.kind === "submission" || entry.kind === "coordination") {
+        content = (
+          <HumanEntryRow
+            entry={entry}
+            sessionId={sessionId}
+            threadId={threadId}
+            onInspectImage={onInspectImage}
+          />
+        );
+      } else if (entry.kind === "assistant") {
+        content = (
+          <AssistantEntryRow
+            entry={entry}
+            threadId={threadId}
+            initialThinkingOpen={initialThinkingOpen}
+            forceThinkingOpen={matchInThinkingOnly}
+            onThinkingOpenChange={handleThinkOpenChange}
+          />
+        );
+      } else if (
+        entry.tool &&
+        (entry.kind === "tool_call" ||
+          entry.kind === "tool_result" ||
+          entry.kind === "tool_error")
+      ) {
+        content = (
+          <ToolCard
+            entry={entry}
+            initialExpanded={initialOpen}
+            forceExpanded={isActiveFind && hasFindTerms}
+            onExpandedChange={handleOpenChange}
+            onInspect={onInspect}
+          />
+        );
+      } else if (entry.kind === "recovery") {
+        content = (
+          <RecoveryRow
+            entry={entry}
+            initialOpen={initialOpen}
+            onOpenChange={handleOpenChange}
+          />
+        );
+      } else if (entry.kind === "agent_started" || isFullContrastNotice(entry)) {
+        content = (
+          <div className="notice-row contrast">
+            <span
+              className={`tool-bullet ${
+                entry.kind === "agent_started" ? "running" : "done"
+              }`}
+              style={
+                entry.kind === "agent_started" ? { animation: "none" } : undefined
+              }
+            />
+            <span>{entry.text}</span>
+          </div>
+        );
+      } else {
+        content = (
+          <div className="notice-row muted">
+            <span>{entry.text}</span>
+          </div>
+        );
+      }
+    }
+
+    return (
+      <div ref={rowRef} className={`virtual-row ${rowHighlightClass}`}>
+        {content}
+      </div>
+    );
+  }
+);
+
 export const TranscriptView: React.FC<TranscriptViewProps> = ({
   sessionId,
   entries,
@@ -470,20 +933,66 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
   hasMoreBefore,
   loadingMore,
   onLoadMore,
+  hasMoreAfter = false,
+  loadingNewer = false,
+  onLoadNewer,
+  onJumpToLatest,
+  highlightSequence = null,
+  highlightToken = 0,
+  highlightAlign = "center",
+  turns = null,
+  findOpen = false,
+  findFocusToken = 0,
+  onCloseFind,
+  onJumpToSequence,
   onInspect,
   onInspectImage,
 }) => {
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const findInputRef = useRef<HTMLInputElement | null>(null);
+  const lastScrollTopRef = useRef(0);
+  const programmaticScrollRef = useRef<{ target: number; expiresAt: number } | null>(null);
+  const scrollFadeTimerRef = useRef<number | null>(null);
+  const isScrollingRef = useRef(false);
+  const activeTurnRafRef = useRef<number | null>(null);
+  const pulseTimerRef = useRef<number | null>(null);
+  const activeTurnIndexRef = useRef(0);
   const [stickToBottom, setStickToBottom] = useState(true);
+  const [showTopLoader, setShowTopLoader] = useState(false);
+  const [isScrolling, setIsScrolling] = useState(false);
+  const [activeTurnIndex, setActiveTurnIndex] = useState(0);
   const [liveThinkingOpen, setLiveThinkingOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const [findFilter, setFindFilter] = useState<FindFilter>("all");
+  const [findCursor, setFindCursor] = useState(0);
+  const [earlierMatches, setEarlierMatches] = useState<ContentSearchMatch[]>([]);
+  const [searchingEarlier, setSearchingEarlier] = useState(false);
+  const [pulseKey, setPulseKey] = useState<string | null>(null);
 
-  // Track scroll anchor for seamless upward infinite scroll without jump
-  const prependAnchorRef = useRef<{
-    firstSeq: number;
-    scrollHeight: number;
-    scrollTop: number;
-  } | null>(null);
-  const prevFirstSeqRef = useRef<number | undefined>(entries[0]?.sequence);
+  const noteProgrammaticScroll = useCallback((nextTop: number) => {
+    lastScrollTopRef.current = nextTop;
+    programmaticScrollRef.current = {
+      target: nextTop,
+      expiresAt: performance.now() + 120,
+    };
+  }, []);
+
+  // Persist expand/collapse state across virtual row unmounts within the active thread.
+  const expandedStateRef = useRef<Set<string>>(new Set());
+  const setExpandedFlag = useCallback((key: string, open: boolean) => {
+    if (open) {
+      expandedStateRef.current.add(key);
+    } else {
+      expandedStateRef.current.delete(key);
+    }
+  }, []);
+
+  const resetKey = `${sessionId}:${threadId}`;
+  const prevResetKeyRef = useRef(resetKey);
+  if (prevResetKeyRef.current !== resetKey) {
+    prevResetKeyRef.current = resetKey;
+    expandedStateRef.current.clear();
+  }
 
   const items = useMemo<DisplayItem[]>(() => {
     // 1. Deduplicate queued/steered submissions by submission.id (matching TUI history.rs):
@@ -566,10 +1075,10 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
       pendingReads = [];
     };
 
-    const flushTurnDiff = (suffix: string) => {
+    const flushTurnDiff = (suffix: string, sequence: number) => {
       const diff = summarizeTurnChanges(turnEntries);
       if (diff) {
-        out.push({ kind: "turn_diff", key: `diff-${suffix}`, summary: diff });
+        out.push({ kind: "turn_diff", key: `diff-${suffix}`, sequence, summary: diff });
       }
       turnEntries = [];
     };
@@ -577,7 +1086,8 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
     for (const entry of visible) {
       if (entry.kind === "submission") {
         flushReads();
-        flushTurnDiff(`before-${entry.sequence}`);
+        const prevSeq = turnEntries[turnEntries.length - 1]?.sequence ?? entry.sequence;
+        flushTurnDiff(`before-${entry.sequence}`, prevSeq);
         out.push({ kind: "entry", entry });
         continue;
       }
@@ -604,94 +1114,647 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
       out.push({ kind: "entry", entry });
     }
     flushReads();
-    if (!liveAttempt) {
-      flushTurnDiff(`tail-${visible[visible.length - 1]?.sequence ?? 0}`);
+    if (!liveAttempt && !hasMoreAfter) {
+      const tailSeq = visible[visible.length - 1]?.sequence ?? 0;
+      flushTurnDiff(`tail-${tailSeq}`, tailSeq);
     }
     return out;
-  }, [entries, isRootThread, liveAttempt]);
+  }, [entries, hasMoreAfter, isRootThread, liveAttempt]);
 
-  const triggerLoadMore = useCallback(() => {
-    if (!hasMoreBefore || loadingMore) return;
-    const el = scrollRef.current;
-    const firstSeq = entries[0]?.sequence;
-    if (el && firstSeq !== undefined) {
-      prependAnchorRef.current = {
-        firstSeq,
-        scrollHeight: el.scrollHeight,
-        scrollTop: el.scrollTop,
-      };
-    }
-    onLoadMore();
-  }, [entries, hasMoreBefore, loadingMore, onLoadMore]);
+  const {
+    startIndex,
+    endIndex,
+    topPad,
+    bottomPad,
+    totalHeight,
+    measureRowRef,
+    scrollToIndex,
+    getVisibleIndexAtViewportY,
+  } = useVirtualList({
+    scrollRef,
+    items,
+    getKey: getDisplayItemKey,
+    estimateHeight: estimateDisplayItemHeight,
+    gap: 0,
+    overscanPx: 3000,
+    hysteresisPx: 1000,
+    stickToBottom: stickToBottom && !hasMoreAfter,
+    resetKey,
+    topOffsetPx: 20,
+    onProgrammaticScroll: noteProgrammaticScroll,
+  });
 
-  // Restore scroll offset immediately before paint when older entries prepend
-  useLayoutEffect(() => {
-    const curFirst = entries[0]?.sequence;
-    const anchor = prependAnchorRef.current;
-    const el = scrollRef.current;
-    if (
-      anchor &&
-      el &&
-      curFirst !== undefined &&
-      curFirst < anchor.firstSeq
-    ) {
-      const delta = el.scrollHeight - anchor.scrollHeight;
-      el.scrollTop = anchor.scrollTop + delta;
-      prependAnchorRef.current = null;
+  // In-transcript search matches over loaded items.
+  const findTerms = useMemo(
+    () =>
+      findQuery
+        .trim()
+        .toLowerCase()
+        .split(/\s+/)
+        .filter(Boolean),
+    [findQuery]
+  );
+
+  const loadedMatches = useMemo(() => {
+    if (!findOpen) return [] as number[];
+    const hasFilter = findFilter !== "all";
+    if (findTerms.length === 0 && !hasFilter) return [] as number[];
+    const indices: number[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (!itemMatchesFilter(item, findFilter)) continue;
+      if (findTerms.length > 0) {
+        const hay = itemSearchableText(item).toLowerCase();
+        if (!findTerms.every((t) => hay.includes(t))) continue;
+      }
+      indices.push(i);
     }
-    prevFirstSeqRef.current = curFirst;
-  }, [entries]);
+    return indices;
+  }, [findFilter, findOpen, findTerms, items]);
+
+  const loadedMatchSet = useMemo(() => {
+    const s = new Set<number>();
+    for (const idx of loadedMatches) s.add(idx);
+    return s;
+  }, [loadedMatches]);
+
+  // Clamp cursor when matches shrink.
+  const safeFindCursor =
+    loadedMatches.length > 0 ? ((findCursor % loadedMatches.length) + loadedMatches.length) % loadedMatches.length : 0;
+  const activeMatchIndex =
+    findOpen && loadedMatches.length > 0 ? loadedMatches[safeFindCursor] : -1;
+
+  // Query SQLite for unloaded earlier matches in this thread when typing in Cmd/Ctrl+F.
+  const earliestLoadedSeq = entries[0]?.sequence ?? null;
+  useEffect(() => {
+    const trimmed = findQuery.trim();
+    if (!findOpen || trimmed.length < 2 || !hasMoreBefore || earliestLoadedSeq === null) {
+      setEarlierMatches([]);
+      setSearchingEarlier(false);
+      return;
+    }
+    let alive = true;
+    setSearchingEarlier(true);
+    const timer = window.setTimeout(() => {
+      api
+        .searchContent({
+          query: trimmed,
+          sessionId,
+          threadId,
+          beforeSequence: earliestLoadedSeq,
+          limit: 40,
+        })
+        .then((page) => {
+          if (!alive) return;
+          const filtered = page.matches.filter((m) => {
+            if (m.sequence === null) return false;
+            if (findFilter === "errors") {
+              return m.kind === "tool_error" || m.kind === "recovery";
+            }
+            if (findFilter === "tools") {
+              return m.kind === "tool_call" || m.kind === "tool_result" || m.kind === "tool_error";
+            }
+            if (findFilter === "text") {
+              return m.kind === "submission" || m.kind === "assistant" || m.kind === "coordination";
+            }
+            return true;
+          });
+          setEarlierMatches(filtered);
+        })
+        .catch(() => {
+          if (alive) setEarlierMatches([]);
+        })
+        .finally(() => {
+          if (alive) setSearchingEarlier(false);
+        });
+    }, 180);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [earliestLoadedSeq, findFilter, findOpen, findQuery, hasMoreBefore, sessionId, threadId]);
+
+  // Focus & select find input when Cmd/Ctrl+F is triggered.
+  useEffect(() => {
+    if (!findOpen) return;
+    const id = requestAnimationFrame(() => {
+      findInputRef.current?.focus();
+      findInputRef.current?.select();
+    });
+    return () => cancelAnimationFrame(id);
+  }, [findOpen, findFocusToken]);
+
+  // Scroll to active find match whenever cursor or query changes.
+  useEffect(() => {
+    if (!findOpen || activeMatchIndex < 0) return;
+    setStickToBottom(false);
+    scrollToIndex(activeMatchIndex, "center");
+  }, [activeMatchIndex, findOpen, scrollToIndex]);
+
+  const stepFindMatch = useCallback(
+    (delta: number) => {
+      if (loadedMatches.length === 0) {
+        if (earlierMatches.length > 0 && onJumpToSequence) {
+          const target = earlierMatches[0].sequence;
+          if (target !== null) onJumpToSequence(target);
+        }
+        return;
+      }
+      // Stepping backwards past the first loaded match jumps into earlier unloaded history if available.
+      if (delta < 0 && safeFindCursor === 0 && earlierMatches.length > 0 && onJumpToSequence) {
+        const target = earlierMatches[0].sequence;
+        if (target !== null) {
+          onJumpToSequence(target);
+          return;
+        }
+      }
+      setFindCursor(
+        (prev) =>
+          ((prev + delta) % loadedMatches.length + loadedMatches.length) %
+          loadedMatches.length
+      );
+    },
+    [earlierMatches, loadedMatches.length, onJumpToSequence, safeFindCursor]
+  );
+
+  // Jump-to-sequence from cross-session search or earlier in-thread search.
+  const handledJumpTokenRef = useRef<number>(0);
+  useEffect(() => {
+    if (highlightSequence === null || highlightToken === 0) return;
+    if (handledJumpTokenRef.current === highlightToken) return;
+    const idx = items.findIndex((item) => itemContainsSequence(item, highlightSequence));
+    if (idx < 0) return;
+    handledJumpTokenRef.current = highlightToken;
+    const targetItem = items[idx];
+    const key = getDisplayItemKey(targetItem);
+    if (targetItem.kind === "tool_group") {
+      expandedStateRef.current.add(key);
+    }
+    setStickToBottom(false);
+    setPulseKey(key);
+    scrollToIndex(idx, highlightAlign);
+    if (pulseTimerRef.current !== null) {
+      window.clearTimeout(pulseTimerRef.current);
+    }
+    pulseTimerRef.current = window.setTimeout(() => {
+      pulseTimerRef.current = null;
+      setPulseKey((cur) => (cur === key ? null : cur));
+    }, 2400);
+  }, [highlightAlign, highlightSequence, highlightToken, items, scrollToIndex]);
+
+  // Merge full server turn list with any freshly submitted entries not yet in the server snapshot.
+  // While turns === null (initial load for an uncached thread), stay empty so the rail doesn't
+  // flash a partial tick count and jump when the full thread index resolves moments later.
+  const effectiveTurns = useMemo<ThreadTurn[]>(() => {
+    if (turns === null) return [];
+    const out = turns.slice();
+    const lastServerSeq = out.length > 0 ? out[out.length - 1].sequence : -1;
+    for (const item of items) {
+      if (item.kind !== "entry") continue;
+      const e = item.entry;
+      const isTurnEntry =
+        e.kind === "submission" || (!isRootThread && e.kind === "coordination");
+      if (!isTurnEntry || e.sequence <= lastServerSeq) continue;
+      const collapsed = e.text.replace(/\s+/g, " ").trim();
+      const preview =
+        collapsed.length > 140
+          ? `${collapsed.slice(0, 140)}…`
+          : collapsed || "(image prompt)";
+      out.push({
+        index: out.length + 1,
+        sequence: e.sequence,
+        preview,
+      });
+    }
+    return out;
+  }, [isRootThread, items, turns]);
+
+  // Monotonically non-decreasing turn index per DisplayItem so merged out-of-order
+  // tool_result sequences can never bounce the active tick back and forth.
+  const itemTurnIndices = useMemo(() => {
+    const n = items.length;
+    const out = new Int32Array(n);
+    if (n === 0 || effectiveTurns.length === 0) return out;
+
+    const turnIdxBySeq = new Map<number, number>();
+    for (let t = 0; t < effectiveTurns.length; t++) {
+      turnIdxBySeq.set(effectiveTurns[t].sequence, t);
+    }
+
+    let firstBoundaryPos = -1;
+    let firstBoundaryTurn = -1;
+    for (let i = 0; i < n; i++) {
+      const it = items[i];
+      if (it.kind === "entry") {
+        const ti = turnIdxBySeq.get(it.entry.sequence);
+        if (ti !== undefined) {
+          firstBoundaryPos = i;
+          firstBoundaryTurn = ti;
+          break;
+        }
+      }
+    }
+
+    let curTurn: number;
+    if (firstBoundaryPos === 0) {
+      curTurn = firstBoundaryTurn;
+    } else if (firstBoundaryPos > 0) {
+      curTurn = Math.max(0, firstBoundaryTurn - 1);
+    } else {
+      let minSeq = Infinity;
+      for (let i = 0; i < n; i++) {
+        const seq = getDisplayItemSequence(items[i]);
+        if (seq < minSeq) minSeq = seq;
+      }
+      curTurn = findTurnIndexForSequence(
+        effectiveTurns,
+        Number.isFinite(minSeq) ? minSeq : 0
+      );
+    }
+
+    for (let i = 0; i < n; i++) {
+      const it = items[i];
+      if (it.kind === "entry") {
+        const ti = turnIdxBySeq.get(it.entry.sequence);
+        if (ti !== undefined && ti >= curTurn) {
+          curTurn = ti;
+        }
+      }
+      out[i] = curTurn;
+    }
+    return out;
+  }, [effectiveTurns, items]);
+
+  const effectiveTurnsRef = useRef(effectiveTurns);
+  effectiveTurnsRef.current = effectiveTurns;
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+  const itemTurnIndicesRef = useRef(itemTurnIndices);
+  itemTurnIndicesRef.current = itemTurnIndices;
+
+  const syncActiveTurn = useCallback(() => {
+    const turnList = effectiveTurnsRef.current;
+    const turnIndices = itemTurnIndicesRef.current;
+    if (turnList.length === 0) return;
+
+    let nextIdx: number;
+    const el = scrollRef.current;
+    if (stickToBottom && !hasMoreAfter) {
+      nextIdx = turnList.length - 1;
+    } else if (!el || turnIndices.length === 0) {
+      nextIdx = turnList.length - 1;
+    } else if (!hasMoreAfter && el.scrollHeight - el.scrollTop - el.clientHeight <= 24) {
+      nextIdx = turnList.length - 1;
+    } else {
+      const refY = Math.min(el.clientHeight * 0.12, 64);
+      const itemIdx = getVisibleIndexAtViewportY(refY);
+      if (itemIdx < 0 || itemIdx >= turnIndices.length) return;
+      nextIdx = turnIndices[itemIdx];
+    }
+
+    if (nextIdx !== activeTurnIndexRef.current) {
+      activeTurnIndexRef.current = nextIdx;
+      setActiveTurnIndex(nextIdx);
+    }
+  }, [getVisibleIndexAtViewportY, hasMoreAfter, stickToBottom]);
+
+  useEffect(() => {
+    syncActiveTurn();
+  }, [effectiveTurns, itemTurnIndices, resetKey, syncActiveTurn, totalHeight]);
+
+  useEffect(() => {
+    return () => {
+      if (scrollFadeTimerRef.current !== null) window.clearTimeout(scrollFadeTimerRef.current);
+      if (activeTurnRafRef.current !== null) cancelAnimationFrame(activeTurnRafRef.current);
+      if (pulseTimerRef.current !== null) window.clearTimeout(pulseTimerRef.current);
+    };
+  }, []);
+
+  const handleSelectTurn = useCallback(
+    (turn: ThreadTurn) => {
+      const nextActive = Math.max(0, turn.index - 1);
+      activeTurnIndexRef.current = nextActive;
+      setActiveTurnIndex(nextActive);
+
+      const idx = itemsRef.current.findIndex((item) =>
+        itemContainsSequence(item, turn.sequence)
+      );
+      if (idx >= 0) {
+        const key = getDisplayItemKey(itemsRef.current[idx]);
+        setStickToBottom(false);
+        setPulseKey(key);
+        scrollToIndex(idx, "start");
+        if (pulseTimerRef.current !== null) {
+          window.clearTimeout(pulseTimerRef.current);
+        }
+        pulseTimerRef.current = window.setTimeout(() => {
+          pulseTimerRef.current = null;
+          setPulseKey((cur) => (cur === key ? null : cur));
+        }, 1800);
+        return;
+      }
+      onJumpToSequence?.(turn.sequence, "start");
+    },
+    [onJumpToSequence, scrollToIndex]
+  );
 
   const handleScroll = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    setStickToBottom(distanceFromBottom < 80);
+    const st = el.scrollTop;
+    const distanceFromBottom = el.scrollHeight - st - el.clientHeight;
+    const prog = programmaticScrollRef.current;
+    const isProgrammatic =
+      prog !== null &&
+      performance.now() <= prog.expiresAt &&
+      Math.abs(st - prog.target) <= 2;
 
-    if (el.scrollTop < 180 && hasMoreBefore && !loadingMore) {
-      triggerLoadMore();
+    if (isProgrammatic) {
+      lastScrollTopRef.current = st;
+      programmaticScrollRef.current = null;
+      return;
     }
-  }, [hasMoreBefore, loadingMore, triggerLoadMore]);
 
-  const scrollToBottom = useCallback((smooth = true) => {
+    const scrolledUp = st < lastScrollTopRef.current - 1;
+    lastScrollTopRef.current = st;
+
+    if (!isScrollingRef.current) {
+      isScrollingRef.current = true;
+      setIsScrolling(true);
+    }
+    if (scrollFadeTimerRef.current !== null) {
+      window.clearTimeout(scrollFadeTimerRef.current);
+    }
+    scrollFadeTimerRef.current = window.setTimeout(() => {
+      scrollFadeTimerRef.current = null;
+      isScrollingRef.current = false;
+      setIsScrolling(false);
+    }, 900);
+
+    if (activeTurnRafRef.current === null) {
+      activeTurnRafRef.current = requestAnimationFrame(() => {
+        activeTurnRafRef.current = null;
+        syncActiveTurn();
+      });
+    }
+
+    if (hasMoreAfter) {
+      setStickToBottom(false);
+    } else if (scrolledUp && distanceFromBottom > 4) {
+      setStickToBottom(false);
+    } else if (distanceFromBottom <= 24) {
+      setStickToBottom(true);
+    } else {
+      setStickToBottom(false);
+    }
+
+    const prefetchPx = Math.max(2400, el.clientHeight * 3);
+    if (st < prefetchPx && hasMoreBefore && !loadingMore) {
+      onLoadMore();
+    }
+    if (loadingMore && st < 160 && !stickToBottom) {
+      setShowTopLoader(true);
+    }
+    if (distanceFromBottom < prefetchPx && hasMoreAfter && !loadingNewer && onLoadNewer) {
+      onLoadNewer();
+    }
+  }, [
+    hasMoreAfter,
+    hasMoreBefore,
+    loadingMore,
+    loadingNewer,
+    onLoadMore,
+    onLoadNewer,
+    stickToBottom,
+    syncActiveTurn,
+  ]);
+
+  // Keep a generous upward/downward runway preloaded so scrolling never hits
+  // a dead boundary — including when the initial page is short (collapsed tool
+  // groups) or when a prepended page collapses to fewer pixels than prefetchPx.
+  useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
-    el.scrollTo({
-      top: el.scrollHeight,
-      behavior: smooth ? "smooth" : "auto",
-    });
-    setStickToBottom(true);
-  }, []);
-
-  useEffect(() => {
-    if (stickToBottom && !prependAnchorRef.current) {
-      const el = scrollRef.current;
-      if (el) el.scrollTop = el.scrollHeight;
+    const prefetchPx = Math.max(2400, el.clientHeight * 3);
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const needsInitialRunway = el.scrollHeight <= el.clientHeight + 600;
+    if (
+      hasMoreBefore &&
+      !loadingMore &&
+      (needsInitialRunway || (!stickToBottom && el.scrollTop < prefetchPx))
+    ) {
+      onLoadMore();
+      return;
     }
-  }, [items.length, liveAttempt?.text, isBusy, stickToBottom]);
+    if (hasMoreAfter && !loadingNewer && onLoadNewer && distanceFromBottom < prefetchPx) {
+      onLoadNewer();
+    }
+  }, [
+    hasMoreAfter,
+    hasMoreBefore,
+    items.length,
+    loadingMore,
+    loadingNewer,
+    onLoadMore,
+    onLoadNewer,
+    resetKey,
+    stickToBottom,
+    totalHeight,
+  ]);
 
+  // Only surface the loading pill when the user actually reaches near the top
+  // while a fetch is still in flight; silent prefetches stay invisible.
   useEffect(() => {
-    prependAnchorRef.current = null;
-    setStickToBottom(true);
-    setLiveThinkingOpen(false);
-    const id = requestAnimationFrame(() => {
+    if (!loadingMore) {
+      setShowTopLoader(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
       const el = scrollRef.current;
-      if (el) el.scrollTop = el.scrollHeight;
-    });
-    return () => cancelAnimationFrame(id);
-  }, [threadId]);
+      if (el && !stickToBottom && el.scrollTop < 320) {
+        setShowTopLoader(true);
+      }
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [loadingMore, stickToBottom]);
+
+  const scrollToBottom = useCallback(
+    (smooth = true) => {
+      if (hasMoreAfter && onJumpToLatest) {
+        onJumpToLatest();
+        setStickToBottom(true);
+        return;
+      }
+      const el = scrollRef.current;
+      if (!el) return;
+      el.scrollTo({
+        top: el.scrollHeight,
+        behavior: smooth ? "smooth" : "auto",
+      });
+      setStickToBottom(true);
+    },
+    [hasMoreAfter, onJumpToLatest]
+  );
+
+  const liveReasoningLen = liveAttempt
+    ? liveAttempt.reasoning.reduce((acc, r) => acc + r.text.length, 0)
+    : 0;
+
+  useLayoutEffect(() => {
+    if (stickToBottom && !hasMoreAfter) {
+      const el = scrollRef.current;
+      if (el) {
+        const target = Math.max(0, el.scrollHeight - el.clientHeight);
+        noteProgrammaticScroll(target);
+        el.scrollTop = el.scrollHeight;
+        noteProgrammaticScroll(el.scrollTop);
+      }
+    }
+  }, [
+    items.length,
+    totalHeight,
+    liveAttempt?.text,
+    liveReasoningLen,
+    isBusy,
+    stickToBottom,
+    hasMoreAfter,
+    noteProgrammaticScroll,
+  ]);
+
+  useLayoutEffect(() => {
+    setLiveThinkingOpen(false);
+    setShowTopLoader(false);
+    if (highlightSequence !== null && highlightToken > 0) {
+      setStickToBottom(false);
+      return;
+    }
+    setStickToBottom(!hasMoreAfter);
+    const el = scrollRef.current;
+    if (el && !hasMoreAfter) {
+      const target = Math.max(0, el.scrollHeight - el.clientHeight);
+      noteProgrammaticScroll(target);
+      el.scrollTop = el.scrollHeight;
+      noteProgrammaticScroll(el.scrollTop);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [resetKey]);
+
+  const visibleSlice = items.slice(startIndex, endIndex);
 
   return (
     <div className="viewport-wrap">
+      {findOpen && (
+        <div className="find-bar" role="search" aria-label="Find in conversation">
+          <div className="find-bar-row">
+            <Search size={13} color="var(--text-3)" style={{ flexShrink: 0 }} />
+            <input
+              ref={findInputRef}
+              className="find-bar-input"
+              placeholder="Find in thread…"
+              value={findQuery}
+              onChange={(e) => {
+                setFindQuery(e.target.value);
+                setFindCursor(0);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  stepFindMatch(e.shiftKey ? -1 : 1);
+                } else if (e.key === "Escape") {
+                  e.preventDefault();
+                  onCloseFind?.();
+                }
+              }}
+            />
+            <span className="find-bar-count mono">
+              {findTerms.length === 0 && findFilter === "all"
+                ? ""
+                : loadedMatches.length > 0
+                  ? `${safeFindCursor + 1}/${loadedMatches.length}`
+                  : "0/0"}
+            </span>
+            <button
+              type="button"
+              className="find-bar-icon-btn"
+              disabled={loadedMatches.length === 0 && earlierMatches.length === 0}
+              onClick={() => stepFindMatch(-1)}
+              title="Previous match (Shift+Enter)"
+            >
+              <ChevronUp size={13} />
+            </button>
+            <button
+              type="button"
+              className="find-bar-icon-btn"
+              disabled={loadedMatches.length === 0 && earlierMatches.length === 0}
+              onClick={() => stepFindMatch(1)}
+              title="Next match (Enter)"
+            >
+              <ChevronDown size={13} />
+            </button>
+            <button
+              type="button"
+              className="find-bar-icon-btn"
+              onClick={() => onCloseFind?.()}
+              title="Close find (Esc)"
+            >
+              <X size={13} />
+            </button>
+          </div>
+
+          <div className="find-bar-filters">
+            {(
+              [
+                ["all", "All"],
+                ["text", "Messages"],
+                ["tools", "Tools"],
+                ["errors", "Errors"],
+              ] as Array<[FindFilter, string]>
+            ).map(([f, label]) => (
+              <button
+                key={f}
+                type="button"
+                className={`find-filter-chip ${findFilter === f ? "active" : ""}`}
+                onClick={() => {
+                  setFindFilter(f);
+                  setFindCursor(0);
+                }}
+              >
+                {label}
+              </button>
+            ))}
+
+            {searchingEarlier && (
+              <span className="find-earlier-note">
+                <Loader2 size={10} className="spin" />
+                searching history…
+              </span>
+            )}
+            {!searchingEarlier && earlierMatches.length > 0 && onJumpToSequence && (
+              <button
+                type="button"
+                className="find-earlier-btn"
+                onClick={() => {
+                  const target = earlierMatches[0].sequence;
+                  if (target !== null) onJumpToSequence(target);
+                }}
+                title="Jump to latest matching entry in unloaded earlier history"
+              >
+                +{earlierMatches.length} earlier
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {loadingMore && showTopLoader && (
+        <div className="scroll-loading-pill" aria-live="polite">
+          <Loader2 size={12} className="spin" />
+          <span>Loading earlier…</span>
+        </div>
+      )}
+
       <div className="transcript-scroll" ref={scrollRef} onScroll={handleScroll}>
         <div className="transcript-inner">
-          {loadingMore && (
-            <div className="infinite-loader">
-              <Loader2 size={13} className="spin" />
-              <span>Loading earlier messages…</span>
-            </div>
-          )}
-
           {items.length === 0 && !liveAttempt && (
             <div className="empty-state" style={{ paddingTop: 90 }}>
               <div className="empty-icon">
@@ -707,101 +1770,74 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
             </div>
           )}
 
-          {items.map((item) => {
-            if (item.kind === "turn_diff") {
-              return (
-                <TurnDiffPill
-                  key={item.key}
-                  summary={item.summary}
-                  onInspect={onInspect}
-                />
-              );
-            }
+          {topPad > 0 && (
+            <div
+              className="virtual-spacer"
+              style={{ height: topPad }}
+              aria-hidden="true"
+            />
+          )}
 
-            if (item.kind === "tool_group") {
-              return (
-                <ToolGroupRow
-                  key={`grp-${item.entries[0].sequence}`}
-                  entries={item.entries}
-                  onInspect={onInspect}
-                />
-              );
-            }
-
-            if (item.kind === "retry_group") {
-              return (
-                <RecoveryRow
-                  key={`retry-${item.entry.sequence}`}
-                  entry={item.entry}
-                  count={item.count}
-                />
-              );
-            }
-
-            const entry = item.entry;
-            if (entry.kind === "submission" || entry.kind === "coordination") {
-              return (
-                <HumanEntryRow
-                  key={entry.sequence}
-                  entry={entry}
-                  sessionId={sessionId}
-                  threadId={threadId}
-                  onInspectImage={onInspectImage}
-                />
-              );
-            }
-
-            if (entry.kind === "assistant") {
-              return (
-                <AssistantEntryRow
-                  key={entry.sequence}
-                  entry={entry}
-                  threadId={threadId}
-                />
-              );
-            }
-
-            if (
-              entry.tool &&
-              (entry.kind === "tool_call" ||
-                entry.kind === "tool_result" ||
-                entry.kind === "tool_error")
-            ) {
-              return (
-                <ToolCard
-                  key={entry.sequence}
-                  entry={entry}
-                  onInspect={onInspect}
-                />
-              );
-            }
-
-            if (entry.kind === "recovery") {
-              return <RecoveryRow key={entry.sequence} entry={entry} />;
-            }
-
-            if (entry.kind === "agent_started" || isFullContrastNotice(entry)) {
-              return (
-                <div key={entry.sequence} className="notice-row contrast">
-                  <span
-                    className={`tool-bullet ${
-                      entry.kind === "agent_started" ? "running" : "done"
-                    }`}
-                    style={entry.kind === "agent_started" ? { animation: "none" } : undefined}
-                  />
-                  <span>{entry.text}</span>
-                </div>
-              );
-            }
+          {visibleSlice.map((item, offsetIdx) => {
+            const absIdx = startIndex + offsetIdx;
+            const vKey = getDisplayItemKey(item);
+            const isActiveFind = absIdx === activeMatchIndex;
+            const isOtherFind = !isActiveFind && findOpen && loadedMatchSet.has(absIdx);
+            const isJumpPulse = pulseKey === vKey;
+            const rowHighlightClass = isActiveFind
+              ? "vrow-find-active"
+              : isJumpPulse
+                ? "vrow-jump-pulse"
+                : isOtherFind
+                  ? "vrow-find-match"
+                  : "";
+            const matchInThinkingOnly =
+              isActiveFind &&
+              findTerms.length > 0 &&
+              item.kind === "entry" &&
+              item.entry.kind === "assistant" &&
+              Boolean(item.entry.thinking) &&
+              !findTerms.every((t) => item.entry.text.toLowerCase().includes(t));
 
             return (
-              <div key={entry.sequence} className="notice-row muted">
-                <span>{entry.text}</span>
-              </div>
+              <VirtualRowItem
+                key={vKey}
+                item={item}
+                vKey={vKey}
+                sessionId={sessionId}
+                threadId={threadId}
+                rowHighlightClass={rowHighlightClass}
+                isActiveFind={isActiveFind}
+                isJumpPulse={isJumpPulse}
+                hasFindTerms={findTerms.length > 0}
+                matchInThinkingOnly={matchInThinkingOnly}
+                initialOpen={expandedStateRef.current.has(vKey)}
+                initialThinkingOpen={expandedStateRef.current.has(`${vKey}:think`)}
+                setExpandedFlag={setExpandedFlag}
+                onInspect={onInspect}
+                onInspectImage={onInspectImage}
+                rowRef={measureRowRef(vKey)}
+              />
             );
           })}
 
-          {liveAttempt &&
+          {bottomPad > 0 && (
+            <div
+              className="virtual-spacer"
+              style={{ height: bottomPad }}
+              aria-hidden="true"
+            />
+          )}
+
+          {loadingNewer && (
+            <div className="infinite-loader">
+              <Loader2 size={13} className="spin" />
+              <span>Loading newer messages…</span>
+            </div>
+          )}
+
+          {!hasMoreAfter &&
+            liveAttempt &&
             (liveAttempt.reasoning.length > 0 ||
               Boolean(liveAttempt.text) ||
               Boolean(liveAttempt.error)) && (
@@ -832,7 +1868,7 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
               </div>
             )}
 
-          {isBusy && (
+          {!hasMoreAfter && isBusy && (
             <div className="working-indicator" aria-live="polite">
               <Loader2
                 size={13}
@@ -851,7 +1887,14 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
         </div>
       </div>
 
-      {!stickToBottom && (
+      <TurnTimeline
+        turns={effectiveTurns}
+        activeIndex={activeTurnIndex}
+        isScrolling={isScrolling}
+        onSelectTurn={handleSelectTurn}
+      />
+
+      {(!stickToBottom || hasMoreAfter) && (
         <div className="scroll-jump-wrap">
           <button
             type="button"

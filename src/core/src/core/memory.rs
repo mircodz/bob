@@ -6,7 +6,18 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 pub const MAX_MEMORY_CHARS: usize = 2048;
-const CONTEXT_CHARS: usize = 8000;
+pub const CONTEXT_CHARS: usize = 8000;
+
+fn default_enabled() -> bool {
+    true
+}
+
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "scope", content = "directory", rename_all = "snake_case")]
@@ -83,6 +94,14 @@ pub struct MemoryEntry {
     #[serde(flatten)]
     pub scope: MemoryScope,
     pub content: String,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
 }
 
 pub trait MemoryRepository: Send + Sync {
@@ -102,6 +121,25 @@ pub trait MemoryRepository: Send + Sync {
             .collect())
     }
     fn forget(&self, scope: &MemoryScope, id: i64) -> anyhow::Result<bool>;
+
+    fn list_all(&self) -> anyhow::Result<Vec<MemoryEntry>> {
+        anyhow::bail!("listing all memories is not supported by this repository")
+    }
+    fn update(&self, _id: i64, _content: &str) -> anyhow::Result<Option<MemoryEntry>> {
+        anyhow::bail!("updating memories is not supported by this repository")
+    }
+    fn set_pinned(&self, _id: i64, _pinned: bool) -> anyhow::Result<Option<MemoryEntry>> {
+        anyhow::bail!("pinning memories is not supported by this repository")
+    }
+    fn set_enabled(&self, _id: i64, _enabled: bool) -> anyhow::Result<Option<MemoryEntry>> {
+        anyhow::bail!("toggling memories is not supported by this repository")
+    }
+    fn move_scope(&self, _id: i64, _target: &MemoryScope) -> anyhow::Result<Option<MemoryEntry>> {
+        anyhow::bail!("moving memories is not supported by this repository")
+    }
+    fn delete_by_id(&self, _id: i64) -> anyhow::Result<bool> {
+        anyhow::bail!("deleting memories by id is not supported by this repository")
+    }
 }
 
 fn content(value: &str) -> anyhow::Result<&str> {
@@ -136,11 +174,16 @@ impl MemoryRepository for InMemoryMemories {
         {
             return Ok(entry.clone());
         }
+        let now = now_millis();
         entries.next_id += 1;
         let entry = MemoryEntry {
             id: entries.next_id,
             scope: scope.clone(),
             content: value.into(),
+            pinned: false,
+            enabled: true,
+            created_at: now,
+            updated_at: now,
         };
         entries.items.insert(entry.id, entry.clone());
         Ok(entry)
@@ -156,18 +199,17 @@ impl MemoryRepository for InMemoryMemories {
         offset: usize,
         limit: usize,
     ) -> anyhow::Result<Vec<MemoryEntry>> {
-        Ok(self
+        let mut matched: Vec<_> = self
             .entries
             .lock()
             .unwrap()
             .items
             .values()
-            .rev()
             .filter(|entry| &entry.scope == scope)
-            .skip(offset)
-            .take(limit)
             .cloned()
-            .collect())
+            .collect();
+        matched.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| b.id.cmp(&a.id)));
+        Ok(matched.into_iter().skip(offset).take(limit).collect())
     }
 
     fn forget(&self, scope: &MemoryScope, id: i64) -> anyhow::Result<bool> {
@@ -183,10 +225,112 @@ impl MemoryRepository for InMemoryMemories {
             Ok(false)
         }
     }
+
+    fn list_all(&self) -> anyhow::Result<Vec<MemoryEntry>> {
+        let mut all: Vec<_> = self
+            .entries
+            .lock()
+            .unwrap()
+            .items
+            .values()
+            .cloned()
+            .collect();
+        all.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| b.id.cmp(&a.id)));
+        Ok(all)
+    }
+
+    fn update(&self, id: i64, value: &str) -> anyhow::Result<Option<MemoryEntry>> {
+        let value = content(value)?;
+        let mut entries = self.entries.lock().unwrap();
+        let Some(existing_scope) = entries.items.get(&id).map(|e| e.scope.clone()) else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            !entries
+                .items
+                .values()
+                .any(|e| e.id != id && e.scope == existing_scope && e.content == value),
+            "an identical memory already exists in this scope"
+        );
+        let entry = entries.items.get_mut(&id).unwrap();
+        entry.content = value.into();
+        entry.updated_at = now_millis();
+        Ok(Some(entry.clone()))
+    }
+
+    fn set_pinned(&self, id: i64, pinned: bool) -> anyhow::Result<Option<MemoryEntry>> {
+        let mut entries = self.entries.lock().unwrap();
+        let Some(entry) = entries.items.get_mut(&id) else {
+            return Ok(None);
+        };
+        entry.pinned = pinned;
+        entry.updated_at = now_millis();
+        Ok(Some(entry.clone()))
+    }
+
+    fn set_enabled(&self, id: i64, enabled: bool) -> anyhow::Result<Option<MemoryEntry>> {
+        let mut entries = self.entries.lock().unwrap();
+        let Some(entry) = entries.items.get_mut(&id) else {
+            return Ok(None);
+        };
+        entry.enabled = enabled;
+        entry.updated_at = now_millis();
+        Ok(Some(entry.clone()))
+    }
+
+    fn move_scope(&self, id: i64, target: &MemoryScope) -> anyhow::Result<Option<MemoryEntry>> {
+        let mut entries = self.entries.lock().unwrap();
+        let Some(existing_content) = entries.items.get(&id).map(|e| e.content.clone()) else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            !entries
+                .items
+                .values()
+                .any(|e| e.id != id && &e.scope == target && e.content == existing_content),
+            "an identical memory already exists in the target scope"
+        );
+        let entry = entries.items.get_mut(&id).unwrap();
+        entry.scope = target.clone();
+        entry.updated_at = now_millis();
+        Ok(Some(entry.clone()))
+    }
+
+    fn delete_by_id(&self, id: i64) -> anyhow::Result<bool> {
+        Ok(self.entries.lock().unwrap().items.remove(&id).is_some())
+    }
 }
 
 pub struct SqliteMemoryRepository {
     connection: Mutex<rusqlite::Connection>,
+}
+
+fn scope_from_columns(kind: &str, key: String) -> MemoryScope {
+    if kind == "global" {
+        MemoryScope::Global
+    } else {
+        MemoryScope::Repo(key)
+    }
+}
+
+fn row_to_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryEntry> {
+    let id: i64 = row.get(0)?;
+    let kind: String = row.get(1)?;
+    let key: String = row.get(2)?;
+    let content: String = row.get(3)?;
+    let pinned: i64 = row.get(4)?;
+    let enabled: i64 = row.get(5)?;
+    let created_at: i64 = row.get(6)?;
+    let updated_at: i64 = row.get(7)?;
+    Ok(MemoryEntry {
+        id,
+        scope: scope_from_columns(&kind, key),
+        content,
+        pinned: pinned != 0,
+        enabled: enabled != 0,
+        created_at,
+        updated_at,
+    })
 }
 
 impl SqliteMemoryRepository {
@@ -199,9 +343,43 @@ impl SqliteMemoryRepository {
                 scope TEXT NOT NULL,
                 scope_key TEXT NOT NULL,
                 content TEXT NOT NULL,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(scope, scope_key, content)
             );",
         )?;
+        // Idempotent column migration for existing databases created before v2 columns.
+        let existing_cols: std::collections::HashSet<String> = {
+            let mut stmt = connection.prepare("PRAGMA table_info(memories)")?;
+            let names = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()?;
+            names.into_iter().collect()
+        };
+        for (col, ddl) in [
+            (
+                "pinned",
+                "ALTER TABLE memories ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "enabled",
+                "ALTER TABLE memories ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1",
+            ),
+            (
+                "created_at",
+                "ALTER TABLE memories ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "updated_at",
+                "ALTER TABLE memories ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0",
+            ),
+        ] {
+            if !existing_cols.contains(col) {
+                connection.execute(ddl, [])?;
+            }
+        }
         Ok(Self {
             connection: Mutex::new(connection),
         })
@@ -212,25 +390,24 @@ impl MemoryRepository for SqliteMemoryRepository {
     fn remember(&self, scope: &MemoryScope, value: &str) -> anyhow::Result<MemoryEntry> {
         let value = content(value)?;
         let (kind, key) = scope.key();
+        let now = now_millis();
         let mut connection = self.connection.lock().unwrap();
         let transaction =
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         transaction.execute(
-            "INSERT INTO memories (scope, scope_key, content) VALUES (?1, ?2, ?3)
+            "INSERT INTO memories (scope, scope_key, content, pinned, enabled, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 0, 1, ?4, ?4)
              ON CONFLICT(scope, scope_key, content) DO NOTHING",
-            params![kind, key, value],
+            params![kind, key, value, now],
         )?;
-        let id = transaction.query_row(
-            "SELECT id FROM memories WHERE scope = ?1 AND scope_key = ?2 AND content = ?3",
+        let entry = transaction.query_row(
+            "SELECT id, scope, scope_key, content, pinned, enabled, created_at, updated_at
+             FROM memories WHERE scope = ?1 AND scope_key = ?2 AND content = ?3",
             params![kind, key, value],
-            |row| row.get(0),
+            row_to_entry,
         )?;
         transaction.commit()?;
-        Ok(MemoryEntry {
-            id,
-            scope: scope.clone(),
-            content: value.into(),
-        })
+        Ok(entry)
     }
 
     fn list(&self, scope: &MemoryScope) -> anyhow::Result<Vec<MemoryEntry>> {
@@ -246,7 +423,9 @@ impl MemoryRepository for SqliteMemoryRepository {
         let (kind, key) = scope.key();
         let connection = self.connection.lock().unwrap();
         let mut statement = connection.prepare(
-            "SELECT id, content FROM memories WHERE scope = ?1 AND scope_key = ?2 ORDER BY id DESC LIMIT ?3 OFFSET ?4",
+            "SELECT id, scope, scope_key, content, pinned, enabled, created_at, updated_at
+             FROM memories WHERE scope = ?1 AND scope_key = ?2
+             ORDER BY pinned DESC, id DESC LIMIT ?3 OFFSET ?4",
         )?;
         let rows = statement.query_map(
             params![
@@ -255,13 +434,7 @@ impl MemoryRepository for SqliteMemoryRepository {
                 i64::try_from(limit).unwrap_or(i64::MAX),
                 i64::try_from(offset).unwrap_or(i64::MAX)
             ],
-            |row| {
-                Ok(MemoryEntry {
-                    id: row.get(0)?,
-                    scope: scope.clone(),
-                    content: row.get(1)?,
-                })
-            },
+            row_to_entry,
         )?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
@@ -274,6 +447,161 @@ impl MemoryRepository for SqliteMemoryRepository {
             params![id, kind, key],
         )? != 0)
     }
+
+    fn list_all(&self) -> anyhow::Result<Vec<MemoryEntry>> {
+        let connection = self.connection.lock().unwrap();
+        let mut statement = connection.prepare(
+            "SELECT id, scope, scope_key, content, pinned, enabled, created_at, updated_at
+             FROM memories ORDER BY pinned DESC, id DESC",
+        )?;
+        let rows = statement.query_map([], row_to_entry)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    fn update(&self, id: i64, value: &str) -> anyhow::Result<Option<MemoryEntry>> {
+        let value = content(value)?;
+        let now = now_millis();
+        let mut connection = self.connection.lock().unwrap();
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let updated = tx
+            .execute(
+                "UPDATE memories SET content = ?1, updated_at = ?2 WHERE id = ?3",
+                params![value, now, id],
+            )
+            .map_err(|err| {
+                if let rusqlite::Error::SqliteFailure(code, _) = &err {
+                    if code.code == rusqlite::ErrorCode::ConstraintViolation {
+                        return anyhow::anyhow!("an identical memory already exists in this scope");
+                    }
+                }
+                anyhow::Error::from(err)
+            })?;
+        if updated == 0 {
+            return Ok(None);
+        }
+        let entry = tx.query_row(
+            "SELECT id, scope, scope_key, content, pinned, enabled, created_at, updated_at
+             FROM memories WHERE id = ?1",
+            params![id],
+            row_to_entry,
+        )?;
+        tx.commit()?;
+        Ok(Some(entry))
+    }
+
+    fn set_pinned(&self, id: i64, pinned: bool) -> anyhow::Result<Option<MemoryEntry>> {
+        let now = now_millis();
+        let mut connection = self.connection.lock().unwrap();
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
+            "UPDATE memories SET pinned = ?1, updated_at = ?2 WHERE id = ?3",
+            params![i64::from(pinned), now, id],
+        )?;
+        if updated == 0 {
+            return Ok(None);
+        }
+        let entry = tx.query_row(
+            "SELECT id, scope, scope_key, content, pinned, enabled, created_at, updated_at
+             FROM memories WHERE id = ?1",
+            params![id],
+            row_to_entry,
+        )?;
+        tx.commit()?;
+        Ok(Some(entry))
+    }
+
+    fn set_enabled(&self, id: i64, enabled: bool) -> anyhow::Result<Option<MemoryEntry>> {
+        let now = now_millis();
+        let mut connection = self.connection.lock().unwrap();
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
+            "UPDATE memories SET enabled = ?1, updated_at = ?2 WHERE id = ?3",
+            params![i64::from(enabled), now, id],
+        )?;
+        if updated == 0 {
+            return Ok(None);
+        }
+        let entry = tx.query_row(
+            "SELECT id, scope, scope_key, content, pinned, enabled, created_at, updated_at
+             FROM memories WHERE id = ?1",
+            params![id],
+            row_to_entry,
+        )?;
+        tx.commit()?;
+        Ok(Some(entry))
+    }
+
+    fn move_scope(&self, id: i64, target: &MemoryScope) -> anyhow::Result<Option<MemoryEntry>> {
+        let (kind, key) = target.key();
+        let now = now_millis();
+        let mut connection = self.connection.lock().unwrap();
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let updated = tx
+            .execute(
+                "UPDATE memories SET scope = ?1, scope_key = ?2, updated_at = ?3 WHERE id = ?4",
+                params![kind, key, now, id],
+            )
+            .map_err(|err| {
+                if let rusqlite::Error::SqliteFailure(code, _) = &err {
+                    if code.code == rusqlite::ErrorCode::ConstraintViolation {
+                        return anyhow::anyhow!(
+                            "an identical memory already exists in the target scope"
+                        );
+                    }
+                }
+                anyhow::Error::from(err)
+            })?;
+        if updated == 0 {
+            return Ok(None);
+        }
+        let entry = tx.query_row(
+            "SELECT id, scope, scope_key, content, pinned, enabled, created_at, updated_at
+             FROM memories WHERE id = ?1",
+            params![id],
+            row_to_entry,
+        )?;
+        tx.commit()?;
+        Ok(Some(entry))
+    }
+
+    fn delete_by_id(&self, id: i64) -> anyhow::Result<bool> {
+        let connection = self.connection.lock().unwrap();
+        Ok(connection.execute("DELETE FROM memories WHERE id = ?1", params![id])? != 0)
+    }
+}
+
+/// Format a single memory line exactly as injected into the system prompt.
+pub fn format_prompt_memory_line(entry: &MemoryEntry) -> String {
+    let scope = match entry.scope {
+        MemoryScope::Global => "global",
+        MemoryScope::Repo(_) => "repo",
+    };
+    format!("- [{}; id {}] {}\n", scope, entry.id, entry.content)
+}
+
+/// Select the enabled memories that fit within `CONTEXT_CHARS` in prompt priority order:
+/// pinned repo -> pinned global -> unpinned repo -> unpinned global (newest first within each tier).
+pub fn select_prompt_memories(
+    repo: &[MemoryEntry],
+    global: &[MemoryEntry],
+) -> (Vec<MemoryEntry>, usize) {
+    let ordered = repo
+        .iter()
+        .filter(|e| e.enabled && e.pinned)
+        .chain(global.iter().filter(|e| e.enabled && e.pinned))
+        .chain(repo.iter().filter(|e| e.enabled && !e.pinned))
+        .chain(global.iter().filter(|e| e.enabled && !e.pinned));
+    let mut selected = Vec::new();
+    let mut used = 0usize;
+    for entry in ordered {
+        let length = format_prompt_memory_line(entry).chars().count();
+        if used + length > CONTEXT_CHARS {
+            break;
+        }
+        selected.push(entry.clone());
+        used += length;
+    }
+    (selected, used)
 }
 
 pub async fn with_memory_context(
@@ -284,31 +612,21 @@ pub async fn with_memory_context(
     let Some(repository) = repository else {
         return Ok(base);
     };
-    let memories = tokio::task::spawn_blocking(move || {
+    let (repo_entries, global_entries) = tokio::task::spawn_blocking(move || {
         let repo = MemoryScope::repo(Path::new(&directory))?;
-        let mut entries = repository.list(&repo)?;
-        entries.extend(repository.list(&MemoryScope::Global)?);
-        Ok::<_, anyhow::Error>(entries)
+        let repo_entries = repository.list(&repo)?;
+        let global_entries = repository.list(&MemoryScope::Global)?;
+        Ok::<_, anyhow::Error>((repo_entries, global_entries))
     })
     .await
     .context("memory context task failed")??;
-    if memories.is_empty() {
+    let (selected, _) = select_prompt_memories(&repo_entries, &global_entries);
+    if selected.is_empty() {
         return Ok(base);
     }
     let mut facts = String::new();
-    let mut remaining = CONTEXT_CHARS;
-    for entry in memories {
-        let scope = match entry.scope {
-            MemoryScope::Global => "global",
-            MemoryScope::Repo(_) => "repo",
-        };
-        let line = format!("- [{}; id {}] {}\n", scope, entry.id, entry.content);
-        let length = line.chars().count();
-        if length > remaining {
-            break;
-        }
-        facts.push_str(&line);
-        remaining -= length;
+    for entry in selected {
+        facts.push_str(&format_prompt_memory_line(&entry));
     }
     // Append learned memories after the static instruction block so prompt prefix
     // caches remain valid across memory updates and parallel subagents.
@@ -642,6 +960,88 @@ mod tests {
             assert_eq!(facts, expected);
             assert!(context.starts_with("base\n"));
             assert!(std::fs::read_dir(&dir.0).unwrap().next().is_none());
+        }
+
+        #[tokio::test]
+        async fn crud_pin_pause_move_and_legacy_sqlite_migration_work() {
+            let dir = TestDir::new();
+            let db_path = dir.join("legacy.db");
+            // Seed a legacy v1 table without pinned/enabled/created_at/updated_at columns.
+            {
+                let conn = rusqlite::Connection::open(&db_path).unwrap();
+                conn.execute_batch(
+                    "CREATE TABLE memories (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        scope TEXT NOT NULL,
+                        scope_key TEXT NOT NULL,
+                        content TEXT NOT NULL,
+                        UNIQUE(scope, scope_key, content)
+                    );
+                    INSERT INTO memories (scope, scope_key, content)
+                    VALUES ('global', '', 'legacy global fact');",
+                )
+                .unwrap();
+            }
+
+            let repo = Arc::new(SqliteMemoryRepository::open(&db_path).unwrap());
+            let scope = MemoryScope::repo(&dir.0).unwrap();
+            let all = repo.list_all().unwrap();
+            assert_eq!(all.len(), 1);
+            assert_eq!(all[0].content, "legacy global fact");
+            assert!(all[0].enabled);
+            assert!(!all[0].pinned);
+
+            let local = repo.remember(&scope, "local note").unwrap();
+            assert!(local.created_at > 0);
+            let updated = repo
+                .update(local.id, "refined local note")
+                .unwrap()
+                .unwrap();
+            assert_eq!(updated.content, "refined local note");
+
+            // Pinned global takes priority ahead of unpinned repo; disabled entries are excluded.
+            let pinned_global = repo.set_pinned(all[0].id, true).unwrap().unwrap();
+            assert!(pinned_global.pinned);
+            let context = with_memory_context(
+                "base".into(),
+                dir.0.to_string_lossy().into(),
+                Some(repo.clone()),
+            )
+            .await
+            .unwrap();
+            let lines: Vec<_> = context
+                .lines()
+                .filter(|line| line.starts_with("- ["))
+                .collect();
+            assert_eq!(
+                lines,
+                [
+                    format!("- [global; id {}] legacy global fact", pinned_global.id),
+                    format!("- [repo; id {}] refined local note", local.id),
+                ]
+            );
+
+            // Pause removes entry from prompt without deleting it.
+            repo.set_enabled(local.id, false).unwrap();
+            let context2 = with_memory_context(
+                "base".into(),
+                dir.0.to_string_lossy().into(),
+                Some(repo.clone()),
+            )
+            .await
+            .unwrap();
+            assert!(!context2.contains("refined local note"));
+            assert!(context2.contains("legacy global fact"));
+
+            // Move scope from repo -> global and delete by id.
+            let moved = repo
+                .move_scope(local.id, &MemoryScope::Global)
+                .unwrap()
+                .unwrap();
+            assert_eq!(moved.scope, MemoryScope::Global);
+            assert!(repo.delete_by_id(local.id).unwrap());
+            assert!(!repo.delete_by_id(local.id).unwrap());
+            assert_eq!(repo.list_all().unwrap().len(), 1);
         }
     }
 }

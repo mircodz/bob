@@ -52,6 +52,13 @@ enum Input {
         usize,
         oneshot::Sender<anyhow::Result<View>>,
     ),
+    TranscriptAround(
+        Option<ThreadId>,
+        i64,
+        usize,
+        usize,
+        oneshot::Sender<anyhow::Result<View>>,
+    ),
     Artifact(
         ArtifactId,
         usize,
@@ -164,6 +171,16 @@ impl Reader {
                     Input::TranscriptAfter(thread, after, limit, reply) => {
                         if reply.is_closed() { continue; }
                         let _ = reply.send(store.transcript_after(thread, after, limit, current_error()));
+                    }
+                    Input::TranscriptAround(thread, around, before_limit, after_limit, reply) => {
+                        if reply.is_closed() { continue; }
+                        let _ = reply.send(store.transcript_around(
+                            thread,
+                            around,
+                            before_limit,
+                            after_limit,
+                            current_error(),
+                        ));
                     }
                     Input::Artifact(id, offset, limit, reply) => {
                         if reply.is_closed() { continue; }
@@ -356,6 +373,26 @@ impl Reader {
         let (tx, rx) = oneshot::channel();
         self.tx
             .send(Input::TranscriptAfter(thread, after, limit, tx))
+            .await?;
+        rx.await?
+    }
+
+    pub(crate) async fn transcript_around(
+        &self,
+        thread: Option<ThreadId>,
+        around: i64,
+        before_limit: usize,
+        after_limit: usize,
+    ) -> anyhow::Result<View> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(Input::TranscriptAround(
+                thread,
+                around,
+                before_limit,
+                after_limit,
+                tx,
+            ))
             .await?;
         rx.await?
     }

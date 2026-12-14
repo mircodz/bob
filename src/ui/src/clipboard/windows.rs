@@ -1,15 +1,25 @@
-use super::{unicode_text, CopyOutcome};
-use std::{io, ptr, time::Duration};
+use super::{
+    detect_image_magic, encode_dib_to_png, filename_for_media_type, parse_dropfiles,
+    read_image_file, unicode_text, ClipboardContent, ClipboardImage, CopyOutcome, MAX_IMAGES,
+    MAX_IMAGE_BYTES,
+};
+use std::{io, path::Path, ptr, time::Duration};
 use windows_sys::Win32::{
     Foundation::{GetLastError, GlobalFree, SetLastError, HGLOBAL, HWND},
     System::{
-        DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
-        Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
+        DataExchange::{
+            CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable,
+            OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+        },
+        Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE},
     },
     UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE},
 };
 
+const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
+const CF_HDROP: u32 = 15;
+const CF_DIBV5: u32 = 17;
 const OPEN_ATTEMPTS: usize = 6;
 
 struct Owner(HWND);
@@ -149,6 +159,131 @@ pub(super) fn copy(text: &str) -> io::Result<CopyOutcome> {
     Ok(CopyOutcome::NativeCopied)
 }
 
+fn read_format_bytes(format: u32) -> Option<Vec<u8>> {
+    if unsafe { IsClipboardFormatAvailable(format) } == 0 {
+        return None;
+    }
+    let handle = unsafe { GetClipboardData(format) };
+    if handle.is_null() {
+        return None;
+    }
+    let size = unsafe { GlobalSize(handle) };
+    if size == 0 {
+        return None;
+    }
+    let ptr = unsafe { GlobalLock(handle) }.cast::<u8>();
+    if ptr.is_null() {
+        return None;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr, size) };
+    let out = slice.to_vec();
+    unsafe {
+        GlobalUnlock(handle);
+    }
+    Some(out)
+}
+
+fn registered_format(name: &str) -> Option<u32> {
+    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    let id = unsafe { RegisterClipboardFormatW(wide.as_ptr()) };
+    (id != 0).then_some(id)
+}
+
+pub(super) fn read() -> io::Result<ClipboardContent> {
+    let owner = Owner::new()?;
+    retry_open(
+        || {
+            if unsafe { OpenClipboard(owner.0) } == 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        },
+        || std::thread::sleep(Duration::from_millis(10)),
+    )?;
+    let mut opened = Open(true);
+
+    // 1. Copied files in Explorer (CF_HDROP) -> load any valid image files.
+    if let Some(raw) = read_format_bytes(CF_HDROP) {
+        let paths = parse_dropfiles(&raw);
+        let mut images = Vec::new();
+        for p in paths {
+            if images.len() >= MAX_IMAGES {
+                break;
+            }
+            if let Ok(img) = read_image_file(Path::new(&p)) {
+                images.push(img);
+            }
+        }
+        if !images.is_empty() {
+            let _ = opened.close();
+            return Ok(ClipboardContent::Images(images));
+        }
+    }
+
+    // 2. Registered encoded image formats (Snipping Tool, browsers, Slack, Figma).
+    for name in [
+        "PNG",
+        "image/png",
+        "JFIF",
+        "image/jpeg",
+        "image/webp",
+        "image/gif",
+    ] {
+        if let Some(fmt) = registered_format(name) {
+            if let Some(bytes) = read_format_bytes(fmt) {
+                if bytes.len() > MAX_IMAGE_BYTES {
+                    let _ = opened.close();
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Clipboard image exceeds 10 MiB limit.",
+                    ));
+                }
+                if let Some(media_type) = detect_image_magic(&bytes) {
+                    let _ = opened.close();
+                    return Ok(ClipboardContent::Images(vec![ClipboardImage {
+                        media_type: media_type.to_owned(),
+                        filename: filename_for_media_type(media_type).to_owned(),
+                        bytes,
+                    }]));
+                }
+            }
+        }
+    }
+
+    // 3. Raw Windows bitmap (CF_DIBV5 / CF_DIB) -> encode to PNG.
+    for fmt in [CF_DIBV5, CF_DIB] {
+        if let Some(dib) = read_format_bytes(fmt) {
+            if let Some(png) = encode_dib_to_png(&dib) {
+                let _ = opened.close();
+                return Ok(ClipboardContent::Images(vec![ClipboardImage {
+                    media_type: "image/png".to_owned(),
+                    filename: "clipboard.png".to_owned(),
+                    bytes: png,
+                }]));
+            }
+        }
+    }
+
+    // 4. Plain Unicode text (CF_UNICODETEXT).
+    if let Some(raw) = read_format_bytes(CF_UNICODETEXT) {
+        let units: Vec<u16> = raw
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let len = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+        let text = String::from_utf16_lossy(&units[..len]);
+        let _ = opened.close();
+        if !text.is_empty() {
+            return Ok(ClipboardContent::Text(text));
+        }
+        return Ok(ClipboardContent::Empty);
+    }
+
+    opened.close()?;
+    Ok(ClipboardContent::Empty)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,7 +325,6 @@ mod tests {
             Ok("1"),
             "run only on an isolated acceptance desktop, never a developer clipboard"
         );
-        use windows_sys::Win32::System::{DataExchange::GetClipboardData, Memory::GlobalSize};
         for text in ["", "native é 界 🦀\r\nclipboard"] {
             assert_eq!(copy(text).unwrap(), CopyOutcome::NativeCopied);
             assert!(copy("invalid\0text").is_err());

@@ -1,13 +1,18 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWebview, type DragDropEvent } from "@tauri-apps/api/webview";
 import type {
   ApprovalOptions,
   AttachmentData,
   BootstrapDto,
+  ClipboardImageDto,
+  ClipboardReadDto,
+  ContentSearchPage,
   Diagnosis,
   GitStatusDto,
   ImageAttachmentInput,
   LiveSnapshotDto,
+  MemorySnapshotDto,
   MetadataSnapshot,
   OpenedSessionDto,
   PermissionGrant,
@@ -19,6 +24,7 @@ import type {
   SessionSnapshot,
   SessionStatusEventDto,
   Stats,
+  ThreadTurn,
   View,
   VoiceEventDto,
   VoiceInstallProgressDto,
@@ -40,6 +46,28 @@ export const api = {
       before: params?.before ?? null,
       limit: params?.limit ?? null,
     }),
+
+  searchContent: (params: {
+    query: string;
+    workspace?: string | null;
+    sessionId?: string | null;
+    threadId?: string | null;
+    beforeSequence?: number | null;
+    limit?: number;
+  }) =>
+    invoke<ContentSearchPage>("search_content", {
+      query: params.query,
+      workspace: params.workspace ?? null,
+      sessionId: params.sessionId ?? null,
+      threadId: params.threadId ?? null,
+      beforeSequence: params.beforeSequence ?? null,
+      limit: params.limit ?? null,
+    }),
+
+  readClipboard: () => invoke<ClipboardReadDto>("read_clipboard"),
+
+  readImageFiles: (paths: string[]) =>
+    invoke<ClipboardImageDto[]>("read_image_files", { paths }),
 
   previewSession: (sessionId: string) =>
     invoke<PreviewSessionDto>("preview_session", { sessionId }),
@@ -64,12 +92,15 @@ export const api = {
     threadId: string,
     before?: number | null,
     limit?: number,
-    sessionId?: string | null
+    sessionId?: string | null,
+    opts?: { after?: number | null; around?: number | null }
   ) =>
     invoke<View>("get_view", {
       sessionId: sessionId ?? null,
       threadId,
       before: before ?? null,
+      after: opts?.after ?? null,
+      around: opts?.around ?? null,
       limit: limit ?? null,
     }),
 
@@ -78,6 +109,9 @@ export const api = {
       sessionId: sessionId ?? null,
       threadId,
     }),
+
+  getThreadTurns: (threadId: string) =>
+    invoke<ThreadTurn[]>("get_thread_turns", { threadId }),
 
   getEntryText: (threadId: string, sequence: number) =>
     invoke<string>("get_entry_text", { threadId, sequence }),
@@ -218,6 +252,66 @@ export const api = {
   listWorkspaceFiles: (workspace: string, query: string) =>
     invoke<string[]>("list_workspace_files", { workspace, query }),
 
+  listMemories: (workspace?: string | null) =>
+    invoke<MemorySnapshotDto>("list_memories", { workspace: workspace ?? null }),
+
+  createMemory: (params: {
+    scope: "global" | "repo";
+    directory?: string | null;
+    content: string;
+    pinned?: boolean;
+    enabled?: boolean;
+    activeWorkspace?: string | null;
+  }) =>
+    invoke<MemorySnapshotDto>("create_memory", {
+      scope: params.scope,
+      directory: params.directory ?? null,
+      content: params.content,
+      pinned: params.pinned ?? null,
+      enabled: params.enabled ?? null,
+      activeWorkspace: params.activeWorkspace ?? null,
+    }),
+
+  updateMemory: (id: number, content: string, activeWorkspace?: string | null) =>
+    invoke<MemorySnapshotDto>("update_memory", {
+      id,
+      content,
+      activeWorkspace: activeWorkspace ?? null,
+    }),
+
+  setMemoryPinned: (id: number, pinned: boolean, activeWorkspace?: string | null) =>
+    invoke<MemorySnapshotDto>("set_memory_pinned", {
+      id,
+      pinned,
+      activeWorkspace: activeWorkspace ?? null,
+    }),
+
+  setMemoryEnabled: (id: number, enabled: boolean, activeWorkspace?: string | null) =>
+    invoke<MemorySnapshotDto>("set_memory_enabled", {
+      id,
+      enabled,
+      activeWorkspace: activeWorkspace ?? null,
+    }),
+
+  moveMemoryScope: (
+    id: number,
+    scope: "global" | "repo",
+    directory?: string | null,
+    activeWorkspace?: string | null
+  ) =>
+    invoke<MemorySnapshotDto>("move_memory_scope", {
+      id,
+      scope,
+      directory: directory ?? null,
+      activeWorkspace: activeWorkspace ?? null,
+    }),
+
+  deleteMemory: (id: number, activeWorkspace?: string | null) =>
+    invoke<MemorySnapshotDto>("delete_memory", {
+      id,
+      activeWorkspace: activeWorkspace ?? null,
+    }),
+
   pickFolder: () => invoke<string | null>("pick_folder"),
 
   voiceStatus: (workspace?: string | null) =>
@@ -265,4 +359,7 @@ export const api = {
     listen<VoiceInstallProgressDto>("bob:voice-install-progress", (event) =>
       handler(event.payload)
     ),
+
+  onDragDrop: (handler: (event: DragDropEvent) => void): Promise<UnlistenFn> =>
+    getCurrentWebview().onDragDropEvent((event) => handler(event.payload)),
 };

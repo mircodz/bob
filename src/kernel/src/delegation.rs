@@ -95,8 +95,8 @@ pub(crate) fn launch(
         "child prompt must contain 1..262144 bytes"
     );
     ensure!(
-        !child.name.trim().is_empty() && child.name.len() <= 160,
-        "child name must contain 1..160 bytes"
+        !child.name.trim().is_empty() && child.name.chars().count() <= MAX_NAME_CHARS,
+        "child name must contain 1..{MAX_NAME_CHARS} characters"
     );
     let mut profile = base.clone();
     if let Some(model) = child.model {
@@ -429,6 +429,10 @@ pub(crate) fn launch_group(
             matches!(subtype, "general-purpose" | "reviewer"),
             "unknown subagent_type {subtype}"
         );
+        let raw_description = task["description"]
+            .as_str()
+            .context("description required")?;
+        let label = normalize_description(raw_description);
         launch(
             tx,
             operation,
@@ -437,9 +441,7 @@ pub(crate) fn launch_group(
             profile,
             models,
             Child {
-                name: task["description"]
-                    .as_str()
-                    .context("description required")?,
+                name: &label,
                 prompt: task["prompt"].as_str().context("prompt required")?,
                 role: if name == "explore" { "explore" } else { "task" },
                 subagent_type: Some(subtype),
@@ -559,17 +561,43 @@ pub(crate) fn advance_groups(tx: &Transaction<'_>, session: &SessionId) -> anyho
     }
     Ok(())
 }
-/// The longest agent title the launch tools accept, in characters. Titles are
-/// the agents sidebar labels, so they must fit its rows without truncation.
+/// Default display cap for generated workflow step labels in the agents sidebar.
 pub(crate) const TITLE_CHARS: usize = 40;
+/// Maximum stored agent name length, in characters (matches `coordination::resolve`).
+pub(crate) const MAX_NAME_CHARS: usize = 160;
+/// Lenient schema cap for `task` / `explore` descriptions so valid calls are not rejected.
+pub(crate) const MAX_DESCRIPTION_CHARS: usize = 512;
+
+fn normalize_description(raw: &str) -> String {
+    let clean = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.chars().count() <= MAX_NAME_CHARS {
+        return clean;
+    }
+    let keep = MAX_NAME_CHARS.saturating_sub(1);
+    let prefix: String = clean.chars().take(keep).collect();
+    let trimmed = prefix
+        .rsplit_once(' ')
+        .filter(|(head, _)| head.chars().count() >= keep / 2)
+        .map(|(head, _)| head)
+        .unwrap_or(&prefix)
+        .trim_end();
+    format!("{trimmed}…")
+}
 
 pub(crate) fn tools() -> Vec<ToolDescriptor> {
     let text = json!({"type":"string","minLength":1,"maxLength":16000});
-    let title = |purpose: &str| json!({"type":"string","minLength":1,"maxLength":TITLE_CHARS,"description":format!("A 3-5 word title shown in the agents sidebar, like \"Trace auth flow\" or \"Review parser tests\". {purpose}")});
-    let task = json!({"type":"object","properties":{"description":title("The instructions go in prompt."),"prompt":text,"subagent_type":{"type":"string","enum":["general-purpose","reviewer"]},"model":{"type":"string"}},"required":["description","prompt"],"additionalProperties":false});
+    let title = |max_len: usize, purpose: &str| {
+        json!({
+            "type": "string",
+            "minLength": 1,
+            "maxLength": max_len,
+            "description": format!("A short 3-5 word title shown in the agents sidebar, like \"Trace auth flow\" or \"Review parser tests\". {purpose}")
+        })
+    };
+    let task = json!({"type":"object","properties":{"description":title(MAX_DESCRIPTION_CHARS, "The instructions go in prompt."),"prompt":text,"subagent_type":{"type":"string","enum":["general-purpose","reviewer"]},"model":{"type":"string"}},"required":["description","prompt"],"additionalProperties":false});
     [
         ("task","Run independent tasks with atomic admission, no delegation, and all sibling outcomes retained.",json!({"tasks":{"type":"array","minItems":1,"maxItems":32,"items":task},"background":{"type":"boolean"},"read_only":{"type":"boolean"},"model":{"type":"string"}}),vec!["tasks"]),
-        ("explore","Investigate a self-contained repository question with same-model read-only tools; cannot execute shell, edit, or delegate.",json!({"query":text,"description":title("The question goes in query.")}),vec!["query","description"]),
-        ("spawn_agent","Launch a named collaborator in the background. It receives a fresh task context. Its report arrives automatically when it finishes; read_agent reads it or waits for it, send_message steers it or resumes it after it stops, and stop_agent stops it.",json!({"name":title("It also addresses the agent in send_message, read_agent and stop_agent; the instructions go in task."),"task":text,"subagent_type":{"type":"string","enum":["general-purpose","reviewer"]},"model":{"type":"string"},"read_only":{"type":"boolean"}}),vec!["name","task"]),
+        ("explore","Investigate a self-contained repository question with same-model read-only tools; cannot execute shell, edit, or delegate.",json!({"query":text,"description":title(MAX_DESCRIPTION_CHARS, "The question goes in query.")}),vec!["query","description"]),
+        ("spawn_agent","Launch a named collaborator in the background. It receives a fresh task context. Its report arrives automatically when it finishes; read_agent reads it or waits for it, send_message steers it or resumes it after it stops, and stop_agent stops it.",json!({"name":title(MAX_NAME_CHARS, "It also addresses the agent in send_message, read_agent and stop_agent; the instructions go in task."),"task":text,"subagent_type":{"type":"string","enum":["general-purpose","reviewer"]},"model":{"type":"string"},"read_only":{"type":"boolean"}}),vec!["name","task"]),
     ].into_iter().map(|(name,description,properties,required)|ToolDescriptor{spec:bob_types::ToolSpec{name:name.into(),description:description.into(),input_schema:json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})},effect:EffectClass::Read}).collect()
 }

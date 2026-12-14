@@ -404,6 +404,22 @@ fn waiting_notices_stay_out_of_the_transcript_even_when_latest() {
 }
 
 #[test]
+fn background_shell_handoff_notices_stay_out_of_transcript() {
+    let mut notice = entry(1, "", OperationState::Done, EntryKind::Notice);
+    notice.operation = None;
+    notice.tool = None;
+    notice.text = "Shell continues in background as job job-123; original timeout unchanged. Stop with /jobs stop job-123.".into();
+    let pane = pane(vec![notice]);
+    for root in [true, false] {
+        let shown = screen(&pane, root);
+        assert!(
+            !shown.contains("Shell continues in background"),
+            "root={root}: {shown}"
+        );
+    }
+}
+
+#[test]
 fn collapsed_thinking_only_before_reply_with_thinking_renders_once() {
     let mut prior = entry(1, "", OperationState::Done, EntryKind::Assistant);
     prior.operation = None;

@@ -60,12 +60,36 @@ export const AgentsSidebar: React.FC<AgentsSidebarProps> = ({
     active.sort((a, b) => {
       if (a.id === rootThreadId) return -1;
       if (b.id === rootThreadId) return 1;
-      const aWait = a.needs_approval || a.state === "held" ? 0 : 1;
-      const bWait = b.needs_approval || b.state === "held" ? 0 : 1;
-      return aWait - bWait;
+      const aUrgent =
+        a.needs_approval || a.state === "held" || a.state === "interrupted"
+          ? 0
+          : a.state === "failed"
+            ? 1
+            : 2;
+      const bUrgent =
+        b.needs_approval || b.state === "held" || b.state === "interrupted"
+          ? 0
+          : b.state === "failed"
+            ? 1
+            : 2;
+      return aUrgent - bUrgent;
     });
     return { activeGroup: active, doneGroup: done };
   }, [threads, rootThreadId]);
+
+  const { waitingCount, failedCount } = useMemo(() => {
+    let waiting = 0;
+    let failed = 0;
+    for (const t of threads) {
+      if (t.id === rootThreadId) continue;
+      if (t.needs_approval || t.state === "held" || t.state === "interrupted") {
+        waiting += 1;
+      } else if (t.state === "failed") {
+        failed += 1;
+      }
+    }
+    return { waitingCount: waiting, failedCount: failed };
+  }, [rootThreadId, threads]);
 
   const renderRow = (t: ThreadSummary, done: boolean) => {
     const isRoot = t.id === rootThreadId;
@@ -76,7 +100,11 @@ export const AgentsSidebar: React.FC<AgentsSidebarProps> = ({
     const selected = t.id === selectedThreadId;
     const canStop = mode === "live" && (t.state === "active" || t.state === "stopping");
     const canResume =
-      mode === "live" && (t.state === "interrupted" || t.state === "held");
+      mode === "live" &&
+      (t.state === "interrupted" ||
+        t.state === "held" ||
+        t.state === "failed" ||
+        t.state === "cancelled");
 
     return (
       <div
@@ -131,6 +159,16 @@ export const AgentsSidebar: React.FC<AgentsSidebarProps> = ({
         <div className="agents-head-title">
           <span>Agents</span>
           <span className="agents-count mono">{threads.length}</span>
+          {waitingCount > 0 && (
+            <span className="badge badge-warn mono" style={{ height: 18, fontSize: 10 }}>
+              {waitingCount} waiting
+            </span>
+          )}
+          {failedCount > 0 && (
+            <span className="badge badge-danger mono" style={{ height: 18, fontSize: 10 }}>
+              {failedCount} failed
+            </span>
+          )}
         </div>
         <button
           type="button"

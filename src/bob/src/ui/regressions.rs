@@ -2150,13 +2150,13 @@ fn full_command_reply_preserves_source_and_cannot_reopen_collapsed_output() {
 }
 
 #[test]
-fn failed_child_reports_stay_in_child_views_without_exposing_internal_ids() {
+fn failed_child_reports_surface_in_root_without_exposing_internal_ids() {
     let id = uuid::Uuid::new_v4();
     let mut app = app(vec![
         entry(
             1,
             EntryKind::Coordination,
-            &format!("Agent {id} failed: child failure evidence"),
+            &format!("Agent {id} failed: **child failure evidence**"),
         ),
         entry(
             2,
@@ -2165,9 +2165,16 @@ fn failed_child_reports_stay_in_child_views_without_exposing_internal_ids() {
         ),
     ]);
     let text = screen(&render(&mut app, 100, 20));
-    assert!(!text.contains("child failure evidence"));
-    assert!(!text.contains(&id.to_string()));
-    assert!(!text.contains("routine report"));
+    assert!(text.contains("child failure evidence"), "{text}");
+    assert!(!text.contains("**"), "body renders as markdown: {text}");
+    assert!(!text.contains(&id.to_string()), "{text}");
+    assert!(!text.contains("routine report"), "{text}");
+    let root_rows = render::transcript(app.pane().unwrap(), true, 100);
+    assert!(root_rows.iter().any(|row| row
+        .line
+        .spans
+        .iter()
+        .any(|span| span.style.fg == Some(Palette::ERROR()))));
     let rows = render::transcript(app.pane().unwrap(), false, 100);
     let failure = rows
         .iter()
@@ -2177,11 +2184,6 @@ fn failed_child_reports_stay_in_child_views_without_exposing_internal_ids() {
     assert!(rows
         .iter()
         .any(|row| row.line.to_string().contains("routine report")));
-    assert!(rows.iter().any(|row| row
-        .line
-        .spans
-        .iter()
-        .any(|span| span.style.fg == Some(Palette::ERROR()))));
 }
 
 #[test]

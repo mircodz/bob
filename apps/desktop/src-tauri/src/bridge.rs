@@ -1,16 +1,17 @@
 use crate::dto::{
-    BootstrapDto, GitFileDto, GitStatusDto, ImageAttachmentInput, LiveSnapshotDto,
-    OpenedSessionDto, PreviewSessionDto, ReadonlyTickDto, SessionListDto, SessionStatusEventDto,
-    VoiceStatusDto,
+    BootstrapDto, ClipboardImageDto, ClipboardReadDto, GitFileDto, GitStatusDto,
+    ImageAttachmentInput, LiveSnapshotDto, MemoryItemDto, MemorySnapshotDto, OpenedSessionDto,
+    PreviewSessionDto, ReadonlyTickDto, SessionListDto, SessionStatusEventDto, VoiceStatusDto,
 };
 #[cfg(any(target_os = "macos", windows))]
 use crate::dto::{VoiceEventDto, VoiceInstallProgressDto, VoiceModelDto};
 use anyhow::{anyhow, Context, Result};
 use bob::application::{self, Application, LaunchOptions, SessionSelection};
 use bob_kernel::{
-    ApprovalOptions, ArtifactId, AttachmentData, Command, CommandId, Diagnosis, ImageAttachment,
-    JobId, MetadataSnapshot, OperationId, PermissionGrant, PermissionMode, Receipt, SessionCatalog,
-    SessionId, SessionPage, SessionQuery, SessionSnapshot, Stats, ThreadId, ThreadState, View,
+    ApprovalOptions, ArtifactId, AttachmentData, Command, CommandId, ContentSearchPage,
+    ContentSearchQuery, Diagnosis, ImageAttachment, JobId, MetadataSnapshot, OperationId,
+    PermissionGrant, PermissionMode, Receipt, SessionCatalog, SessionId, SessionPage, SessionQuery,
+    SessionSnapshot, Stats, ThreadId, ThreadState, ThreadTurn, View,
 };
 use bob_types::ReasoningEffort;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -22,7 +23,7 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
-const PAGE_LIMIT: usize = 40;
+const PAGE_LIMIT: usize = 80;
 const MAX_FULL_TEXT_BYTES: usize = 512 * 1024;
 const FULL_TEXT_CHUNK: usize = 64 * 1024;
 
@@ -494,8 +495,6 @@ impl DesktopState {
 
                 let next_state = if let Some(err_text) = snap.error.clone() {
                     Some(("failed".to_string(), 0usize, Some(err_text)))
-                } else if has_active_attempt {
-                    Some(("working".to_string(), 0usize, None))
                 } else if last_checked_seq != Some(snap.sequence) {
                     last_checked_seq = Some(snap.sequence);
                     let (v, m) = tokio::join!(
@@ -507,32 +506,48 @@ impl DesktopState {
                         )
                     );
                     let (
-                        mut waiting_count,
-                        mut any_waiting,
+                        mut root_waiting,
+                        mut child_waiting,
                         mut any_working,
-                        mut any_failed,
+                        mut root_failed,
                         mut view_err,
-                    ) = (0usize, false, false, false, None);
+                    ) = (0usize, 0usize, has_active_attempt, false, None);
                     if let Ok(v) = v {
-                        waiting_count += v.decisions.len();
-                        any_waiting = v.threads.iter().any(|t| t.needs_approval);
-                        any_working = v.threads.iter().any(|t| {
+                        root_waiting += v.decisions.len();
+                        child_waiting = v
+                            .threads
+                            .iter()
+                            .filter(|t| t.id != watch_thread && t.needs_approval)
+                            .count();
+                        any_working |= v.threads.iter().any(|t| {
                             matches!(t.state, ThreadState::Active | ThreadState::Stopping)
                         });
-                        any_failed = v.threads.iter().any(|t| t.state == ThreadState::Failed);
+                        root_failed = v
+                            .threads
+                            .iter()
+                            .any(|t| t.id == watch_thread && t.state == ThreadState::Failed)
+                            || v.error.is_some();
                         view_err = v.error;
                     }
                     if let Ok(m) = m {
-                        waiting_count += m.controls.questions.len() + m.controls.plans.len();
+                        root_waiting += m.controls.questions.len() + m.controls.plans.len();
                     }
-                    if waiting_count > 0 || any_waiting {
-                        Some(("waiting".to_string(), waiting_count.max(1), None))
+                    let total_waiting = root_waiting + child_waiting;
+                    if total_waiting > 0 {
+                        Some(("waiting".to_string(), total_waiting, None))
                     } else if any_working {
                         Some(("working".to_string(), 0, None))
-                    } else if any_failed {
+                    } else if root_failed {
                         Some(("failed".to_string(), 0, view_err))
                     } else {
                         Some(("idle".to_string(), 0, None))
+                    }
+                } else if has_active_attempt {
+                    // Only report working if not already waiting on a pending child prompt.
+                    if last_status.as_ref().is_some_and(|s| s.0 == "waiting") {
+                        None
+                    } else {
+                        Some(("working".to_string(), 0usize, None))
                     }
                 } else {
                     None
@@ -679,16 +694,123 @@ impl DesktopState {
         }))
     }
 
+    pub async fn search_content(
+        &self,
+        query: String,
+        workspace: Option<String>,
+        session_id: Option<String>,
+        thread_id: Option<String>,
+        before_sequence: Option<i64>,
+        limit: Option<usize>,
+    ) -> Result<ContentSearchPage> {
+        let trimmed = query.trim().to_owned();
+        if trimmed.is_empty() {
+            return Ok(ContentSearchPage {
+                query: trimmed,
+                matches: Vec::new(),
+                next_before_sequence: None,
+                has_more: false,
+            });
+        }
+        let query = ContentSearchQuery {
+            query: trimmed,
+            workspace: workspace
+                .map(|w| w.trim().to_owned())
+                .filter(|w| !w.is_empty()),
+            session: session_id
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .map(SessionId),
+            thread: thread_id
+                .map(|t| t.trim().to_owned())
+                .filter(|t| !t.is_empty())
+                .map(ThreadId),
+            before_sequence,
+            limit: limit.unwrap_or(30).clamp(1, 100),
+        };
+        self.with_catalog(move |catalog| catalog.search_content(query))
+            .await
+    }
+
+    pub async fn read_clipboard(&self) -> Result<ClipboardReadDto> {
+        let content = tokio::task::spawn_blocking(bob::clipboard::read)
+            .await
+            .context("clipboard read task panicked")??;
+        Ok(match content {
+            bob::clipboard::ClipboardContent::Empty => ClipboardReadDto::Empty,
+            bob::clipboard::ClipboardContent::Text(text) => ClipboardReadDto::Text { text },
+            bob::clipboard::ClipboardContent::Images(images) => ClipboardReadDto::Images {
+                images: images
+                    .into_iter()
+                    .map(|img| ClipboardImageDto {
+                        bytes: img.bytes.len(),
+                        data_base64: bob::clipboard::base64_encode(&img.bytes),
+                        filename: img.filename,
+                        media_type: img.media_type,
+                    })
+                    .collect(),
+            },
+        })
+    }
+
+    pub async fn read_image_files(&self, paths: Vec<String>) -> Result<Vec<ClipboardImageDto>> {
+        let images = tokio::task::spawn_blocking(move || bob::clipboard::read_image_files(&paths))
+            .await
+            .context("image file read task panicked")??;
+        Ok(images
+            .into_iter()
+            .map(|img| ClipboardImageDto {
+                bytes: img.bytes.len(),
+                data_base64: bob::clipboard::base64_encode(&img.bytes),
+                filename: img.filename,
+                media_type: img.media_type,
+            })
+            .collect())
+    }
+
     pub async fn get_view(
         &self,
         session_id: Option<String>,
         thread_id: String,
         before: Option<i64>,
+        after: Option<i64>,
+        around: Option<i64>,
         limit: Option<usize>,
     ) -> Result<View> {
-        let limit = limit.unwrap_or(PAGE_LIMIT).clamp(1, 200);
+        let limit = limit.unwrap_or(PAGE_LIMIT).clamp(1, 100);
         let thread = ThreadId(thread_id);
         let handle = self.try_live_handle(session_id.as_deref()).await;
+        if let Some(target) = around {
+            let half = (limit / 2).clamp(10, 60);
+            if let Some(handle) = handle {
+                if let Ok(view) = handle
+                    .transcript_around(Some(thread.clone()), target, half, half)
+                    .await
+                {
+                    return Ok(view);
+                }
+            }
+            return self
+                .with_catalog(move |catalog| {
+                    catalog.transcript_around(Some(thread), target, half, half)
+                })
+                .await;
+        }
+        if let Some(after_seq) = after {
+            if let Some(handle) = handle {
+                if let Ok(view) = handle
+                    .transcript_after(Some(thread.clone()), after_seq, limit)
+                    .await
+                {
+                    return Ok(view);
+                }
+            }
+            return self
+                .with_catalog(move |catalog| {
+                    catalog.transcript_after(Some(thread), after_seq, limit)
+                })
+                .await;
+        }
         if let Some(handle) = handle {
             if let Ok(view) = handle.transcript(Some(thread.clone()), before, limit).await {
                 return Ok(view);
@@ -710,6 +832,12 @@ impl DesktopState {
             .metadata_snapshot(sid, ThreadId(thread_id), Vec::new())
             .await?;
         Ok(Some(snapshot))
+    }
+
+    pub async fn get_thread_turns(&self, thread_id: String) -> Result<Vec<ThreadTurn>> {
+        let thread = ThreadId(thread_id);
+        self.with_catalog(move |catalog| catalog.thread_turns(thread))
+            .await
     }
 
     pub async fn get_entry_text(&self, thread_id: String, sequence: i64) -> Result<String> {
@@ -1391,6 +1519,145 @@ impl DesktopState {
         Ok(rank_workspace_files(files, &query, 40))
     }
 
+    pub async fn list_memories(&self, workspace: Option<String>) -> Result<MemorySnapshotDto> {
+        let database = self.database.clone();
+        tokio::task::spawn_blocking(move || {
+            let repo = bob::storage::open_memories_store(&database)?;
+            build_memory_snapshot(&repo, workspace.as_deref())
+        })
+        .await
+        .context("list memories task failed")?
+    }
+
+    pub async fn create_memory(
+        &self,
+        scope: String,
+        directory: Option<String>,
+        content: String,
+        pinned: Option<bool>,
+        enabled: Option<bool>,
+        active_workspace: Option<String>,
+    ) -> Result<MemorySnapshotDto> {
+        let database = self.database.clone();
+        tokio::task::spawn_blocking(move || {
+            use bob_core::core::memory::MemoryRepository;
+            let repo = bob::storage::open_memories_store(&database)?;
+            let target = resolve_memory_scope(&scope, directory.as_deref())?;
+            let entry = repo.remember(&target, &content)?;
+            if let Some(p) = pinned {
+                if p != entry.pinned {
+                    repo.set_pinned(entry.id, p)?;
+                }
+            }
+            if let Some(e) = enabled {
+                if e != entry.enabled {
+                    repo.set_enabled(entry.id, e)?;
+                }
+            }
+            build_memory_snapshot(&repo, active_workspace.as_deref())
+        })
+        .await
+        .context("create memory task failed")?
+    }
+
+    pub async fn update_memory(
+        &self,
+        id: i64,
+        content: String,
+        active_workspace: Option<String>,
+    ) -> Result<MemorySnapshotDto> {
+        let database = self.database.clone();
+        tokio::task::spawn_blocking(move || {
+            use bob_core::core::memory::MemoryRepository;
+            let repo = bob::storage::open_memories_store(&database)?;
+            let updated = repo.update(id, &content)?;
+            if updated.is_none() {
+                anyhow::bail!("memory not found");
+            }
+            build_memory_snapshot(&repo, active_workspace.as_deref())
+        })
+        .await
+        .context("update memory task failed")?
+    }
+
+    pub async fn set_memory_pinned(
+        &self,
+        id: i64,
+        pinned: bool,
+        active_workspace: Option<String>,
+    ) -> Result<MemorySnapshotDto> {
+        let database = self.database.clone();
+        tokio::task::spawn_blocking(move || {
+            use bob_core::core::memory::MemoryRepository;
+            let repo = bob::storage::open_memories_store(&database)?;
+            let updated = repo.set_pinned(id, pinned)?;
+            if updated.is_none() {
+                anyhow::bail!("memory not found");
+            }
+            build_memory_snapshot(&repo, active_workspace.as_deref())
+        })
+        .await
+        .context("pin memory task failed")?
+    }
+
+    pub async fn set_memory_enabled(
+        &self,
+        id: i64,
+        enabled: bool,
+        active_workspace: Option<String>,
+    ) -> Result<MemorySnapshotDto> {
+        let database = self.database.clone();
+        tokio::task::spawn_blocking(move || {
+            use bob_core::core::memory::MemoryRepository;
+            let repo = bob::storage::open_memories_store(&database)?;
+            let updated = repo.set_enabled(id, enabled)?;
+            if updated.is_none() {
+                anyhow::bail!("memory not found");
+            }
+            build_memory_snapshot(&repo, active_workspace.as_deref())
+        })
+        .await
+        .context("toggle memory task failed")?
+    }
+
+    pub async fn move_memory_scope(
+        &self,
+        id: i64,
+        scope: String,
+        directory: Option<String>,
+        active_workspace: Option<String>,
+    ) -> Result<MemorySnapshotDto> {
+        let database = self.database.clone();
+        tokio::task::spawn_blocking(move || {
+            use bob_core::core::memory::MemoryRepository;
+            let repo = bob::storage::open_memories_store(&database)?;
+            let target = resolve_memory_scope(&scope, directory.as_deref())?;
+            let updated = repo.move_scope(id, &target)?;
+            if updated.is_none() {
+                anyhow::bail!("memory not found");
+            }
+            build_memory_snapshot(&repo, active_workspace.as_deref())
+        })
+        .await
+        .context("move memory scope task failed")?
+    }
+
+    pub async fn delete_memory(
+        &self,
+        id: i64,
+        active_workspace: Option<String>,
+    ) -> Result<MemorySnapshotDto> {
+        let database = self.database.clone();
+        tokio::task::spawn_blocking(move || {
+            use bob_core::core::memory::MemoryRepository;
+            let repo = bob::storage::open_memories_store(&database)?;
+            repo.delete_by_id(id)?;
+            build_memory_snapshot(&repo, active_workspace.as_deref())
+        })
+        .await
+        .context("delete memory task failed")?
+    }
+
     async fn try_live_handle(&self, session_id: Option<&str>) -> Option<bob_kernel::Handle> {
         let guard = self.sessions.lock().await;
         if let Some(sid) = session_id {
@@ -1782,6 +2049,96 @@ fn fuzzy_file_score(path: &str, query_lower: &str) -> Option<i32> {
     } else {
         None
     }
+}
+
+fn resolve_memory_scope(
+    scope: &str,
+    directory: Option<&str>,
+) -> Result<bob_core::core::memory::MemoryScope> {
+    use bob_core::core::memory::MemoryScope;
+    match scope {
+        "global" => Ok(MemoryScope::Global),
+        "repo" | "project" => {
+            let dir = directory
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("repo scope requires a workspace directory"))?;
+            let path = Path::new(dir);
+            if path.is_dir() {
+                MemoryScope::repo(path)
+            } else {
+                // Allow preserving/restoring memories for a historical directory key even if moved.
+                Ok(MemoryScope::Repo(dir.to_owned()))
+            }
+        }
+        other => anyhow::bail!("unknown memory scope: {other}"),
+    }
+}
+
+fn build_memory_snapshot(
+    repo: &bob_core::core::memory::SqliteMemoryRepository,
+    workspace: Option<&str>,
+) -> Result<MemorySnapshotDto> {
+    use bob_core::core::memory::{
+        select_prompt_memories, MemoryRepository, MemoryScope, CONTEXT_CHARS, MAX_MEMORY_CHARS,
+    };
+    let active_repo_scope = workspace
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|dir| {
+            let path = Path::new(dir);
+            if path.is_dir() {
+                MemoryScope::repo(path).ok()
+            } else {
+                Some(MemoryScope::Repo(dir.to_owned()))
+            }
+        });
+    let active_repo = match &active_repo_scope {
+        Some(MemoryScope::Repo(dir)) => Some(dir.clone()),
+        _ => None,
+    };
+
+    let all = repo.list_all()?;
+    let global_entries: Vec<_> = all
+        .iter()
+        .filter(|e| matches!(e.scope, MemoryScope::Global))
+        .cloned()
+        .collect();
+    let repo_entries: Vec<_> = match &active_repo_scope {
+        Some(scope) => all.iter().filter(|e| &e.scope == scope).cloned().collect(),
+        None => Vec::new(),
+    };
+    let (selected, context_used_chars) = select_prompt_memories(&repo_entries, &global_entries);
+    let active_ids: HashSet<i64> = selected.into_iter().map(|e| e.id).collect();
+
+    let entries = all
+        .into_iter()
+        .map(|entry| {
+            let (scope, directory) = match entry.scope {
+                MemoryScope::Global => ("global".to_owned(), None),
+                MemoryScope::Repo(dir) => ("repo".to_owned(), Some(dir)),
+            };
+            MemoryItemDto {
+                id: entry.id,
+                scope,
+                directory,
+                content: entry.content,
+                pinned: entry.pinned,
+                enabled: entry.enabled,
+                created_at: entry.created_at,
+                updated_at: entry.updated_at,
+                in_prompt: active_ids.contains(&entry.id),
+            }
+        })
+        .collect();
+
+    Ok(MemorySnapshotDto {
+        active_repo,
+        context_limit_chars: CONTEXT_CHARS,
+        context_used_chars,
+        max_entry_chars: MAX_MEMORY_CHARS,
+        entries,
+    })
 }
 
 #[cfg(test)]

@@ -1769,3 +1769,78 @@ fn queries_preserve_durable_records_and_the_existing_error_view() {
     assert_eq!(after, changes);
     assert_eq!(durable_records(&store), records);
 }
+
+#[test]
+fn thread_turns_lists_ordered_deduped_turns_and_skips_recalled() {
+    let (_dir, mut store, receipt, models) = fixture();
+    let long_prompt = format!("First   prompt\nwith   newlines {}", "a".repeat(160));
+    store
+        .command(
+            &Command::Submit {
+                id: CommandId::new(),
+                thread: receipt.thread.clone(),
+                text: long_prompt,
+            },
+            &models,
+        )
+        .unwrap();
+    let recalled_id = CommandId::new();
+    store
+        .command(
+            &Command::Submit {
+                id: recalled_id.clone(),
+                thread: receipt.thread.clone(),
+                text: "Never mind this recalled prompt".into(),
+            },
+            &models,
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE submissions SET state='recalled' WHERE id=?1",
+            [&recalled_id],
+        )
+        .unwrap();
+    let second_id = CommandId::new();
+    store
+        .command(
+            &Command::Submit {
+                id: second_id.clone(),
+                thread: receipt.thread.clone(),
+                text: "Second turn".into(),
+            },
+            &models,
+        )
+        .unwrap();
+    // Simulate a re-delivered entry for the same submission ID at a later seq
+    // and an image-only submission entry with empty text.
+    store
+        .db
+        .execute(
+            "INSERT INTO entries(thread,kind,text,submission) VALUES(?1,'submission','Second turn',?2)",
+            params![receipt.thread, second_id],
+        )
+        .unwrap();
+    let image_only_seq = store.db.last_insert_rowid() + 1;
+    store
+        .db
+        .execute(
+            "INSERT INTO entries(thread,kind,text) VALUES(?1,'submission','   ')",
+            [&receipt.thread],
+        )
+        .unwrap();
+
+    let turns = store.thread_turns(&receipt.thread).unwrap();
+    assert_eq!(turns.len(), 3);
+    assert_eq!(turns[0].index, 1);
+    assert!(turns[0].preview.starts_with("First prompt with newlines "));
+    assert!(turns[0].preview.ends_with('…'));
+    assert_eq!(turns[0].preview.chars().count(), 141);
+    assert_eq!(turns[1].index, 2);
+    assert_eq!(turns[1].preview, "Second turn");
+    assert_eq!(turns[1].sequence, image_only_seq - 1);
+    assert_eq!(turns[2].index, 3);
+    assert_eq!(turns[2].preview, "(image prompt)");
+    assert!(turns[2].sequence > turns[1].sequence);
+}

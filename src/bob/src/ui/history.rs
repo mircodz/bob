@@ -218,6 +218,7 @@ impl Pane {
         entries.retain(|entry| {
             let hidden = (root && !entry.visible_in_root())
                 || super::super::visibility::hidden_tool(entry)
+                || super::super::visibility::hidden_notice(entry)
                 || (entry.kind == bob_kernel::EntryKind::Assistant
                     && entry.text.trim().is_empty()
                     && entry.thinking.is_none()

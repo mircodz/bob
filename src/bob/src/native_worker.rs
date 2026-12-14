@@ -31,8 +31,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, watch};
 
+pub(crate) const COMMAND_LIMIT: usize = 1024 * 1024;
+const INLINE_COMMAND_LIMIT: usize = 64 * 1024;
 const STREAM_LIMIT: usize = 256 * 1024;
-const REQUEST_LIMIT: usize = 128 * 1024;
+const REQUEST_LIMIT: usize = 2 * 1024 * 1024;
 const WIRE_LIMIT: usize = 8 * 1024 * 1024;
 const PROGRESS_CHUNK_LIMIT: usize = 8192;
 const PROGRESS_FRAME_LIMIT: usize = 512;
@@ -68,7 +70,7 @@ impl ShellRequest {
         );
         ensure!(
             !self.command.is_empty()
-                && self.command.len() <= 16 * 1024
+                && self.command.len() <= COMMAND_LIMIT
                 && !self.command.contains('\0'),
             "invalid worker command"
         );
@@ -87,7 +89,6 @@ impl ShellRequest {
             "PowerShell 7" => ShellKind::Pwsh,
             _ => bail!("unknown shell dialect"),
         };
-        invocation_args(&self.executable, kind, &self.command)?;
         Ok(kind)
     }
 }
@@ -956,17 +957,33 @@ async fn run_owned(
         _ = std::future::ready(()) => {}
     }
     let mut command = executable.command()?;
-    let args = {
+    let (args, _temp_script) = {
         let program = Path::new(command.as_std().get_program());
-        if kind == ShellKind::Pwsh && can_prefix_pwsh_utf8(&request.command) {
-            let utf8_script = format!(
+        let script = if kind == ShellKind::Pwsh && can_prefix_pwsh_utf8(&request.command) {
+            format!(
                 "[Console]::OutputEncoding = $OutputEncoding = [Text.UTF8Encoding]::new($false)\n{}",
                 request.command
-            );
-            invocation_args(program, kind, &utf8_script)
-                .or_else(|_| invocation_args(program, kind, &request.command))?
+            )
         } else {
-            invocation_args(program, kind, &request.command)?
+            request.command.clone()
+        };
+        let inline = if script.len() <= INLINE_COMMAND_LIMIT {
+            invocation_args(program, kind, &script).ok().or_else(|| {
+                if script != request.command && request.command.len() <= INLINE_COMMAND_LIMIT {
+                    invocation_args(program, kind, &request.command).ok()
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        if let Some(args) = inline {
+            (args, None)
+        } else {
+            let temp = write_temp_script(kind, &script)?;
+            let args = temp_script_args(kind, &temp.path);
+            (args, Some(temp))
         }
     };
     command
@@ -1020,6 +1037,74 @@ async fn run_owned(
             "shell cleanup failed after startup: {error:#}; effects may be partial or unknown"
         ))
     }))
+}
+
+struct TempScript {
+    path: PathBuf,
+}
+
+impl Drop for TempScript {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn write_temp_script(kind: ShellKind, content: &str) -> Result<TempScript> {
+    use std::io::Write;
+    let ext = match kind {
+        ShellKind::Bash => "sh",
+        ShellKind::Pwsh => "ps1",
+    };
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let mut last_err = None;
+    for attempt in 0..32u32 {
+        let path = dir.join(format!("bob-cmd-{pid}-{}.{ext}", uuid::Uuid::new_v4()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(mut file) => {
+                let write_res = (|| -> std::io::Result<()> {
+                    if kind == ShellKind::Pwsh {
+                        file.write_all(&[0xEF, 0xBB, 0xBF])?;
+                    }
+                    file.write_all(content.as_bytes())?;
+                    file.flush()
+                })();
+                if let Err(err) = write_res {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(err).context("writing temporary shell script");
+                }
+                return Ok(TempScript { path });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempt < 31 => {
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err).context("creating temporary shell script"),
+        }
+    }
+    Err(last_err
+        .map(anyhow::Error::from)
+        .unwrap_or_else(|| anyhow::anyhow!("failed to allocate temporary shell script")))
+}
+
+fn temp_script_args(kind: ShellKind, path: &Path) -> Vec<std::ffi::OsString> {
+    use std::ffi::OsString;
+    match kind {
+        ShellKind::Bash => vec![OsString::from("--"), path.as_os_str().to_os_string()],
+        ShellKind::Pwsh => vec![
+            OsString::from("-NoLogo"),
+            OsString::from("-NoProfile"),
+            OsString::from("-NonInteractive"),
+            OsString::from("-File"),
+            path.as_os_str().to_os_string(),
+        ],
+    }
 }
 
 fn verified_pwsh_cache() -> &'static std::sync::Mutex<std::collections::HashSet<(PathBuf, String)>>
@@ -1773,6 +1858,29 @@ mod tests {
                     .into(),
                 pwsh_verified: false,
             }
+        }
+
+        #[tokio::test]
+        async fn large_shell_command_over_64k_runs_via_temp_script() {
+            let root = TestDir::new();
+            let mut request = request(&root.0);
+            request.timeout_seconds = Some(5.0);
+            let payload = "a".repeat(80 * 1024);
+            request.command =
+                format!("cat <<'BOB_BIG_EOF' > out.txt\n{payload}\nBOB_BIG_EOF\nwc -c < out.txt");
+            assert!(request.command.len() > INLINE_COMMAND_LIMIT);
+            let outcome = run_owned(request, std::future::pending(), None)
+                .await
+                .unwrap();
+            assert!(!outcome.is_error, "{}", outcome.text);
+            let written = std::fs::read_to_string(root.0.join("out.txt")).unwrap();
+            assert_eq!(written.len(), payload.len() + 1);
+            let value: serde_json::Value = serde_json::from_str(&outcome.text).unwrap();
+            assert_eq!(value["exit_code"], 0);
+            assert_eq!(
+                value["stdout"]["text"].as_str().unwrap().trim(),
+                (payload.len() + 1).to_string()
+            );
         }
 
         #[tokio::test]

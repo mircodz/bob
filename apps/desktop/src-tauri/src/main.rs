@@ -4,13 +4,13 @@ mod bridge;
 mod dto;
 
 use bob_kernel::{
-    ApprovalOptions, AttachmentData, Diagnosis, MetadataSnapshot, PermissionGrant, PermissionMode,
-    Receipt, Stats, View,
+    ApprovalOptions, AttachmentData, ContentSearchPage, Diagnosis, MetadataSnapshot,
+    PermissionGrant, PermissionMode, Receipt, Stats, ThreadTurn, View,
 };
 use bridge::DesktopState;
 use dto::{
-    BootstrapDto, GitStatusDto, ImageAttachmentInput, OpenedSessionDto, PreviewSessionDto,
-    SessionListDto, VoiceStatusDto,
+    BootstrapDto, ClipboardImageDto, ClipboardReadDto, GitStatusDto, ImageAttachmentInput,
+    MemorySnapshotDto, OpenedSessionDto, PreviewSessionDto, SessionListDto, VoiceStatusDto,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -79,15 +79,53 @@ async fn create_session(
 }
 
 #[tauri::command]
+async fn search_content(
+    state: State<'_, Arc<DesktopState>>,
+    query: String,
+    workspace: Option<String>,
+    session_id: Option<String>,
+    thread_id: Option<String>,
+    before_sequence: Option<i64>,
+    limit: Option<usize>,
+) -> CmdResult<ContentSearchPage> {
+    state
+        .search_content(
+            query,
+            workspace,
+            session_id,
+            thread_id,
+            before_sequence,
+            limit,
+        )
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn read_clipboard(state: State<'_, Arc<DesktopState>>) -> CmdResult<ClipboardReadDto> {
+    state.read_clipboard().await.map_err(err)
+}
+
+#[tauri::command]
+async fn read_image_files(
+    state: State<'_, Arc<DesktopState>>,
+    paths: Vec<String>,
+) -> CmdResult<Vec<ClipboardImageDto>> {
+    state.read_image_files(paths).await.map_err(err)
+}
+
+#[tauri::command]
 async fn get_view(
     state: State<'_, Arc<DesktopState>>,
     session_id: Option<String>,
     thread_id: String,
     before: Option<i64>,
+    after: Option<i64>,
+    around: Option<i64>,
     limit: Option<usize>,
 ) -> CmdResult<View> {
     state
-        .get_view(session_id, thread_id, before, limit)
+        .get_view(session_id, thread_id, before, after, around, limit)
         .await
         .map_err(err)
 }
@@ -99,6 +137,14 @@ async fn get_metadata(
     thread_id: String,
 ) -> CmdResult<Option<MetadataSnapshot>> {
     state.get_metadata(session_id, thread_id).await.map_err(err)
+}
+
+#[tauri::command]
+async fn get_thread_turns(
+    state: State<'_, Arc<DesktopState>>,
+    thread_id: String,
+) -> CmdResult<Vec<ThreadTurn>> {
+    state.get_thread_turns(thread_id).await.map_err(err)
 }
 
 #[tauri::command]
@@ -466,6 +512,92 @@ async fn list_workspace_files(
 }
 
 #[tauri::command]
+async fn list_memories(
+    state: State<'_, Arc<DesktopState>>,
+    workspace: Option<String>,
+) -> CmdResult<MemorySnapshotDto> {
+    state.list_memories(workspace).await.map_err(err)
+}
+
+#[tauri::command]
+async fn create_memory(
+    state: State<'_, Arc<DesktopState>>,
+    scope: String,
+    directory: Option<String>,
+    content: String,
+    pinned: Option<bool>,
+    enabled: Option<bool>,
+    active_workspace: Option<String>,
+) -> CmdResult<MemorySnapshotDto> {
+    state
+        .create_memory(scope, directory, content, pinned, enabled, active_workspace)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn update_memory(
+    state: State<'_, Arc<DesktopState>>,
+    id: i64,
+    content: String,
+    active_workspace: Option<String>,
+) -> CmdResult<MemorySnapshotDto> {
+    state
+        .update_memory(id, content, active_workspace)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn set_memory_pinned(
+    state: State<'_, Arc<DesktopState>>,
+    id: i64,
+    pinned: bool,
+    active_workspace: Option<String>,
+) -> CmdResult<MemorySnapshotDto> {
+    state
+        .set_memory_pinned(id, pinned, active_workspace)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn set_memory_enabled(
+    state: State<'_, Arc<DesktopState>>,
+    id: i64,
+    enabled: bool,
+    active_workspace: Option<String>,
+) -> CmdResult<MemorySnapshotDto> {
+    state
+        .set_memory_enabled(id, enabled, active_workspace)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn move_memory_scope(
+    state: State<'_, Arc<DesktopState>>,
+    id: i64,
+    scope: String,
+    directory: Option<String>,
+    active_workspace: Option<String>,
+) -> CmdResult<MemorySnapshotDto> {
+    state
+        .move_memory_scope(id, scope, directory, active_workspace)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn delete_memory(
+    state: State<'_, Arc<DesktopState>>,
+    id: i64,
+    active_workspace: Option<String>,
+) -> CmdResult<MemorySnapshotDto> {
+    state.delete_memory(id, active_workspace).await.map_err(err)
+}
+
+#[tauri::command]
 async fn pick_folder() -> CmdResult<Option<String>> {
     #[cfg(target_os = "macos")]
     {
@@ -574,12 +706,16 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_bootstrap,
             list_sessions,
+            search_content,
+            read_clipboard,
+            read_image_files,
             preview_session,
             open_session,
             close_session,
             create_session,
             get_view,
             get_metadata,
+            get_thread_turns,
             get_entry_text,
             get_tool_output,
             get_attachment,
@@ -603,6 +739,13 @@ fn main() {
             get_git_status,
             get_git_diff,
             list_workspace_files,
+            list_memories,
+            create_memory,
+            update_memory,
+            set_memory_pinned,
+            set_memory_enabled,
+            move_memory_scope,
+            delete_memory,
             pick_folder,
             voice_status,
             voice_start,

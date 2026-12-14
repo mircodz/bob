@@ -165,6 +165,12 @@ export interface EntrySender {
   name?: string | null;
 }
 
+export interface ThreadTurn {
+  index: number;
+  sequence: number;
+  preview: string;
+}
+
 export interface EntrySubmission {
   id: string;
   state: "pending" | "consumed" | "recalled" | "cancelled";
@@ -502,6 +508,26 @@ export interface SessionListDto {
   active_session_ids: string[];
 }
 
+export interface MemoryItemDto {
+  id: number;
+  scope: "global" | "repo";
+  directory: string | null;
+  content: string;
+  pinned: boolean;
+  enabled: boolean;
+  created_at: number;
+  updated_at: number;
+  in_prompt: boolean;
+}
+
+export interface MemorySnapshotDto {
+  active_repo: string | null;
+  context_limit_chars: number;
+  context_used_chars: number;
+  max_entry_chars: number;
+  entries: MemoryItemDto[];
+}
+
 export interface PreviewSessionDto {
   session: SessionSnapshot;
   view: View;
@@ -540,3 +566,35 @@ export interface GitStatusDto {
   dirty: number;
   files: GitFileDto[];
 }
+
+export interface ContentSearchMatch {
+  session_id: string;
+  thread_id: string;
+  thread_name: string;
+  is_root_thread: boolean;
+  sequence: number | null;
+  kind: string;
+  title: string;
+  workspace: string;
+  updated_at: number;
+  snippet: string;
+}
+
+export interface ContentSearchPage {
+  query: string;
+  matches: ContentSearchMatch[];
+  next_before_sequence: number | null;
+  has_more: boolean;
+}
+
+export interface ClipboardImageDto {
+  filename: string;
+  media_type: string;
+  data_base64: string;
+  bytes: number;
+}
+
+export type ClipboardReadDto =
+  | { kind: "empty" }
+  | { kind: "images"; images: ClipboardImageDto[] }
+  | { kind: "text"; text: string };

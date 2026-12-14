@@ -92,7 +92,6 @@ pub(super) fn prepare(
     let input: ShellInput = serde_json::from_value(invocation.input.clone())?;
     check_shell_input(&input)?;
     let (executable, kind) = native_worker::discover_shell(root, configured_shell)?;
-    bob_core::core::shell::invocation_args(&executable, kind, &input.command)?;
     let snapshot = executable_snapshot(&executable)?;
     let helper = {
         let path = native_worker::helper_path()?;

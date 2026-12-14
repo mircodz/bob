@@ -82,6 +82,41 @@ fn clean_tool_error(raw: &str) -> String {
     cleaned.join("\n").trim().to_owned()
 }
 
+fn clean_read_file_output(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut in_project_instruction = false;
+    for line in source.split('\n') {
+        let trimmed = line.trim();
+        if trimmed == "<project-instruction>" {
+            in_project_instruction = true;
+            continue;
+        }
+        if in_project_instruction {
+            if trimmed == "</project-instruction>" {
+                in_project_instruction = false;
+            }
+            continue;
+        }
+        if trimmed.starts_with("... [output truncated; use offset=")
+            && trimmed.ends_with("and limit to read further]")
+        {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        if let Some(pos) = line.find("... [line truncated; use offset=") {
+            if line[pos..].ends_with("to continue]") {
+                out.push_str(&line[..pos]);
+                out.push('…');
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    out.trim_end().to_owned()
+}
+
 fn is_redundant_create_output(tool_name: &str, text: &str) -> bool {
     if !matches!(tool_name, "write_file" | "create_file") {
         return false;
@@ -418,6 +453,17 @@ impl WorkResult {
     }
 }
 
+fn parse_agent_report_envelope(source: &str) -> Option<(&str, &str)> {
+    let (id, rest) = source.strip_prefix("Agent ")?.split_once(' ')?;
+    uuid::Uuid::parse_str(id).ok()?;
+    let (state, body) = rest.split_once(": ")?;
+    matches!(
+        state,
+        "completed" | "failed" | "cancelled" | "unknown" | "running" | "queued" | "interrupted"
+    )
+    .then_some((state, body))
+}
+
 fn work_result(name: &str, source: &str, body_preview: Option<&str>) -> Option<WorkResult> {
     if !matches!(
         name,
@@ -429,6 +475,7 @@ fn work_result(name: &str, source: &str, body_preview: Option<&str>) -> Option<W
             | "list_agents"
             | "stop_agent"
             | "wait_agent"
+            | "read_agent"
     ) {
         return None;
     }
@@ -453,10 +500,33 @@ fn work_result(name: &str, source: &str, body_preview: Option<&str>) -> Option<W
                     return Some(result);
                 }
             }
+            if name == "read_agent" {
+                result.structured = true;
+                if let Some((status, body)) = parse_agent_report_envelope(source) {
+                    result.failed = matches!(status, "failed" | "cancelled" | "unknown");
+                    result.lines.push(Line::from(vec![
+                        Span::styled("• ", work_style(status)),
+                        Span::styled(format!("Agent · {status}"), work_style(status)),
+                    ]));
+                    if !body.trim().is_empty() {
+                        result.markdown("  ", body);
+                    }
+                    return Some(result);
+                }
+                result.markdown("", source);
+                return Some(result);
+            }
             if matches!(name, "task" | "explore") {
-                if let Some(preview) = body_preview.filter(|preview| !preview.trim().is_empty()) {
+                if source.trim_start().starts_with(['{', '[']) {
+                    if let Some(preview) = body_preview.filter(|preview| !preview.trim().is_empty())
+                    {
+                        result.structured = true;
+                        result.markdown("", preview);
+                        return Some(result);
+                    }
+                } else if !source.trim().is_empty() {
                     result.structured = true;
-                    result.markdown("", preview);
+                    result.markdown("", source);
                     return Some(result);
                 }
             }
@@ -1182,6 +1252,8 @@ pub(super) fn tool_with_input_state(
             };
             let source = if failed && !shell {
                 clean_tool_error(&safe(raw_source))
+            } else if tool.name == "read_file" {
+                clean_read_file_output(&safe(raw_source))
             } else {
                 safe(raw_source)
             };

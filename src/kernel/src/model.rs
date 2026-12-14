@@ -500,8 +500,45 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// Parses a coordination alert that should surface in the main transcript:
+    /// a failed/cancelled/unknown child report, a failed background task/workflow
+    /// summary, or an interrupted background shell job notice.
+    pub fn child_report_alert(&self) -> Option<(&str, &str)> {
+        if self.kind != EntryKind::Coordination {
+            return None;
+        }
+        if let Some((id, report)) = self
+            .text
+            .strip_prefix("Agent ")
+            .and_then(|rest| rest.split_once(' '))
+        {
+            if uuid::Uuid::parse_str(id).is_ok() {
+                if let Some((state, body)) = report.split_once(": ") {
+                    if matches!(state, "failed" | "cancelled" | "unknown") {
+                        return Some((state, body));
+                    }
+                }
+            }
+        }
+        if self.text.starts_with("Job ") && self.text.contains(" interrupted; outcome unknown") {
+            return Some(("unknown", &self.text));
+        }
+        for prefix in ["Task job ", "Workflow job "] {
+            if let Some(rest) = self.text.strip_prefix(prefix) {
+                if let Some((_job_id, after_id)) = rest.split_once(' ') {
+                    if let Some((state, body)) = after_id.split_once(": ") {
+                        if matches!(state, "failed" | "unknown") {
+                            return Some((state, body));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub fn visible_in_root(&self) -> bool {
-        self.kind != EntryKind::Coordination
+        (self.kind != EntryKind::Coordination || self.child_report_alert().is_some())
             && self.tool.as_ref().is_none_or(|tool| {
                 !matches!(
                     tool.name.as_str(),

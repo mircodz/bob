@@ -1,3 +1,4 @@
+use crate::contracts::ThreadTurn;
 use crate::model::*;
 use crate::presentation::*;
 use anyhow::{ensure, Context};
@@ -67,6 +68,41 @@ pub(crate) const PAGE_SQL: &str = "SELECT e.seq,e.kind,e.text,e.result,e.operati
     LEFT JOIN coordination c ON c.id=s.id
     WHERE e.thread=?1 AND e.seq<?2 ORDER BY e.seq DESC LIMIT ?3";
 pub(crate) const MAX_ARTIFACT: usize = 4 * 1024 * 1024;
+
+fn summarize_turn_preview(raw: &str) -> String {
+    let mut out = String::new();
+    let mut chars = 0usize;
+    let mut truncated = false;
+    for word in raw.split_whitespace() {
+        if !out.is_empty() {
+            if chars + 1 >= 140 {
+                truncated = true;
+                break;
+            }
+            out.push(' ');
+            chars += 1;
+        }
+        for ch in word.chars() {
+            if chars >= 140 {
+                truncated = true;
+                break;
+            }
+            out.push(ch);
+            chars += 1;
+        }
+        if truncated {
+            break;
+        }
+    }
+    if truncated {
+        out.push('…');
+    }
+    if out.is_empty() {
+        "(image prompt)".to_owned()
+    } else {
+        out
+    }
+}
 
 fn state_column<T: std::str::FromStr<Err = anyhow::Error>>(
     row: &rusqlite::Row<'_>,
@@ -965,6 +1001,38 @@ impl Store {
         self.read_view(thread, Some(after), limit, error, false, true)
     }
 
+    pub fn transcript_around(
+        &self,
+        thread: Option<ThreadId>,
+        around: i64,
+        before_limit: usize,
+        after_limit: usize,
+        error: Option<String>,
+    ) -> anyhow::Result<View> {
+        let mut view = self.read_view(
+            thread.clone(),
+            Some(around.saturating_add(1)),
+            before_limit.clamp(1, 100),
+            error,
+            false,
+            false,
+        )?;
+        if after_limit > 0 {
+            let after = self.read_view(
+                thread,
+                Some(around),
+                after_limit.clamp(1, 100),
+                None,
+                false,
+                true,
+            )?;
+            let last_seq = view.entries.last().map(|e| e.sequence).unwrap_or(i64::MIN);
+            view.entries
+                .extend(after.entries.into_iter().filter(|e| e.sequence > last_seq));
+        }
+        Ok(view)
+    }
+
     fn read_view(
         &self,
         thread: Option<ThreadId>,
@@ -1211,6 +1279,61 @@ impl Store {
             operations,
             error,
         })
+    }
+
+    pub fn thread_turns(&self, thread: &ThreadId) -> anyhow::Result<Vec<ThreadTurn>> {
+        let mut stmt = self.db.prepare(
+            "SELECT e.seq, substr(e.text, 1, 320), CASE WHEN s.source='human' AND s.thread=e.thread THEN s.id END, s.state \
+             FROM entries e \
+             JOIN threads t ON t.id = e.thread \
+             LEFT JOIN submissions s ON s.id = e.submission \
+             WHERE e.thread = ?1 \
+               AND (e.kind = 'submission' OR (e.kind = 'coordination' AND t.parent_run IS NOT NULL)) \
+             ORDER BY e.seq ASC",
+        )?;
+        let rows = stmt
+            .query_map([thread], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut latest_by_sub: std::collections::HashMap<&str, i64> =
+            std::collections::HashMap::new();
+        for (seq, _, sub_id, _) in &rows {
+            if let Some(id) = sub_id.as_deref() {
+                latest_by_sub
+                    .entry(id)
+                    .and_modify(|prev| {
+                        if *seq > *prev {
+                            *prev = *seq;
+                        }
+                    })
+                    .or_insert(*seq);
+            }
+        }
+
+        let mut turns = Vec::with_capacity(rows.len());
+        for (seq, raw_text, sub_id, sub_state) in &rows {
+            if let Some(id) = sub_id.as_deref() {
+                if latest_by_sub.get(id) != Some(seq) {
+                    continue;
+                }
+                if matches!(sub_state.as_deref(), Some("recalled" | "cancelled")) {
+                    continue;
+                }
+            }
+            turns.push(ThreadTurn {
+                index: turns.len() + 1,
+                sequence: *seq,
+                preview: summarize_turn_preview(raw_text),
+            });
+        }
+        Ok(turns)
     }
 
     pub fn entry_text(

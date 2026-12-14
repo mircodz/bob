@@ -137,6 +137,41 @@ pub struct SessionPage {
     pub sessions: Vec<SessionSummary>,
     pub next_before: Option<i64>,
 }
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ContentSearchQuery {
+    pub query: String,
+    pub workspace: Option<String>,
+    pub session: Option<SessionId>,
+    pub thread: Option<ThreadId>,
+    pub before_sequence: Option<i64>,
+    pub limit: usize,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ContentSearchMatch {
+    pub session_id: SessionId,
+    pub thread_id: ThreadId,
+    pub thread_name: String,
+    pub is_root_thread: bool,
+    pub sequence: Option<i64>,
+    pub kind: String,
+    pub title: String,
+    pub workspace: String,
+    pub updated_at: i64,
+    pub snippet: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ContentSearchPage {
+    pub query: String,
+    pub matches: Vec<ContentSearchMatch>,
+    pub next_before_sequence: Option<i64>,
+    pub has_more: bool,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ThreadTurn {
+    pub index: usize,
+    pub sequence: i64,
+    pub preview: String,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionSnapshot {
     pub id: SessionId,

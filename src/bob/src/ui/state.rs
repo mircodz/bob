@@ -23,120 +23,7 @@ struct DraftAttachment {
     bytes: Vec<u8>,
 }
 
-const MAX_IMAGE_PASTE_BYTES: usize = 10 * 1024 * 1024;
-const MAX_DRAFT_ATTACHMENTS: usize = 8;
-
-/// Detects a pasted or drag-and-dropped local image path (raw, quoted, `file://`,
-/// or shell backslash-escaped like macOS terminals produce) and validates its magic bytes.
-fn try_load_image_paste(raw: &str) -> Option<(String, String, Vec<u8>)> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.len() > 4096 {
-        return None;
-    }
-    let candidate = decode_pasted_path(trimmed)?;
-    let path = expand_tilde_path(&candidate);
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)?;
-    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif") {
-        return None;
-    }
-    let meta = std::fs::metadata(&path).ok()?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() as usize > MAX_IMAGE_PASTE_BYTES {
-        return None;
-    }
-    let bytes = std::fs::read(&path).ok()?;
-    let media_type = detect_image_magic(&bytes)?;
-    let filename = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty())
-        .unwrap_or("image")
-        .to_owned();
-    Some((filename, media_type.to_owned(), bytes))
-}
-
-fn decode_pasted_path(trimmed: &str) -> Option<String> {
-    if let Some(rest) = trimmed.strip_prefix("file://") {
-        let rest = rest.strip_prefix("localhost").unwrap_or(rest);
-        let decoded = percent_decode_utf8(rest)?;
-        #[cfg(windows)]
-        if let Some(win) = decoded.strip_prefix('/') {
-            if win.as_bytes().get(1) == Some(&b':') {
-                return Some(win.to_owned());
-            }
-        }
-        return Some(decoded);
-    }
-    if trimmed.len() >= 2
-        && ((trimmed.starts_with('\'') && trimmed.ends_with('\''))
-            || (trimmed.starts_with('"') && trimmed.ends_with('"')))
-    {
-        return Some(trimmed[1..trimmed.len() - 1].to_owned());
-    }
-    #[cfg(unix)]
-    {
-        if trimmed.contains('\\') {
-            let mut out = String::with_capacity(trimmed.len());
-            let mut chars = trimmed.chars();
-            while let Some(ch) = chars.next() {
-                if ch == '\\' {
-                    if let Some(next) = chars.next() {
-                        out.push(next);
-                    } else {
-                        out.push('\\');
-                    }
-                } else {
-                    out.push(ch);
-                }
-            }
-            return Some(out);
-        }
-    }
-    Some(trimmed.to_owned())
-}
-
-fn percent_decode_utf8(input: &str) -> Option<String> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hi = (bytes[i + 1] as char).to_digit(16)?;
-            let lo = (bytes[i + 2] as char).to_digit(16)?;
-            out.push(((hi << 4) | lo) as u8);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
-fn expand_tilde_path(path: &str) -> std::path::PathBuf {
-    if let Some(rest) = path.strip_prefix("~/") {
-        if let Some(home) = std::env::home_dir() {
-            return home.join(rest);
-        }
-    }
-    std::path::PathBuf::from(path)
-}
-
-fn detect_image_magic(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
-        Some("image/png")
-    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-        Some("image/jpeg")
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        Some("image/gif")
-    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        Some("image/webp")
-    } else {
-        None
-    }
-}
+const MAX_DRAFT_ATTACHMENTS: usize = bob_ui::clipboard::MAX_IMAGES;
 
 #[derive(Default)]
 pub(super) struct Draft {
@@ -213,6 +100,48 @@ impl Draft {
             })
             .collect()
     }
+    pub fn attach_image(&mut self, image: bob_ui::clipboard::ClipboardImage) -> bool {
+        self.pastes.retain(|(marker, _)| self.text.contains(marker));
+        self.attachments
+            .retain(|att| self.text.contains(&att.marker));
+        if self.attachments.len() >= MAX_DRAFT_ATTACHMENTS {
+            return false;
+        }
+        let mut marker = format!("[{}]", image.filename);
+        let mut suffix = 2usize;
+        while self.text.contains(&marker) || self.attachments.iter().any(|a| a.marker == marker) {
+            marker = format!("[{} #{suffix}]", image.filename);
+            suffix += 1;
+        }
+        let need_leading_space = self.text[..self.cursor]
+            .chars()
+            .next_back()
+            .is_some_and(|c| !c.is_whitespace());
+        let need_trailing_space = self.text[self.cursor..]
+            .chars()
+            .next()
+            .is_some_and(|c| !c.is_whitespace());
+        let mut insert_text = String::new();
+        if need_leading_space {
+            insert_text.push(' ');
+        }
+        insert_text.push_str(&marker);
+        if need_trailing_space {
+            insert_text.push(' ');
+        }
+        if self.replace(self.cursor..self.cursor, &insert_text) {
+            self.attachments.push(DraftAttachment {
+                marker,
+                filename: image.filename,
+                media_type: image.media_type,
+                bytes: image.bytes,
+            });
+            self.history_index = None;
+            true
+        } else {
+            false
+        }
+    }
     pub fn paste(&mut self, text: &str) {
         let normalized = bob_ui::terminal::normalize_paste(text);
         let text = normalized.as_ref();
@@ -220,33 +149,8 @@ impl Draft {
         self.attachments
             .retain(|att| self.text.contains(&att.marker));
         if self.attachments.len() < MAX_DRAFT_ATTACHMENTS {
-            if let Some((filename, media_type, bytes)) = try_load_image_paste(text) {
-                let mut marker = format!("[{filename}]");
-                let mut suffix = 2usize;
-                while self.text.contains(&marker)
-                    || self.attachments.iter().any(|a| a.marker == marker)
-                {
-                    marker = format!("[{filename} #{suffix}]");
-                    suffix += 1;
-                }
-                let insert_text = if self.text[self.cursor..]
-                    .chars()
-                    .next()
-                    .is_some_and(|c| !c.is_whitespace())
-                {
-                    format!("{marker} ")
-                } else {
-                    marker.clone()
-                };
-                if self.replace(self.cursor..self.cursor, &insert_text) {
-                    self.attachments.push(DraftAttachment {
-                        marker,
-                        filename,
-                        media_type,
-                        bytes,
-                    });
-                    self.history_index = None;
-                }
+            if let Some(image) = bob_ui::clipboard::try_load_image_from_text(text) {
+                self.attach_image(image);
                 return;
             }
         }
@@ -2190,7 +2094,10 @@ impl App {
                 || pane.expanded_outputs.contains_key(id)
                 || pane.pending_outputs.contains_key(id)
                 || pane.output_errors.contains_key(id)
-                || !matches!(tool.name.as_str(), "grep" | "glob" | "list_dir" | "bash")
+                || !matches!(
+                    tool.name.as_str(),
+                    "grep" | "glob" | "list_dir" | "bash" | "task" | "explore" | "read_agent"
+                )
                 || tool.result.is_none()
                 || !matches!(
                     tool.state,
@@ -2552,6 +2459,21 @@ impl App {
         if control && matches!(key.code, KeyCode::Char('o' | 'O')) && self.focus == Focus::Composer
         {
             self.application_shortcut(commands::Request::Copy, jobs);
+            return false;
+        }
+        if control
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Char('v' | 'V'))
+            && key.kind != crossterm::event::KeyEventKind::Release
+            && !has_permission
+            && (matches!(self.focus, Focus::Question | Focus::Plan)
+                || (self.focus == Focus::Composer && self.picker.is_none()))
+        {
+            let focus = self.focus;
+            jobs.spawn_blocking(move || Reply::ClipboardRead {
+                focus,
+                result: bob_ui::clipboard::read().map_err(|e| e.to_string()),
+            });
             return false;
         }
         if control && matches!(key.code, KeyCode::Char('b' | 'B')) && self.focus == Focus::Composer
@@ -3173,6 +3095,50 @@ impl App {
         match reply {
             Reply::Inline(reply) => self.accept_inline(reply),
             Reply::Workflow(reply) => self.accept_workflow(reply),
+            Reply::ClipboardRead { focus, result } => {
+                if self.stats.is_some() || self.pane().is_some_and(|pane| pane.permission.is_some())
+                {
+                    return;
+                }
+                match result {
+                    Ok(bob_ui::clipboard::ClipboardContent::Images(images)) => {
+                        if focus == Focus::Composer && self.focus == Focus::Composer {
+                            let mut attached = 0usize;
+                            for image in images {
+                                if self.draft_mut().attach_image(image) {
+                                    attached += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if attached == 0 {
+                                if let Some(pane) = self.pane_mut() {
+                                    pane.notify_current(format!(
+                                        "Image limit reached (max {MAX_DRAFT_ATTACHMENTS} images)."
+                                    ));
+                                }
+                            } else {
+                                self.refresh_completion();
+                            }
+                        }
+                    }
+                    Ok(bob_ui::clipboard::ClipboardContent::Text(text)) => {
+                        if self.focus == focus {
+                            self.paste(&text);
+                        }
+                    }
+                    Ok(bob_ui::clipboard::ClipboardContent::Empty) => {
+                        if let Some(pane) = self.pane_mut() {
+                            pane.notify_current("Clipboard is empty.".to_owned());
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(pane) = self.pane_mut() {
+                            pane.notify_current(format!("Clipboard paste failed: {error}"));
+                        }
+                    }
+                }
+            }
             Reply::ToolOutput {
                 thread,
                 operation,
@@ -3323,7 +3289,11 @@ impl App {
                     .threads
                     .iter()
                     .filter(|candidate| {
-                        candidate.id != thread && candidate.state == ThreadState::Held
+                        candidate.id != thread
+                            && matches!(
+                                candidate.state,
+                                ThreadState::Held | ThreadState::Interrupted
+                            )
                     })
                     .count();
                 self.reply(Reply::Ready(Ok((application.handle, view, thread.clone()))));
@@ -4091,6 +4061,10 @@ pub(super) struct Metadata {
 pub(super) enum Reply {
     Inline(super::inline::PageReply),
     Workflow(workflow::QueryReply),
+    ClipboardRead {
+        focus: Focus,
+        result: std::result::Result<bob_ui::clipboard::ClipboardContent, String>,
+    },
     ToolOutput {
         thread: ThreadId,
         operation: OperationId,
@@ -4663,5 +4637,25 @@ mod input_control_tests {
         assert!(plain.active_attachments().is_empty());
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn draft_attach_image_inserts_spaced_markers_and_enforces_limit() {
+        let mut draft = Draft::default();
+        draft.insert("check");
+        let make = || bob_ui::clipboard::ClipboardImage {
+            media_type: "image/png".to_owned(),
+            filename: "clipboard.png".to_owned(),
+            bytes: vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1],
+        };
+        assert!(draft.attach_image(make()));
+        assert_eq!(draft.text, "check [clipboard.png]");
+        assert!(draft.attach_image(make()));
+        assert_eq!(draft.text, "check [clipboard.png] [clipboard.png #2]");
+        for _ in 2..MAX_DRAFT_ATTACHMENTS {
+            assert!(draft.attach_image(make()));
+        }
+        assert!(!draft.attach_image(make()));
+        assert_eq!(draft.active_attachments().len(), MAX_DRAFT_ATTACHMENTS);
     }
 }

@@ -346,9 +346,18 @@ fn collapsed_exploration_keeps_errors_visible_and_hides_agent_warnings() {
     let shown = text(&render(&call, &result, false));
     assert!(!shown.contains("use offset=21"));
     assert!(!shown.contains("file contents"));
+    let expanded = text(&render(&call, &result, true));
+    assert!(expanded.contains("file contents"), "{expanded}");
+    assert!(!expanded.contains("use offset=21"), "{expanded}");
     result.text =
         "     1\tlong... [line truncated; use offset=1 and column_offset=2001 to continue]".into();
     assert!(!text(&render(&call, &result, false)).contains("column_offset=2001"));
+    let expanded_line = text(&render(&call, &result, true));
+    assert!(expanded_line.contains("long…"), "{expanded_line}");
+    assert!(
+        !expanded_line.contains("column_offset=2001"),
+        "{expanded_line}"
+    );
     result.text = "prefix".into();
     result.is_preview = true;
     let shown = text(&render(&call, &result, false));

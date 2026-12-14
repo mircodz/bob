@@ -198,7 +198,7 @@ async fn handoff_through_composer(steer: bool) {
         .map(|row| row.line.to_string())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(notice_text.contains("Shell continues in background as job"));
+    assert!(!notice_text.contains("Shell continues in background"));
 
     app.paste(&format!("/jobs stop {}", job.id));
     app.key(

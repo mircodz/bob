@@ -1,9 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Activity,
   ArrowLeft,
+  AtSign,
   BarChart3,
   Bot,
+  Brain,
+  Check,
+  CheckCheck,
+  ChevronDown,
+  Compass,
   CornerDownLeft,
   Eye,
   FolderGit2,
@@ -11,6 +16,7 @@ import {
   ImagePlus,
   Layers,
   Loader2,
+  MessageSquareText,
   Mic,
   MicOff,
   Minimize2,
@@ -19,7 +25,7 @@ import {
   RefreshCw,
   Search,
   Send,
-  Settings2,
+  Shield,
   Square,
   Terminal,
   X,
@@ -28,7 +34,11 @@ import {
 import { api } from "./api/tauri";
 import { ActivityBar } from "./components/ActivityBar";
 import { AgentsSidebar } from "./components/AgentsSidebar";
-import { CommandPalette, type PaletteAction } from "./components/CommandPalette";
+import {
+  CommandPalette,
+  renderHighlightedText,
+  type PaletteAction,
+} from "./components/CommandPalette";
 import {
   FilePopover,
   SlashArgPopover,
@@ -38,14 +48,17 @@ import {
 } from "./components/ComposerPopover";
 import { GitChangesDrawer } from "./components/GitChangesDrawer";
 import { JobsModal } from "./components/JobsModal";
+import { MemoryView } from "./components/MemoryView";
 import { DiagnoseModal, InspectorModal, NewSessionModal } from "./components/Modals";
-import { PromptDeck } from "./components/PromptDeck";
+import { PromptDeck, TodoShelf } from "./components/PromptDeck";
 import { StatsView } from "./components/StatsView";
 import { TabBar, type OpenTab } from "./components/TabBar";
 import { TranscriptView } from "./components/TranscriptView";
 import { VoiceModal } from "./components/VoiceModal";
 import type {
   BootstrapDto,
+  ClipboardImageDto,
+  ContentSearchMatch,
   Diagnosis,
   Entry,
   GitStatusDto,
@@ -59,6 +72,7 @@ import type {
   ReasoningEffort,
   SessionSummary,
   SessionTabStatus,
+  ThreadTurn,
   View,
   VoiceInstallProgressDto,
   VoiceStatusDto,
@@ -73,15 +87,64 @@ import {
 } from "./utils/format";
 
 const REASONING_LEVELS: ReasoningEffort[] = ["off", "low", "medium", "high", "max"];
-const PAGE_SIZE = 40;
+const REASONING_SHORT: Record<ReasoningEffort, string> = {
+  off: "Off",
+  low: "Low",
+  medium: "Med",
+  high: "High",
+  max: "Max",
+};
+const PAGE_SIZE = 80;
+const OLDER_PAGE_SIZE = 100;
+const NEWER_PAGE_SIZE = 80;
+
+function hasEarlierHistory(entries: Entry[], pageSize: number): boolean {
+  return entries.length >= pageSize && (entries[0]?.sequence ?? 0) > 1;
+}
+
+function mergeDisplacedEntries(
+  older: Entry[],
+  prevEntries: Entry[] | undefined,
+  nextEntries: Entry[]
+): Entry[] {
+  if (!prevEntries || prevEntries.length === 0 || nextEntries.length === 0) return older;
+  const nextFirstSeq = nextEntries[0].sequence;
+  const displaced = prevEntries.filter((e) => e.sequence < nextFirstSeq);
+  if (displaced.length === 0) return older;
+  const seen = new Set(older.map((e) => e.sequence));
+  const extra = displaced.filter((e) => !seen.has(e.sequence));
+  if (extra.length === 0) return older;
+  return [...older, ...extra];
+}
 const MAX_PENDING_IMAGES = 8;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const ALLOWED_IMAGE_TYPES = new Set([
   "image/png",
   "image/jpeg",
+  "image/jpg",
   "image/webp",
   "image/gif",
 ]);
+const IMAGE_PATH_EXT_RE = /\.(png|jpe?g|webp|gif|tiff?|bmp)['"]?$/i;
+const IS_MAC =
+  typeof navigator !== "undefined" &&
+  navigator.platform.toLowerCase().includes("mac");
+
+function compactModelLabel(modelId: string): string {
+  return shortModelName(modelId).replace(/^claude-/i, "");
+}
+
+function clipboardDtoToPendingImage(img: ClipboardImageDto): PendingImage {
+  const mime = img.media_type === "image/jpg" ? "image/jpeg" : img.media_type;
+  return {
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    filename: img.filename || "clipboard.png",
+    mediaType: mime,
+    dataBase64: img.data_base64,
+    dataUrl: `data:${mime};base64,${img.data_base64}`,
+    bytes: img.bytes,
+  };
+}
 
 type ThemeMode = "light" | "dark";
 
@@ -97,6 +160,7 @@ interface PendingImage {
 interface InspectorState {
   title: string;
   text?: string;
+  markdown?: boolean;
   imageUrl?: string;
   imageMeta?: string;
 }
@@ -119,7 +183,8 @@ function readInitialSidebarOpen(): boolean {
 
 function readFileAsImage(file: File): Promise<PendingImage> {
   return new Promise((resolve, reject) => {
-    const mime = (file.type || "").toLowerCase();
+    const rawMime = (file.type || "").toLowerCase();
+    const mime = rawMime === "image/jpg" ? "image/jpeg" : rawMime;
     if (!ALLOWED_IMAGE_TYPES.has(mime)) {
       reject(new Error(`Unsupported image type "${mime || file.name}". Use PNG, JPEG, WebP, or GIF.`));
       return;
@@ -165,7 +230,9 @@ interface TabState {
   selectedThreadId: string;
   view: View;
   olderEntries: Entry[];
+  newerEntries: Entry[];
   hasMoreBefore: boolean;
+  hasMoreAfter: boolean;
   metadata: MetadataSnapshot | null;
   models: ModelInfo[];
   live: LiveSnapshotDto | null;
@@ -176,12 +243,17 @@ interface TabState {
 export const App: React.FC = () => {
   const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(readInitialSidebarOpen);
-  const [nav, setNav] = useState<"sessions" | "stats">("sessions");
+  const [nav, setNav] = useState<"sessions" | "stats" | "memories">("sessions");
   const [bootstrap, setBootstrap] = useState<BootstrapDto | null>(null);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [activeIds, setActiveIds] = useState<Set<string>>(new Set());
   const [nextBefore, setNextBefore] = useState<number | null>(null);
   const [search, setSearch] = useState("");
+  const [searchTab, setSearchTab] = useState<"sessions" | "messages">("sessions");
+  const [contentResults, setContentResults] = useState<ContentSearchMatch[]>([]);
+  const [contentNextBefore, setContentNextBefore] = useState<number | null>(null);
+  const [contentHasMore, setContentHasMore] = useState(false);
+  const [loadingContent, setLoadingContent] = useState(false);
   const [scope, setScope] = useState<"all" | "local">("all");
   const [loadingSessions, setLoadingSessions] = useState(true);
 
@@ -192,8 +264,19 @@ export const App: React.FC = () => {
   const [selectedThreadId, setSelectedThreadId] = useState<string>("");
   const [view, setView] = useState<View | null>(null);
   const [olderEntries, setOlderEntries] = useState<Entry[]>([]);
+  const [newerEntries, setNewerEntries] = useState<Entry[]>([]);
   const [hasMoreBefore, setHasMoreBefore] = useState(false);
+  const [hasMoreAfter, setHasMoreAfter] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [loadingNewer, setLoadingNewer] = useState(false);
+  const [highlightSequence, setHighlightSequence] = useState<number | null>(null);
+  const [highlightToken, setHighlightToken] = useState(0);
+  const [highlightAlign, setHighlightAlign] = useState<"center" | "start">("center");
+  const [threadTurns, setThreadTurns] = useState<ThreadTurn[] | null>(null);
+  const turnsCacheRef = useRef<Map<string, ThreadTurn[]>>(new Map());
+  const [findOpen, setFindOpen] = useState(false);
+  const [findFocusToken, setFindFocusToken] = useState(0);
+  const [policyMenuOpen, setPolicyMenuOpen] = useState(false);
   const [metadata, setMetadata] = useState<MetadataSnapshot | null>(null);
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [live, setLive] = useState<LiveSnapshotDto | null>(null);
@@ -240,6 +323,7 @@ export const App: React.FC = () => {
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const policyMenuRef = useRef<HTMLDivElement>(null);
   const fileSearchGenRef = useRef(0);
   const gitTimerRef = useRef<number | null>(null);
   const selectedThreadRef = useRef(selectedThreadId);
@@ -252,8 +336,12 @@ export const App: React.FC = () => {
   viewRef.current = view;
   const olderEntriesRef = useRef(olderEntries);
   olderEntriesRef.current = olderEntries;
+  const newerEntriesRef = useRef(newerEntries);
+  newerEntriesRef.current = newerEntries;
   const hasMoreBeforeRef = useRef(hasMoreBefore);
   hasMoreBeforeRef.current = hasMoreBefore;
+  const hasMoreAfterRef = useRef(hasMoreAfter);
+  hasMoreAfterRef.current = hasMoreAfter;
   const metadataRef = useRef(metadata);
   metadataRef.current = metadata;
   const modelsRef = useRef(models);
@@ -315,7 +403,9 @@ export const App: React.FC = () => {
       selectedThreadId: selectedThreadRef.current || curOpened.session.thread,
       view: curView,
       olderEntries: olderEntriesRef.current,
+      newerEntries: newerEntriesRef.current,
       hasMoreBefore: hasMoreBeforeRef.current,
+      hasMoreAfter: hasMoreAfterRef.current,
       metadata: metadataRef.current,
       models: modelsRef.current,
       live: liveRef.current,
@@ -366,7 +456,9 @@ export const App: React.FC = () => {
     setSelectedThreadId(state.selectedThreadId);
     setView(state.view);
     setOlderEntries(state.olderEntries);
+    setNewerEntries(state.newerEntries);
     setHasMoreBefore(state.hasMoreBefore);
+    setHasMoreAfter(state.hasMoreAfter);
     setMetadata(state.metadata);
     if (state.models.length > 0) setModels(state.models);
     setLive(state.live);
@@ -388,23 +480,49 @@ export const App: React.FC = () => {
       const sid = res.session.id;
       const existing = tabStateRef.current.get(sid);
       const isFocused = !focusIfActiveOnly || activeTabIdRef.current === sid;
+      const isFocusedActive = isFocused && activeTabIdRef.current === sid;
+      const curSelectedThread = isFocusedActive
+        ? selectedThreadRef.current || existing?.selectedThreadId || res.session.thread
+        : existing?.selectedThreadId || res.session.thread;
+      const curView = isFocusedActive ? (viewRef.current ?? existing?.view) : existing?.view;
+      const curOlder = isFocusedActive ? olderEntriesRef.current : (existing?.olderEntries ?? []);
+      const curNewer = isFocusedActive ? newerEntriesRef.current : (existing?.newerEntries ?? []);
+      const curHasMoreAfter = isFocusedActive
+        ? hasMoreAfterRef.current
+        : (existing?.hasMoreAfter ?? false);
+      const curHasMoreBefore = isFocusedActive
+        ? hasMoreBeforeRef.current
+        : (existing?.hasMoreBefore ?? false);
+      const keepHistoricalWindow = Boolean(curHasMoreAfter);
+      const keepExistingThreadEntries =
+        curSelectedThread !== res.session.thread && Boolean(curView);
+      const nextView =
+        (keepHistoricalWindow || keepExistingThreadEntries) && curView
+          ? { ...res.view, entries: curView.entries }
+          : res.view;
+      const nextOlder =
+        keepHistoricalWindow || keepExistingThreadEntries
+          ? curOlder
+          : mergeDisplacedEntries(curOlder, curView?.entries, nextView.entries);
+      const nextHasMoreBefore =
+        curOlder.length > 0 || curHasMoreAfter || keepExistingThreadEntries
+          ? curHasMoreBefore
+          : hasEarlierHistory(nextView.entries, PAGE_SIZE);
       const nextState: TabState = {
         opened: res,
-        selectedThreadId: existing?.selectedThreadId || res.session.thread,
-        view: res.view,
-        olderEntries: existing?.olderEntries ?? [],
-        hasMoreBefore:
-          existing && existing.olderEntries.length > 0
-            ? existing.hasMoreBefore
-            : res.view.entries.length >= PAGE_SIZE,
+        selectedThreadId: curSelectedThread,
+        view: nextView,
+        olderEntries: nextOlder,
+        newerEntries: curNewer,
+        hasMoreBefore: nextHasMoreBefore,
+        hasMoreAfter: curHasMoreAfter,
         metadata: res.metadata ?? existing?.metadata ?? null,
         models: res.models.length > 0 ? res.models : (existing?.models ?? modelsRef.current),
         live: existing?.live ?? null,
-        draft: isFocused && activeTabIdRef.current === sid ? draftRef.current : (existing?.draft ?? ""),
-        pendingImages:
-          isFocused && activeTabIdRef.current === sid
-            ? pendingImagesRef.current
-            : (existing?.pendingImages ?? []),
+        draft: isFocusedActive ? draftRef.current : (existing?.draft ?? ""),
+        pendingImages: isFocusedActive
+          ? pendingImagesRef.current
+          : (existing?.pendingImages ?? []),
       };
       tabStateRef.current.set(sid, nextState);
       upsertTabMeta(res.session, res.mode, isFocused);
@@ -415,7 +533,9 @@ export const App: React.FC = () => {
         setSelectedThreadId(nextState.selectedThreadId);
         setView(nextState.view);
         setOlderEntries(nextState.olderEntries);
+        setNewerEntries(nextState.newerEntries);
         setHasMoreBefore(nextState.hasMoreBefore);
+        setHasMoreAfter(nextState.hasMoreAfter);
         setMetadata(nextState.metadata);
         if (nextState.models.length > 0) setModels(nextState.models);
         setLive(nextState.live);
@@ -493,7 +613,9 @@ export const App: React.FC = () => {
             selectedThreadId: preview.session.thread,
             view: preview.view,
             olderEntries: [],
-            hasMoreBefore: preview.view.entries.length >= PAGE_SIZE,
+            newerEntries: [],
+            hasMoreBefore: hasEarlierHistory(preview.view.entries, PAGE_SIZE),
+            hasMoreAfter: false,
             metadata: null,
             models: modelsRef.current,
             live: null,
@@ -586,7 +708,24 @@ export const App: React.FC = () => {
         cur.mode === "live" ? api.getMetadata(tid, sid) : Promise.resolve(null),
       ]);
       if (activeTabIdRef.current !== sid || selectedThreadRef.current !== tid) return;
-      setView(v);
+      const prevView = viewRef.current;
+      const nextView =
+        hasMoreAfterRef.current && prevView
+          ? { ...v, entries: prevView.entries }
+          : v;
+      let nextOlder = olderEntriesRef.current;
+      if (!hasMoreAfterRef.current && prevView) {
+        const preserved = mergeDisplacedEntries(
+          olderEntriesRef.current,
+          prevView.entries,
+          nextView.entries
+        );
+        if (preserved !== olderEntriesRef.current) {
+          nextOlder = preserved;
+          setOlderEntries(preserved);
+        }
+      }
+      setView(nextView);
       lastSeqRef.current = v.sequence;
       if (m) {
         setMetadata(m);
@@ -603,7 +742,8 @@ export const App: React.FC = () => {
       if (existing) {
         tabStateRef.current.set(sid, {
           ...existing,
-          view: v,
+          view: nextView,
+          olderEntries: nextOlder,
           metadata: m ?? existing.metadata,
           opened: m ? { ...existing.opened, session: m.session } : existing.opened,
         });
@@ -648,14 +788,52 @@ export const App: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Debounced search/scope filter
+  // Debounced search/scope filter (Sessions tab & Cross-session Messages tab)
+  const refreshContentSearch = useCallback(
+    async (opts?: { query?: string; scope?: "all" | "local"; appendBefore?: number }) => {
+      const q = (opts?.query ?? search).trim();
+      const sc = opts?.scope ?? scope;
+      if (q.length < 2) {
+        setContentResults([]);
+        setContentNextBefore(null);
+        setContentHasMore(false);
+        setLoadingContent(false);
+        return;
+      }
+      setLoadingContent(true);
+      try {
+        const ws = sc === "local" ? bootstrap?.default_workspace : undefined;
+        const res = await api.searchContent({
+          query: q,
+          workspace: ws,
+          beforeSequence: opts?.appendBefore ?? null,
+          limit: 30,
+        });
+        setContentResults((prev) =>
+          opts?.appendBefore ? [...prev, ...res.matches] : res.matches
+        );
+        setContentNextBefore(res.next_before_sequence);
+        setContentHasMore(res.has_more);
+      } catch (e) {
+        setBannerError(String(e));
+      } finally {
+        setLoadingContent(false);
+      }
+    },
+    [bootstrap?.default_workspace, scope, search]
+  );
+
   useEffect(() => {
     if (!bootstrap) return;
     const timer = window.setTimeout(() => {
-      refreshSessionsList({ search, scope });
+      if (searchTab === "messages") {
+        void refreshContentSearch({ query: search, scope });
+      } else {
+        void refreshSessionsList({ search, scope });
+      }
     }, 180);
     return () => window.clearTimeout(timer);
-  }, [search, scope, bootstrap, refreshSessionsList]);
+  }, [search, scope, searchTab, bootstrap, refreshSessionsList, refreshContentSearch]);
 
   // Live streaming, per-session status/notifications, read-only tick, and voice listeners
   useEffect(() => {
@@ -886,7 +1064,10 @@ export const App: React.FC = () => {
     const sid = openedRef.current?.session.id ?? null;
     setSelectedThreadId(threadId);
     setOlderEntries([]);
+    setNewerEntries([]);
     setHasMoreBefore(false);
+    setHasMoreAfter(false);
+    setHighlightSequence(null);
     try {
       const [v, m] = await Promise.all([
         api.getView(threadId, null, PAGE_SIZE, sid),
@@ -896,49 +1077,280 @@ export const App: React.FC = () => {
       ]);
       if (activeTabIdRef.current !== sid || selectedThreadRef.current !== threadId) return;
       setView(v);
-      setHasMoreBefore(v.entries.length >= PAGE_SIZE);
+      setHasMoreBefore(hasEarlierHistory(v.entries, PAGE_SIZE));
+      setHasMoreAfter(false);
       if (m) setMetadata(m);
     } catch (e) {
       setBannerError(String(e));
     }
   }, []);
 
+  const loadingMoreRef = useRef(false);
+  const loadMoreCooldownUntilRef = useRef(0);
+  const handleInspect = useCallback(
+    (title: string, text: string, markdown?: boolean) => {
+      setInspector({ title, text, markdown });
+    },
+    []
+  );
+  const otherWaitingChildren = useMemo(() => {
+    const list = view?.threads ?? [];
+    return list.filter(
+      (t) =>
+        t.id !== selectedThreadId &&
+        t.id !== opened?.session.thread &&
+        (t.needs_approval || t.state === "held" || t.state === "interrupted")
+    );
+  }, [opened?.session.thread, selectedThreadId, view?.threads]);
+
+  const handleResumeAllInterrupted = useCallback(async () => {
+    if (!opened || opened.mode !== "live") return;
+    const targets = otherWaitingChildren.filter(
+      (t) => t.state === "held" || t.state === "interrupted"
+    );
+    if (targets.length === 0) return;
+    try {
+      await Promise.all(
+        targets.map((t) => api.resumeThread(t.id, opened.session.id))
+      );
+      await refreshActiveThread();
+    } catch (e) {
+      setBannerError(String(e));
+    }
+  }, [opened, otherWaitingChildren, refreshActiveThread]);
+
+  const handleInspectImage = useCallback(
+    (title: string, imageUrl: string, imageMeta?: string) => {
+      setInspector({ title, imageUrl, imageMeta });
+    },
+    []
+  );
+  const handleCloseFind = useCallback(() => setFindOpen(false), []);
+
   const handleLoadMore = useCallback(async () => {
-    if (!view || loadingMore || !selectedThreadId) return;
+    const curView = viewRef.current;
+    const tid = selectedThreadRef.current;
+    if (!curView || loadingMoreRef.current || !tid) return;
+    if (performance.now() < loadMoreCooldownUntilRef.current) return;
     const sid = openedRef.current?.session.id ?? null;
-    const allCurrent = [...olderEntries, ...view.entries];
-    const earliest = allCurrent[0]?.sequence;
-    if (earliest === undefined) return;
+    const curOlder = olderEntriesRef.current;
+    const curNewer = newerEntriesRef.current;
+    const earliest =
+      curOlder[0]?.sequence ?? curView.entries[0]?.sequence ?? curNewer[0]?.sequence;
+    if (earliest === undefined || earliest <= 1) {
+      setHasMoreBefore(false);
+      return;
+    }
+    loadingMoreRef.current = true;
     setLoadingMore(true);
     try {
-      const older = await api.getView(selectedThreadId, earliest, 80, sid);
-      if (activeTabIdRef.current !== sid) return;
+      const older = await api.getView(tid, earliest, OLDER_PAGE_SIZE, sid);
+      if (activeTabIdRef.current !== sid || selectedThreadRef.current !== tid) return;
       if (older.entries.length === 0) {
         setHasMoreBefore(false);
+        if (sid) {
+          const existing = tabStateRef.current.get(sid);
+          if (existing && existing.selectedThreadId === tid) {
+            existing.hasMoreBefore = false;
+          }
+        }
       } else {
-        setOlderEntries((prev) => [...older.entries, ...prev]);
-        setHasMoreBefore(older.entries.length >= 80);
+        const nextHasMore = hasEarlierHistory(older.entries, OLDER_PAGE_SIZE);
+        setOlderEntries((prev) => {
+          const merged = [...older.entries, ...prev];
+          if (sid) {
+            const existing = tabStateRef.current.get(sid);
+            if (existing && existing.selectedThreadId === tid) {
+              existing.olderEntries = merged;
+              existing.hasMoreBefore = nextHasMore;
+            }
+          }
+          return merged;
+        });
+        setHasMoreBefore(nextHasMore);
+      }
+    } catch (e) {
+      loadMoreCooldownUntilRef.current = performance.now() + 2000;
+      setBannerError(String(e));
+    } finally {
+      loadingMoreRef.current = false;
+      setLoadingMore(false);
+    }
+  }, []);
+
+  const handleLoadNewer = useCallback(async () => {
+    const curView = viewRef.current;
+    const tid = selectedThreadRef.current;
+    if (!curView || loadingNewer || !tid || !hasMoreAfterRef.current) return;
+    const sid = openedRef.current?.session.id ?? null;
+    const curNewer = newerEntriesRef.current;
+    const curOlder = olderEntriesRef.current;
+    const latest =
+      curNewer[curNewer.length - 1]?.sequence ??
+      curView.entries[curView.entries.length - 1]?.sequence ??
+      curOlder[curOlder.length - 1]?.sequence;
+    if (latest === undefined) return;
+    setLoadingNewer(true);
+    try {
+      const newer = await api.getView(tid, null, NEWER_PAGE_SIZE, sid, { after: latest });
+      if (activeTabIdRef.current !== sid || selectedThreadRef.current !== tid) return;
+      if (newer.entries.length === 0) {
+        setHasMoreAfter(false);
+      } else {
+        setNewerEntries((prev) => [...prev, ...newer.entries]);
+        setHasMoreAfter(newer.entries.length >= NEWER_PAGE_SIZE);
       }
     } catch (e) {
       setBannerError(String(e));
     } finally {
-      setLoadingMore(false);
+      setLoadingNewer(false);
     }
-  }, [loadingMore, olderEntries, selectedThreadId, view]);
+  }, [loadingNewer]);
+
+  const handleJumpToLatest = useCallback(async () => {
+    const sid = openedRef.current?.session.id ?? null;
+    const tid = selectedThreadRef.current;
+    if (!sid || !tid) return;
+    setOlderEntries([]);
+    setNewerEntries([]);
+    setHasMoreAfter(false);
+    setHighlightSequence(null);
+    try {
+      const v = await api.getView(tid, null, PAGE_SIZE, sid);
+      if (activeTabIdRef.current !== sid || selectedThreadRef.current !== tid) return;
+      setView(v);
+      setHasMoreBefore(hasEarlierHistory(v.entries, PAGE_SIZE));
+      setHasMoreAfter(false);
+      lastSeqRef.current = v.sequence;
+    } catch (e) {
+      setBannerError(String(e));
+    }
+  }, []);
+
+  const handleJumpToSequenceInThread = useCallback(
+    async (
+      sessionId: string,
+      threadId: string,
+      sequence: number | null,
+      align: "center" | "start" = "center"
+    ) => {
+      if (activeTabIdRef.current !== sessionId) {
+        await openSession(sessionId);
+      }
+      if (activeTabIdRef.current !== sessionId) return;
+      setSelectedThreadId(threadId);
+
+      if (sequence === null) {
+        await handleSelectThread(threadId);
+        return;
+      }
+
+      // Check if sequence is already loaded in the current window for this thread.
+      const curEntries =
+        selectedThreadRef.current === threadId && viewRef.current
+          ? [...olderEntriesRef.current, ...viewRef.current.entries, ...newerEntriesRef.current]
+          : [];
+      if (curEntries.some((e) => e.sequence === sequence)) {
+        setHighlightAlign(align);
+        setHighlightSequence(sequence);
+        setHighlightToken((t) => t + 1);
+        return;
+      }
+
+      try {
+        const [v, m] = await Promise.all([
+          api.getView(threadId, null, 80, sessionId, { around: sequence }),
+          openedRef.current?.mode === "live"
+            ? api.getMetadata(threadId, sessionId)
+            : Promise.resolve(null),
+        ]);
+        if (activeTabIdRef.current !== sessionId) return;
+        const firstSeq = v.entries[0]?.sequence ?? 0;
+        const lastSeq = v.entries[v.entries.length - 1]?.sequence ?? 0;
+        setView(v);
+        setOlderEntries([]);
+        setNewerEntries([]);
+        setHasMoreBefore(firstSeq > 1 && v.entries.length >= 20);
+        setHasMoreAfter(lastSeq < v.entry_sequence);
+        if (m) setMetadata(m);
+        setHighlightAlign(align);
+        setHighlightSequence(sequence);
+        setHighlightToken((t) => t + 1);
+
+        const existing = tabStateRef.current.get(sessionId);
+        if (existing) {
+          tabStateRef.current.set(sessionId, {
+            ...existing,
+            selectedThreadId: threadId,
+            view: v,
+            olderEntries: [],
+            newerEntries: [],
+            hasMoreBefore: firstSeq > 1 && v.entries.length >= 20,
+            hasMoreAfter: lastSeq < v.entry_sequence,
+            metadata: m ?? existing.metadata,
+          });
+        }
+      } catch (e) {
+        setBannerError(String(e));
+      }
+    },
+    [handleSelectThread, openSession]
+  );
+
+  const entrySequence = view?.entry_sequence ?? 0;
+  useEffect(() => {
+    if (!selectedThreadId) {
+      setThreadTurns(null);
+      return;
+    }
+    const cached = turnsCacheRef.current.get(selectedThreadId);
+    setThreadTurns(cached ?? null);
+    let alive = true;
+    api
+      .getThreadTurns(selectedThreadId)
+      .then((list) => {
+        if (!alive) return;
+        const prev = turnsCacheRef.current.get(selectedThreadId);
+        const unchanged =
+          prev !== undefined &&
+          prev.length === list.length &&
+          (list.length === 0 ||
+            (prev[0].sequence === list[0].sequence &&
+              prev[prev.length - 1].sequence === list[list.length - 1].sequence));
+        if (unchanged) {
+          setThreadTurns((cur) => (cur === prev ? cur : prev));
+          return;
+        }
+        turnsCacheRef.current.set(selectedThreadId, list);
+        if (turnsCacheRef.current.size > 64) {
+          const oldest = turnsCacheRef.current.keys().next().value;
+          if (oldest) turnsCacheRef.current.delete(oldest);
+        }
+        setThreadTurns(list);
+      })
+      .catch(() => {
+        if (alive) {
+          setThreadTurns((cur) => cur ?? []);
+        }
+      });
+    return () => {
+      alive = false;
+    };
+  }, [entrySequence, selectedThreadId]);
 
   const combinedEntries = useMemo(() => {
     if (!view) return [];
-    if (olderEntries.length === 0) return view.entries;
+    if (olderEntries.length === 0 && newerEntries.length === 0) return view.entries;
     const seen = new Set<number>();
     const merged: Entry[] = [];
-    for (const e of [...olderEntries, ...view.entries]) {
+    for (const e of [...olderEntries, ...view.entries, ...newerEntries]) {
       if (!seen.has(e.sequence)) {
         seen.add(e.sequence);
         merged.push(e);
       }
     }
     return merged;
-  }, [olderEntries, view]);
+  }, [newerEntries, olderEntries, view]);
 
   const committedOperations = useMemo(() => {
     const ops = new Set<string>();
@@ -1174,6 +1586,189 @@ export const App: React.FC = () => {
     setVoiceLevel(0);
   }, []);
 
+  const handleAddClipboardImages = useCallback((incoming: ClipboardImageDto[]) => {
+    if (incoming.length === 0) return;
+    const room = MAX_PENDING_IMAGES - pendingImagesRef.current.length;
+    if (room <= 0) {
+      setBannerError(`Up to ${MAX_PENDING_IMAGES} images can be attached per message.`);
+      return;
+    }
+    const added = incoming.slice(0, room).map(clipboardDtoToPendingImage);
+    setPendingImages((prev) => [...prev, ...added].slice(0, MAX_PENDING_IMAGES));
+    if (incoming.length > room) {
+      setBannerError(
+        `Attached ${added.length} image(s); limit is ${MAX_PENDING_IMAGES} per message.`
+      );
+    }
+  }, []);
+
+  const insertTextAtComposerCaret = useCallback((inserted: string) => {
+    if (!inserted) return;
+    const ta = textareaRef.current;
+    const cur = draftRef.current;
+    const start = ta ? (ta.selectionStart ?? cur.length) : cur.length;
+    const end = ta ? (ta.selectionEnd ?? start) : cur.length;
+    const next = cur.slice(0, start) + inserted + cur.slice(end);
+    const nextPos = start + inserted.length;
+    setDraft(next);
+    setCursorPos(nextPos);
+    window.requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextPos, nextPos);
+      }
+    });
+  }, []);
+
+  const handleInsertAtContext = useCallback(() => {
+    const ta = textareaRef.current;
+    const cur = draftRef.current;
+    const start = ta ? (ta.selectionStart ?? cur.length) : cur.length;
+    const end = ta ? (ta.selectionEnd ?? start) : cur.length;
+    const before = cur.slice(0, start);
+    const prefix = before.length > 0 && !/\s$/.test(before) ? " @" : "@";
+    const next = before + prefix + cur.slice(end);
+    const nextPos = start + prefix.length;
+    setDraft(next);
+    setCursorPos(nextPos);
+    setPopoverDismissedFor(null);
+    window.requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextPos, nextPos);
+      }
+    });
+  }, []);
+
+  const handleNativeClipboardPaste = useCallback(
+    async (opts?: { insertTextFallback?: boolean; fallbackText?: string }) => {
+      const curOpened = openedRef.current;
+      try {
+        const res = await api.readClipboard();
+        if (res.kind === "images" && res.images.length > 0) {
+          if (curOpened?.mode === "live") {
+            handleAddClipboardImages(res.images);
+            textareaRef.current?.focus();
+          }
+          return true;
+        }
+        if (res.kind === "text" && res.text.length > 0) {
+          // If clipboard holds a single local image file path or file:// URL, attach it.
+          const trimmed = res.text.trim();
+          if (
+            curOpened?.mode === "live" &&
+            !trimmed.includes("\n") &&
+            trimmed.length <= 4096 &&
+            IMAGE_PATH_EXT_RE.test(trimmed)
+          ) {
+            try {
+              const imgs = await api.readImageFiles([trimmed]);
+              if (imgs.length > 0) {
+                handleAddClipboardImages(imgs);
+                textareaRef.current?.focus();
+                return true;
+              }
+            } catch {
+              // Fall through to inserting plain text
+            }
+          }
+          if (opts?.insertTextFallback) {
+            insertTextAtComposerCaret(res.text);
+            return true;
+          }
+        }
+      } catch (err) {
+        setBannerError(err instanceof Error ? err.message : String(err));
+        return true;
+      }
+      if (opts?.insertTextFallback && opts.fallbackText) {
+        insertTextAtComposerCaret(opts.fallbackText);
+        return true;
+      }
+      return false;
+    },
+    [handleAddClipboardImages, insertTextAtComposerCaret]
+  );
+
+  // Tauri v2 native OS drag-and-drop (Finder / Explorer / Linux file managers)
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    api
+      .onDragDrop((ev) => {
+        if (ev.type === "enter" || ev.type === "over") {
+          if (openedRef.current?.mode === "live") {
+            setDragActive(true);
+          }
+        } else if (ev.type === "leave") {
+          setDragActive(false);
+        } else if (ev.type === "drop") {
+          setDragActive(false);
+          if (openedRef.current?.mode !== "live" || ev.paths.length === 0) return;
+          const imgPaths = ev.paths.filter((p) => IMAGE_PATH_EXT_RE.test(p));
+          if (imgPaths.length === 0) return;
+          api
+            .readImageFiles(imgPaths)
+            .then((imgs) => {
+              if (imgs.length > 0) handleAddClipboardImages(imgs);
+            })
+            .catch((err) => setBannerError(String(err)));
+        }
+      })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {
+        // Running outside Tauri webview (e.g. plain browser dev)
+      });
+    return () => {
+      unlisten?.();
+    };
+  }, [handleAddClipboardImages]);
+
+  // Close unified policy dropdown when clicking outside.
+  useEffect(() => {
+    if (!policyMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (policyMenuRef.current && !policyMenuRef.current.contains(e.target as Node)) {
+        setPolicyMenuOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    return () => window.removeEventListener("mousedown", onPointerDown);
+  }, [policyMenuOpen]);
+
+  const handleSelectPolicyOption = useCallback(
+    async (choice: "normal" | "auto_accept" | "plan" | "yolo") => {
+      setPolicyMenuOpen(false);
+      if (!opened || opened.mode !== "live") return;
+      try {
+        if (choice === "yolo") {
+          if (currentMode === "plan") {
+            await api.setPermissionMode("normal", opened.session.id);
+          }
+          if (!currentYolo) {
+            await api.setYolo(true, opened.session.id);
+          }
+        } else if (choice === "plan") {
+          await api.setPermissionMode("plan", opened.session.id);
+        } else {
+          if (currentYolo) {
+            await api.setYolo(false, opened.session.id);
+          }
+          if (currentMode !== choice) {
+            await api.setPermissionMode(choice, opened.session.id);
+          }
+        }
+        await refreshActiveThread();
+      } catch (e) {
+        setBannerError(String(e));
+      }
+    },
+    [currentMode, currentYolo, opened, refreshActiveThread]
+  );
+
   const handleAddImageFiles = useCallback(async (files: FileList | File[]) => {
     const incoming = Array.from(files);
     if (incoming.length === 0) return;
@@ -1260,6 +1855,19 @@ export const App: React.FC = () => {
         run: handleCompactThread,
       },
       {
+        id: "find",
+        label: "Find in Conversation",
+        description: "Search messages, tools, and errors in the current thread",
+        category: "View",
+        shortcut: `${modKey}F`,
+        disabled: !opened,
+        keywords: ["search", "grep", "ctrl+f", "filter"],
+        run: () => {
+          setFindOpen(true);
+          setFindFocusToken((t) => t + 1);
+        },
+      },
+      {
         id: "diff",
         slash: "/diff",
         argHint: "[file]",
@@ -1314,6 +1922,15 @@ export const App: React.FC = () => {
         category: "View",
         keywords: ["usage", "tokens", "analytics"],
         run: () => setNav((prev) => (prev === "stats" ? "sessions" : "stats")),
+      },
+      {
+        id: "memories",
+        slash: "/memory",
+        label: "Memories",
+        description: "Browse, add, edit, pin, pause, or delete learned memories",
+        category: "View",
+        keywords: ["memory", "memories", "facts", "preferences"],
+        run: () => setNav((prev) => (prev === "memories" ? "sessions" : "memories")),
       },
       {
         id: "diagnose",
@@ -2243,7 +2860,11 @@ export const App: React.FC = () => {
       setDraft("");
       setPendingImages([]);
       setCursorPos(0);
-      await refreshActiveThread();
+      if (hasMoreAfterRef.current) {
+        await handleJumpToLatest();
+      } else {
+        await refreshActiveThread();
+      }
     } catch (e) {
       setBannerError(String(e));
     } finally {
@@ -2252,12 +2873,21 @@ export const App: React.FC = () => {
   };
 
   // Global keyboard shortcuts:
-  // Cmd/Ctrl+K (Palette), Cmd/Ctrl+N (New Session), Cmd/Ctrl+B (Toggle Left Sidebar),
-  // Cmd/Ctrl+W (Close Tab), Cmd/Ctrl+1..9 (Switch Tab), Ctrl+T (Agents sidebar — no Ctrl+G),
-  // Ctrl+R (Voice dictation), Esc (cancel voice -> close overlay/popover -> stop active turn).
+  // Cmd/Ctrl+F (Find in thread), Cmd/Ctrl+K (Palette), Cmd/Ctrl+N (New Session),
+  // Cmd/Ctrl+B (Toggle Left Sidebar), Cmd/Ctrl+W (Close Tab), Cmd/Ctrl+1..9 (Switch Tab),
+  // Ctrl+T (Agents sidebar — no Ctrl+G), Ctrl+R (Voice dictation), Ctrl+V (native clipboard paste),
+  // Esc (cancel voice -> close overlay/find/popover -> stop active turn).
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const key = e.key.toLowerCase();
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && key === "f") {
+        if (openedRef.current && nav === "sessions") {
+          e.preventDefault();
+          setFindOpen(true);
+          setFindFocusToken((t) => t + 1);
+          return;
+        }
+      }
       if ((e.metaKey || e.ctrlKey) && !e.altKey && key === "k") {
         e.preventDefault();
         setPaletteOpen((v) => !v);
@@ -2293,6 +2923,25 @@ export const App: React.FC = () => {
           return;
         }
       }
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && key === "v") {
+        const active = document.activeElement;
+        const inComposer = active === textareaRef.current;
+        const inOtherInput =
+          active instanceof HTMLInputElement ||
+          (active instanceof HTMLTextAreaElement && !inComposer);
+        if (!inOtherInput && openedRef.current?.mode === "live") {
+          // Inside the composer, let the OS native paste shortcut (Cmd+V on macOS,
+          // Ctrl+V on Windows/Linux) flow to <textarea onPaste> so plain-text undo works.
+          // Intercept Ctrl+V on macOS (WebKit doesn't fire paste) AND any Cmd/Ctrl+V
+          // pressed while focus is outside an input (e.g. transcript viewport).
+          const isMacCtrlV = IS_MAC && e.ctrlKey && !e.metaKey;
+          if (!inComposer || isMacCtrlV) {
+            e.preventDefault();
+            void handleNativeClipboardPaste({ insertTextFallback: true });
+            return;
+          }
+        }
+      }
       if (e.ctrlKey && !e.metaKey && !e.altKey && key === "t") {
         e.preventDefault();
         setAgentsOpen((v) => !v);
@@ -2309,9 +2958,15 @@ export const App: React.FC = () => {
         if (voiceState === "listening" || voiceState === "loading") {
           e.preventDefault();
           void handleCancelVoice();
+        } else if (policyMenuOpen) {
+          e.preventDefault();
+          setPolicyMenuOpen(false);
         } else if (paletteOpen) {
           e.preventDefault();
           setPaletteOpen(false);
+        } else if (findOpen) {
+          e.preventDefault();
+          setFindOpen(false);
         } else if (voiceModalOpen) {
           e.preventDefault();
           setVoiceModalOpen(false);
@@ -2342,22 +2997,51 @@ export const App: React.FC = () => {
         }
       }
     };
+    const onWindowPaste = (e: ClipboardEvent) => {
+      const active = document.activeElement;
+      if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) {
+        return;
+      }
+      if (openedRef.current?.mode !== "live") return;
+      const items = Array.from(e.clipboardData?.items ?? []);
+      const webImages = items
+        .filter((item) => item.kind === "file" && ALLOWED_IMAGE_TYPES.has(item.type.toLowerCase()))
+        .map((item) => item.getAsFile())
+        .filter((f): f is File => f !== null);
+      if (webImages.length > 0) {
+        e.preventDefault();
+        void handleAddImageFiles(webImages);
+        textareaRef.current?.focus();
+        return;
+      }
+      e.preventDefault();
+      void handleNativeClipboardPaste({ insertTextFallback: false });
+    };
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("paste", onWindowPaste);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("paste", onWindowPaste);
+    };
   }, [
     closeTab,
     diagnosis,
     filePopoverOpen,
+    findOpen,
     gitDrawerOpen,
+    handleAddImageFiles,
     handleCancelVoice,
+    handleNativeClipboardPaste,
     handleToggleVoice,
     inspector,
     isLive,
     isThreadBusy,
     jobsModalOpen,
+    nav,
     newSessionOpen,
     openSession,
     paletteOpen,
+    policyMenuOpen,
     popoverKey,
     refreshActiveThread,
     selectedThreadId,
@@ -2447,6 +3131,9 @@ export const App: React.FC = () => {
           }}
           onOpenJobs={() => handleOpenJobs()}
           onClickStats={() => setNav((prev) => (prev === "stats" ? "sessions" : "stats"))}
+          onClickMemories={() =>
+            setNav((prev) => (prev === "memories" ? "sessions" : "memories"))
+          }
           onOpenVoice={() => setVoiceModalOpen(true)}
           onOpenDiagnose={() => void handleOpenDiagnose()}
           onToggleTheme={toggleTheme}
@@ -2485,12 +3172,42 @@ export const App: React.FC = () => {
             <input
               type="text"
               className="search-input"
-              placeholder="Search sessions…"
+              placeholder={
+                searchTab === "messages" ? "Search all messages…" : "Search sessions…"
+              }
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
+            {search && (
+              <button
+                type="button"
+                className="search-clear-btn"
+                onClick={() => setSearch("")}
+                title="Clear search"
+              >
+                <X size={11} />
+              </button>
+            )}
           </div>
           <div className="scope-row">
+            <div className="scope-pills">
+              <button
+                type="button"
+                className={`pill-btn ${searchTab === "sessions" ? "active" : ""}`}
+                onClick={() => setSearchTab("sessions")}
+                title="Browse and filter sessions"
+              >
+                Sessions
+              </button>
+              <button
+                type="button"
+                className={`pill-btn ${searchTab === "messages" ? "active" : ""}`}
+                onClick={() => setSearchTab("messages")}
+                title="Search across message contents in all sessions"
+              >
+                Messages
+              </button>
+            </div>
             <div className="scope-pills">
               <button
                 type="button"
@@ -2515,83 +3232,146 @@ export const App: React.FC = () => {
           className="session-list"
           onScroll={(e) => {
             const el = e.currentTarget;
-            if (
-              nextBefore !== null &&
-              !loadingSessions &&
-              el.scrollHeight - el.scrollTop - el.clientHeight < 140
-            ) {
-              refreshSessionsList({ appendBefore: nextBefore });
+            if (el.scrollHeight - el.scrollTop - el.clientHeight >= 140) return;
+            if (searchTab === "sessions") {
+              if (nextBefore !== null && !loadingSessions) {
+                refreshSessionsList({ appendBefore: nextBefore });
+              }
+            } else if (contentHasMore && contentNextBefore !== null && !loadingContent) {
+              void refreshContentSearch({ appendBefore: contentNextBefore });
             }
           }}
         >
-          {sessions.map((s) => {
-            const selected = opened?.session.id === s.id;
-            const tab = openTabs.find((t) => t.sessionId === s.id);
-            const isActiveElsewhere = activeIds.has(s.id) && !tab;
-            return (
-              <button
-                key={s.id}
-                type="button"
-                className={`session-item ${selected ? "selected" : ""}`}
-                onClick={() => openSession(s.id)}
-              >
-                <div className="session-item-top">
-                  <span className="session-title">
-                    {s.title || s.preview || "Untitled session"}
-                  </span>
-                  {tab ? (
-                    <span
-                      className={`tab-status-dot ${
-                        tab.status === "working"
-                          ? "working"
-                          : tab.status === "waiting"
-                            ? "waiting"
-                            : tab.status === "failed"
-                              ? "failed"
-                              : tab.unread
-                                ? "unread"
-                                : "open"
+          {searchTab === "messages" ? (
+            <>
+              {search.trim().length < 2 ? (
+                <div className="rail-empty-note">
+                  Type at least 2 characters to search messages across all sessions.
+                </div>
+              ) : contentResults.length === 0 && !loadingContent ? (
+                <div className="rail-empty-note">No matching messages</div>
+              ) : (
+                contentResults.map((m, idx) => {
+                  const roleLabel =
+                    m.kind === "title"
+                      ? "Title"
+                      : m.kind === "submission"
+                        ? "You"
+                        : m.kind === "assistant"
+                          ? "Bob"
+                          : m.thread_name || m.kind;
+                  return (
+                    <button
+                      key={`${m.session_id}:${m.thread_id}:${m.sequence ?? idx}`}
+                      type="button"
+                      className={`content-match-item ${
+                        opened?.session.id === m.session_id ? "selected" : ""
                       }`}
-                      title={`Open in tab (${tab.status})`}
-                    />
-                  ) : (
-                    isActiveElsewhere && (
-                      <span
-                        className="live-dot"
-                        title="Active in another bob process (opens in Live Inspect)"
-                      />
-                    )
-                  )}
-                </div>
-                <div className="session-meta">
-                  <span className="session-ws-chip" title={s.workspace}>
-                    <FolderGit2 size={10} />
-                    {workspaceName(s.workspace)}
-                  </span>
-                  <span className="mono">{formatRelativeTime(s.updated_at)}</span>
-                </div>
-              </button>
-            );
-          })}
+                      onClick={() =>
+                        void handleJumpToSequenceInThread(
+                          m.session_id,
+                          m.thread_id,
+                          m.sequence
+                        )
+                      }
+                    >
+                      <div className="content-match-top">
+                        <span className="session-title">
+                          {m.title || "Untitled session"}
+                        </span>
+                        <span className="content-match-role">{roleLabel}</span>
+                      </div>
+                      <div className="content-match-snippet">
+                        {renderHighlightedText(m.snippet, search)}
+                      </div>
+                      <div className="session-meta">
+                        <span className="session-ws-chip" title={m.workspace}>
+                          <FolderGit2 size={10} />
+                          {workspaceName(m.workspace)}
+                        </span>
+                        {!m.is_root_thread && (
+                          <span className="content-match-thread" title={m.thread_name}>
+                            <MessageSquareText size={9} />
+                            {m.thread_name || "agent"}
+                          </span>
+                        )}
+                        <span className="mono">{formatRelativeTime(m.updated_at)}</span>
+                      </div>
+                    </button>
+                  );
+                })
+              )}
 
-          {!loadingSessions && sessions.length === 0 && (
-            <div
-              style={{
-                padding: "24px 12px",
-                textAlign: "center",
-                fontSize: 12.5,
-                color: "var(--text-3)",
-              }}
-            >
-              No matching sessions
-            </div>
-          )}
+              {loadingContent && (
+                <div className="infinite-loader">
+                  <Loader2 size={12} className="spin" />
+                  <span>Searching…</span>
+                </div>
+              )}
+            </>
+          ) : (
+            <>
+              {sessions.map((s) => {
+                const selected = opened?.session.id === s.id;
+                const tab = openTabs.find((t) => t.sessionId === s.id);
+                const isActiveElsewhere = activeIds.has(s.id) && !tab;
+                return (
+                  <button
+                    key={s.id}
+                    type="button"
+                    className={`session-item ${selected ? "selected" : ""}`}
+                    onClick={() => openSession(s.id)}
+                  >
+                    <div className="session-item-top">
+                      <span className="session-title">
+                        {s.title || s.preview || "Untitled session"}
+                      </span>
+                      {tab ? (
+                        <span
+                          className={`tab-status-dot ${
+                            tab.status === "working"
+                              ? "working"
+                              : tab.status === "waiting"
+                                ? "waiting"
+                                : tab.status === "failed"
+                                  ? "failed"
+                                  : tab.unread
+                                    ? "unread"
+                                    : "open"
+                          }`}
+                          title={`Open in tab (${tab.status})`}
+                        />
+                      ) : (
+                        isActiveElsewhere && (
+                          <span
+                            className="live-dot"
+                            title="Active in another bob process (opens in Live Inspect)"
+                          />
+                        )
+                      )}
+                    </div>
+                    <div className="session-meta">
+                      <span className="session-ws-chip" title={s.workspace}>
+                        <FolderGit2 size={10} />
+                        {workspaceName(s.workspace)}
+                      </span>
+                      <span className="mono">{formatRelativeTime(s.updated_at)}</span>
+                    </div>
+                  </button>
+                );
+              })}
 
-          {nextBefore !== null && loadingSessions && (
-            <div className="infinite-loader">
-              <Loader2 size={12} className="spin" />
-              <span>Loading…</span>
-            </div>
+              {!loadingSessions && sessions.length === 0 && (
+                <div className="rail-empty-note">No matching sessions</div>
+              )}
+
+              {nextBefore !== null && loadingSessions && (
+                <div className="infinite-loader">
+                  <Loader2 size={12} className="spin" />
+                  <span>Loading…</span>
+                </div>
+              )}
+            </>
           )}
         </div>
 
@@ -2623,6 +3403,27 @@ export const App: React.FC = () => {
               </div>
             </header>
             <StatsView />
+          </>
+        ) : nav === "memories" ? (
+          <>
+            <header className="topbar">
+              <div className="topbar-left">
+                <Brain size={15} color="var(--text-2)" />
+                <span className="topbar-title">Memories</span>
+              </div>
+              <div className="topbar-right">
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => setNav("sessions")}
+                >
+                  Back to Session
+                </button>
+              </div>
+            </header>
+            <MemoryView
+              workspace={opened?.session.workspace ?? bootstrap?.default_workspace ?? null}
+            />
           </>
         ) : (
           <>
@@ -2708,37 +3509,39 @@ export const App: React.FC = () => {
                 )}
 
                 {opened?.mode === "live" && (
-                  <>
-                    <button
-                      type="button"
-                      className="btn-ghost"
-                      title="Compact context"
-                      onClick={() => {
-                        api
-                          .compactThread(selectedThreadId, opened.session.id)
-                          .then(() => refreshActiveThread())
-                          .catch((e) => setBannerError(String(e)));
-                      }}
-                    >
-                      <Minimize2 size={13} />
-                      Compact
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-ghost"
-                      title="Session diagnostics"
-                      onClick={() => {
-                        api
-                          .getDiagnose(opened.session.id)
-                          .then(setDiagnosis)
-                          .catch((e) => setBannerError(String(e)));
-                      }}
-                    >
-                      <Activity size={13} />
-                      Diagnose
-                    </button>
-                  </>
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    title="Compact context"
+                    onClick={() => {
+                      api
+                        .compactThread(selectedThreadId, opened.session.id)
+                        .then(() => refreshActiveThread())
+                        .catch((e) => setBannerError(String(e)));
+                    }}
+                  >
+                    <Minimize2 size={13} />
+                    Compact
+                  </button>
                 )}
+
+                <button
+                  type="button"
+                  className={`btn-ghost ${findOpen ? "active" : ""}`}
+                  style={{ width: 26, height: 26, padding: 0 }}
+                  title="Find in conversation (⌘F / Ctrl+F)"
+                  onClick={() => {
+                    setFindOpen((open) => {
+                      if (!open) {
+                        setFindFocusToken((t) => t + 1);
+                        return true;
+                      }
+                      return false;
+                    });
+                  }}
+                >
+                  <Search size={13} />
+                </button>
               </div>
             </header>
             )}
@@ -2807,14 +3610,108 @@ export const App: React.FC = () => {
                   hasMoreBefore={hasMoreBefore}
                   loadingMore={loadingMore}
                   onLoadMore={handleLoadMore}
-                  onInspect={(title, text) => setInspector({ title, text })}
-                  onInspectImage={(title, imageUrl, imageMeta) =>
-                    setInspector({ title, imageUrl, imageMeta })
+                  hasMoreAfter={hasMoreAfter}
+                  loadingNewer={loadingNewer}
+                  onLoadNewer={handleLoadNewer}
+                  onJumpToLatest={handleJumpToLatest}
+                  highlightSequence={highlightSequence}
+                  highlightToken={highlightToken}
+                  highlightAlign={highlightAlign}
+                  turns={threadTurns}
+                  findOpen={findOpen}
+                  findFocusToken={findFocusToken}
+                  onCloseFind={handleCloseFind}
+                  onJumpToSequence={(seq, align) =>
+                    void handleJumpToSequenceInThread(
+                      opened.session.id,
+                      selectedThreadId,
+                      seq,
+                      align
+                    )
                   }
+                  onInspect={handleInspect}
+                  onInspectImage={handleInspectImage}
                 />
 
                 <div className="composer-deck">
                   <div className="composer-deck-inner">
+                    {otherWaitingChildren.length > 0 && (
+                      <div className="child-attention-bar" role="status">
+                        <div className="child-attention-items">
+                          {otherWaitingChildren.slice(0, 3).map((child) => {
+                            const needsInput = child.needs_approval;
+                            const interrupted =
+                              child.state === "held" || child.state === "interrupted";
+                            return (
+                              <div key={child.id} className="child-attention-row">
+                                <span className="agent-dot waiting" />
+                                <span className="child-attention-label">
+                                  <strong>{child.name || "Agent"}</strong>
+                                  <span>
+                                    {needsInput
+                                      ? " needs input or approval"
+                                      : " was interrupted"}
+                                  </span>
+                                </span>
+                                <div className="child-attention-actions">
+                                  <button
+                                    type="button"
+                                    className="btn-secondary child-att-btn"
+                                    onClick={() => void handleSelectThread(child.id)}
+                                  >
+                                    {needsInput ? "Respond" : "Inspect"}
+                                  </button>
+                                  {opened.mode === "live" && interrupted && (
+                                    <button
+                                      type="button"
+                                      className="btn-secondary child-att-btn"
+                                      onClick={() => {
+                                        api
+                                          .resumeThread(child.id, opened.session.id)
+                                          .then(() => refreshActiveThread())
+                                          .catch((e) => setBannerError(String(e)));
+                                      }}
+                                    >
+                                      <Play size={10} color="var(--green)" />
+                                      Resume
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                          {otherWaitingChildren.length > 3 && (
+                            <div className="child-attention-more">
+                              <span>
+                                +{otherWaitingChildren.length - 3} more agents need attention
+                              </span>
+                              <div className="child-attention-actions">
+                                <button
+                                  type="button"
+                                  className="btn-ghost child-att-btn"
+                                  onClick={() => setAgentsOpen(true)}
+                                >
+                                  Open sidebar
+                                </button>
+                                {opened.mode === "live" &&
+                                  otherWaitingChildren.some(
+                                    (t) => t.state === "held" || t.state === "interrupted"
+                                  ) && (
+                                    <button
+                                      type="button"
+                                      className="btn-secondary child-att-btn"
+                                      onClick={() => void handleResumeAllInterrupted()}
+                                    >
+                                      Resume all
+                                    </button>
+                                  )}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
                     <PromptDeck
                       sessionId={opened.session.id}
                       mode={opened.mode}
@@ -2822,6 +3719,7 @@ export const App: React.FC = () => {
                       controls={metadata?.controls ?? null}
                       fallbackTodos={fallbackTodos}
                       jobs={metadata?.jobs ?? []}
+                      hideTodos
                       onRefresh={() => refreshActiveThread()}
                       onError={(msg) => setBannerError(msg)}
                       onInspectJob={handleOpenJobs}
@@ -2874,7 +3772,14 @@ export const App: React.FC = () => {
                       )}
 
                       <div
-                        className={`composer-box ${dragActive ? "drag-active" : ""}`}
+                        className={`composer-shell ${
+                          (metadata?.controls?.todos && metadata.controls.todos.length > 0
+                            ? metadata.controls.todos
+                            : fallbackTodos
+                          ).length > 0
+                            ? "has-todos"
+                            : ""
+                        } ${dragActive ? "drag-active" : ""}`}
                         onDragOver={(e) => {
                           if (opened.mode !== "live") return;
                           if (e.dataTransfer.types.includes("Files")) {
@@ -2899,6 +3804,15 @@ export const App: React.FC = () => {
                           }
                         }}
                       >
+                        <TodoShelf
+                          todos={
+                            metadata?.controls?.todos && metadata.controls.todos.length > 0
+                              ? metadata.controls.todos
+                              : fallbackTodos
+                          }
+                          embedded
+                        />
+                        <div className="composer-box">
                         <input
                           ref={fileInputRef}
                           type="file"
@@ -3037,18 +3951,48 @@ export const App: React.FC = () => {
                           onPaste={(e) => {
                             if (opened.mode !== "live") return;
                             const items = Array.from(e.clipboardData?.items ?? []);
-                            let imageFiles = items
-                              .filter((item) => item.kind === "file" && item.type.startsWith("image/"))
+                            const directImageFiles = items
+                              .filter(
+                                (item) =>
+                                  item.kind === "file" &&
+                                  ALLOWED_IMAGE_TYPES.has(item.type.toLowerCase())
+                              )
                               .map((item) => item.getAsFile())
                               .filter((f): f is File => f !== null);
-                            if (imageFiles.length === 0) {
-                              imageFiles = Array.from(e.clipboardData?.files ?? []).filter((f) =>
-                                f.type.startsWith("image/")
-                              );
-                            }
-                            if (imageFiles.length > 0) {
+                            if (directImageFiles.length > 0) {
                               e.preventDefault();
-                              void handleAddImageFiles(imageFiles);
+                              void handleAddImageFiles(directImageFiles);
+                              return;
+                            }
+                            const fallbackWebImages = Array.from(
+                              e.clipboardData?.files ?? []
+                            ).filter((f) => ALLOWED_IMAGE_TYPES.has(f.type.toLowerCase()));
+                            if (fallbackWebImages.length > 0) {
+                              e.preventDefault();
+                              void handleAddImageFiles(fallbackWebImages);
+                              return;
+                            }
+                            // Detect non-web image formats (e.g. macOS TIFF/Preview/Finder copy),
+                            // empty-file clipboardData, or pasted local image file paths -> read
+                            // natively via OS pasteboard with safe text fallback.
+                            const types = Array.from(e.clipboardData?.types ?? []);
+                            const plainText = e.clipboardData?.getData("text/plain") ?? "";
+                            const trimmedText = plainText.trim();
+                            const hasNativeImageSignal =
+                              types.some(
+                                (t) => t === "Files" || t.toLowerCase().startsWith("image/")
+                              ) ||
+                              items.some((i) => i.kind === "file") ||
+                              trimmedText.length === 0 ||
+                              (!trimmedText.includes("\n") &&
+                                trimmedText.length <= 4096 &&
+                                IMAGE_PATH_EXT_RE.test(trimmedText));
+                            if (hasNativeImageSignal) {
+                              e.preventDefault();
+                              void handleNativeClipboardPaste({
+                                insertTextFallback: true,
+                                fallbackText: plainText,
+                              });
                             }
                           }}
                           onChange={(e) => {
@@ -3176,135 +4120,217 @@ export const App: React.FC = () => {
 
                       <div className="composer-footer">
                         <div className="composer-controls">
-                          <div className="mode-segmented" title="Permission mode">
-                            {(
-                              [
-                                ["normal", "Normal"],
-                                ["auto_accept", "Auto-Accept"],
-                                ["plan", "Plan"],
-                              ] as Array<[PermissionMode, string]>
-                            ).map(([m, label]) => (
-                              <button
-                                key={m}
-                                type="button"
-                                disabled={opened.mode !== "live"}
-                                className={`mode-btn ${
-                                  currentMode === m
-                                    ? `active ${m === "plan" ? "plan" : m === "auto_accept" ? "auto" : ""}`
-                                    : ""
-                                }`}
-                                onClick={() => handleModeChange(m)}
-                              >
-                                {label}
-                              </button>
-                            ))}
-                          </div>
+                          <div className="policy-dropdown" ref={policyMenuRef}>
+                            <button
+                              type="button"
+                              disabled={opened.mode !== "live"}
+                              className={`composer-chip ${
+                                currentMode === "plan"
+                                  ? "plan"
+                                  : currentYolo
+                                    ? "yolo"
+                                    : currentMode === "auto_accept"
+                                      ? "auto"
+                                      : ""
+                              }`}
+                              onClick={() => setPolicyMenuOpen((v) => !v)}
+                              title={
+                                currentMode === "plan"
+                                  ? currentYolo
+                                    ? "Plan mode (read-only) · YOLO armed"
+                                    : "Plan mode — read-only planning"
+                                  : currentYolo
+                                    ? "YOLO mode — auto-approves all tool calls"
+                                    : currentMode === "auto_accept"
+                                      ? "Auto-Accept — auto-approves file edits"
+                                      : "Ask — confirms edits and commands"
+                              }
+                            >
+                              {currentMode === "plan" ? (
+                                <Compass size={11} />
+                              ) : currentYolo ? (
+                                <Zap size={11} />
+                              ) : currentMode === "auto_accept" ? (
+                                <CheckCheck size={11} />
+                              ) : (
+                                <Shield size={11} />
+                              )}
+                              <span>
+                                {currentMode === "plan"
+                                  ? currentYolo
+                                    ? "Plan · YOLO"
+                                    : "Plan"
+                                  : currentYolo
+                                    ? "YOLO"
+                                    : currentMode === "auto_accept"
+                                      ? "Auto"
+                                      : "Ask"}
+                              </span>
+                              <ChevronDown size={10} className="chip-caret" />
+                            </button>
 
-                          <button
-                            type="button"
-                            disabled={opened.mode !== "live"}
-                            className={`yolo-btn ${currentYolo ? "active" : ""}`}
-                            onClick={handleToggleYolo}
-                            title={
-                              currentYolo
-                                ? "YOLO mode ON — auto-approves tool calls without prompting"
-                                : "Toggle YOLO mode (bypass tool approval prompts)"
-                            }
-                          >
-                            <Zap size={11} />
-                            YOLO
-                          </button>
+                            {policyMenuOpen && (
+                              <div className="policy-menu" role="menu">
+                                {(
+                                  [
+                                    {
+                                      id: "normal" as const,
+                                      label: "Ask",
+                                      desc: "Confirm edits & commands",
+                                      icon: <Shield size={12} />,
+                                      active: !currentYolo && currentMode === "normal",
+                                    },
+                                    {
+                                      id: "auto_accept" as const,
+                                      label: "Auto-Accept",
+                                      desc: "Auto-approve file edits",
+                                      icon: <CheckCheck size={12} />,
+                                      active: !currentYolo && currentMode === "auto_accept",
+                                    },
+                                    {
+                                      id: "plan" as const,
+                                      label: "Plan",
+                                      desc: "Read-only planning mode",
+                                      icon: <Compass size={12} />,
+                                      active: currentMode === "plan",
+                                    },
+                                    {
+                                      id: "yolo" as const,
+                                      label: "YOLO",
+                                      desc: "Bypass all approval prompts",
+                                      icon: <Zap size={12} />,
+                                      active: currentYolo && currentMode !== "plan",
+                                      tone: "yolo",
+                                    },
+                                  ]
+                                ).map((opt) => (
+                                  <button
+                                    key={opt.id}
+                                    type="button"
+                                    role="menuitemradio"
+                                    aria-checked={opt.active}
+                                    className={`policy-menu-item ${opt.active ? "active" : ""} ${
+                                      opt.tone ?? ""
+                                    }`}
+                                    onClick={() => void handleSelectPolicyOption(opt.id)}
+                                  >
+                                    <span className="policy-menu-icon">{opt.icon}</span>
+                                    <span className="policy-menu-copy">
+                                      <span className="policy-menu-label">{opt.label}</span>
+                                      <span className="policy-menu-desc">{opt.desc}</span>
+                                    </span>
+                                    {opt.active && <Check size={12} className="policy-menu-check" />}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </div>
 
                           {currentProfile && (
                             <>
-                              <select
-                                className="select-pill"
-                                disabled={opened.mode !== "live"}
-                                value={currentProfile.model}
+                              <label
+                                className="composer-select-wrap"
                                 title={`Model: ${currentProfile.model}`}
-                                onChange={(e) =>
-                                  handleModelChange(e.target.value, currentProfile.reasoning)
-                                }
                               >
-                                {modelOptions.map((m) => (
-                                  <option key={m} value={m}>
-                                    {shortModelName(m)}
-                                  </option>
-                                ))}
-                              </select>
+                                <select
+                                  className="composer-select model"
+                                  disabled={opened.mode !== "live"}
+                                  value={currentProfile.model}
+                                  onChange={(e) =>
+                                    handleModelChange(e.target.value, currentProfile.reasoning)
+                                  }
+                                >
+                                  {modelOptions.map((m) => (
+                                    <option key={m} value={m}>
+                                      {compactModelLabel(m)}
+                                    </option>
+                                  ))}
+                                </select>
+                                <ChevronDown size={10} className="chip-caret" />
+                              </label>
 
-                              <select
-                                className="select-pill"
-                                style={{ maxWidth: 108 }}
-                                disabled={opened.mode !== "live"}
-                                value={currentProfile.reasoning}
-                                title="Reasoning effort"
-                                onChange={(e) =>
-                                  handleModelChange(
-                                    currentProfile.model,
-                                    e.target.value as ReasoningEffort
-                                  )
-                                }
+                              <label
+                                className="composer-select-wrap"
+                                title={`Thinking effort: ${currentProfile.reasoning}`}
                               >
-                                {REASONING_LEVELS.map((lvl) => (
-                                  <option key={lvl} value={lvl}>
-                                    {lvl === "off" ? "think: off" : `think: ${lvl}`}
-                                  </option>
-                                ))}
-                              </select>
+                                <svg
+                                  width="10"
+                                  height="10"
+                                  viewBox="0 0 10 10"
+                                  fill="currentColor"
+                                  className="chip-leading-icon"
+                                  aria-hidden="true"
+                                >
+                                  <path d="M5 0.5 6.2 3.8 9.5 5 6.2 6.2 5 9.5 3.8 6.2 0.5 5 3.8 3.8Z" />
+                                </svg>
+                                <select
+                                  className="composer-select thinking"
+                                  disabled={opened.mode !== "live"}
+                                  value={currentProfile.reasoning}
+                                  onChange={(e) =>
+                                    handleModelChange(
+                                      currentProfile.model,
+                                      e.target.value as ReasoningEffort
+                                    )
+                                  }
+                                >
+                                  {REASONING_LEVELS.map((lvl) => (
+                                    <option key={lvl} value={lvl}>
+                                      {REASONING_SHORT[lvl]}
+                                    </option>
+                                  ))}
+                                </select>
+                                <ChevronDown size={10} className="chip-caret" />
+                              </label>
                             </>
                           )}
                         </div>
 
-                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                        <div className="composer-actions">
                           {opened.mode === "live" && (
                             <>
                               <button
                                 type="button"
-                                className="btn-ghost"
-                                style={{ width: 28, height: 28, padding: 0 }}
-                                title="Attach image (PNG, JPEG, WebP, GIF — or paste / drop)"
+                                className="btn-ghost composer-icon-btn"
+                                title="Add file context (@)"
+                                onClick={handleInsertAtContext}
+                              >
+                                <AtSign size={13} />
+                              </button>
+
+                              <button
+                                type="button"
+                                className="btn-ghost composer-icon-btn"
+                                title="Attach image (PNG, JPEG, WebP, GIF — or Cmd/Ctrl+V / drop)"
                                 onClick={() => fileInputRef.current?.click()}
                               >
-                                <ImagePlus size={14} />
+                                <ImagePlus size={13} />
                               </button>
 
                               {voiceStatus?.supported !== false && (
-                                <div style={{ display: "inline-flex", alignItems: "center", gap: 2 }}>
-                                  <button
-                                    type="button"
-                                    className={`btn-ghost ${
-                                      voiceState === "listening" ? "voice-mic-active" : ""
-                                    }`}
-                                    style={{ width: 28, height: 28, padding: 0 }}
-                                    disabled={voiceState === "transcribing"}
-                                    onClick={() => void handleToggleVoice()}
-                                    title={
-                                      voiceState === "listening"
-                                        ? "Stop and transcribe (Ctrl+R)"
-                                        : voiceStatus?.active_model
-                                          ? `Dictate with Whisper ${voiceStatus.active_model} (Ctrl+R)`
-                                          : "Set up local Whisper voice dictation (Ctrl+R)"
-                                    }
-                                  >
-                                    {voiceState === "listening" ? (
-                                      <MicOff size={14} />
-                                    ) : voiceState === "loading" || voiceState === "transcribing" ? (
-                                      <Loader2 size={14} className="spin" />
-                                    ) : (
-                                      <Mic size={14} />
-                                    )}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="btn-ghost"
-                                    style={{ width: 22, height: 28, padding: 0, color: "var(--text-3)" }}
-                                    onClick={() => setVoiceModalOpen(true)}
-                                    title="Configure Whisper voice models (/voice)"
-                                  >
-                                    <Settings2 size={11} />
-                                  </button>
-                                </div>
+                                <button
+                                  type="button"
+                                  className={`btn-ghost composer-icon-btn ${
+                                    voiceState === "listening" ? "voice-mic-active" : ""
+                                  }`}
+                                  disabled={voiceState === "transcribing"}
+                                  onClick={() => void handleToggleVoice()}
+                                  title={
+                                    voiceState === "listening"
+                                      ? "Stop and transcribe (Ctrl+R)"
+                                      : voiceStatus?.active_model
+                                        ? `Dictate with Whisper ${voiceStatus.active_model} (Ctrl+R)`
+                                        : "Voice dictation (Ctrl+R)"
+                                  }
+                                >
+                                  {voiceState === "listening" ? (
+                                    <MicOff size={13} />
+                                  ) : voiceState === "loading" || voiceState === "transcribing" ? (
+                                    <Loader2 size={13} className="spin" />
+                                  ) : (
+                                    <Mic size={13} />
+                                  )}
+                                </button>
                               )}
                             </>
                           )}
@@ -3312,7 +4338,7 @@ export const App: React.FC = () => {
                           {opened.mode === "live" && isThreadHeldOrInterrupted && (
                             <button
                               type="button"
-                              className="btn-secondary"
+                              className="btn-secondary composer-act-btn"
                               onClick={() => {
                                 api
                                   .resumeThread(selectedThreadId, opened.session.id)
@@ -3320,7 +4346,7 @@ export const App: React.FC = () => {
                                   .catch((e) => setBannerError(String(e)));
                               }}
                             >
-                              <Play size={12} color="var(--green)" />
+                              <Play size={11} color="var(--green)" />
                               Resume
                             </button>
                           )}
@@ -3328,7 +4354,7 @@ export const App: React.FC = () => {
                           {opened.mode === "live" && isThreadBusy && (
                             <button
                               type="button"
-                              className="btn-danger"
+                              className="btn-danger composer-act-btn"
                               disabled={isThreadStopping}
                               onClick={() => {
                                 api
@@ -3338,9 +4364,9 @@ export const App: React.FC = () => {
                               }}
                             >
                               {isThreadStopping ? (
-                                <Loader2 size={12} className="spin" />
+                                <Loader2 size={11} className="spin" />
                               ) : (
-                                <Square size={12} />
+                                <Square size={11} />
                               )}
                               {isThreadStopping ? "Stopping…" : "Stop"}
                             </button>
@@ -3348,8 +4374,7 @@ export const App: React.FC = () => {
 
                           <button
                             type="button"
-                            className="btn-primary"
-                            style={{ height: 30, padding: "0 12px" }}
+                            className="btn-primary composer-send-btn"
                             disabled={
                               opened.mode !== "live" ||
                               (!draft.trim() && pendingImages.length === 0) ||
@@ -3370,6 +4395,7 @@ export const App: React.FC = () => {
                             )}
                           </button>
                         </div>
+                      </div>
                       </div>
                       </div>
                     </div>
@@ -3443,6 +4469,7 @@ export const App: React.FC = () => {
         <InspectorModal
           title={inspector.title}
           text={inspector.text}
+          markdown={inspector.markdown}
           imageUrl={inspector.imageUrl}
           imageMeta={inspector.imageMeta}
           onClose={() => setInspector(null)}
@@ -3466,6 +4493,9 @@ export const App: React.FC = () => {
           currentSessionId={opened?.session.id ?? null}
           openTabStatuses={openTabStatuses}
           onSelectSession={(sid) => void openSession(sid)}
+          onSelectMessageMatch={(sid, tid, seq) =>
+            void handleJumpToSequenceInThread(sid, tid, seq)
+          }
           onClose={() => setPaletteOpen(false)}
         />
       )}
