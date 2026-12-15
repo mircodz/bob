@@ -921,6 +921,12 @@ async fn wait_agent_returns_the_report_once() {
         .next("root-owned-fixture")
         .await
         .finish(tool_call("wait_agent", json!({"thread_id":child})));
+    wait_view(&handle, &root.thread, |view| {
+        view.operations
+            .iter()
+            .any(|o| o.name == "wait_agent" && o.state == OperationState::Waiting)
+    })
+    .await;
     helper.finish(answer("helper final report text"));
     let collected = requests.next("root-owned-fixture").await;
     assert!(collected.contains("helper final report text"));
