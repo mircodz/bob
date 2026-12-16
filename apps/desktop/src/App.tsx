@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   AtSign,
@@ -82,6 +82,7 @@ import {
   formatBytes,
   formatRelativeTime,
   formatTokens,
+  modelProvider,
   shortModelName,
   workspaceName,
 } from "./utils/format";
@@ -130,8 +131,11 @@ const IS_MAC =
   typeof navigator !== "undefined" &&
   navigator.platform.toLowerCase().includes("mac");
 
-function compactModelLabel(modelId: string): string {
-  return shortModelName(modelId).replace(/^claude-/i, "");
+function compactModelLabel(modelId: string, showProvider = false): string {
+  const short = shortModelName(modelId).replace(/^claude-/i, "");
+  if (!showProvider) return short;
+  const provider = modelProvider(modelId);
+  return provider ? `${provider}:${short}` : short;
 }
 
 function clipboardDtoToPendingImage(img: ClipboardImageDto): PendingImage {
@@ -350,6 +354,12 @@ export const App: React.FC = () => {
   liveRef.current = live;
   const draftRef = useRef(draft);
   draftRef.current = draft;
+  useLayoutEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
+  }, [draft, activeTabId, view]);
   const pendingImagesRef = useRef(pendingImages);
   pendingImagesRef.current = pendingImages;
   const openTabsRef = useRef(openTabs);
@@ -380,6 +390,10 @@ export const App: React.FC = () => {
       // ignore
     }
   }, []);
+
+  useEffect(() => {
+    void api.syncWindowTheme(theme).catch(() => {});
+  }, [theme]);
 
   const toggleTheme = useCallback(() => {
     setTheme((prev) => {
@@ -1810,6 +1824,15 @@ export const App: React.FC = () => {
     return list;
   }, [currentProfile?.model, models]);
 
+  const hasMultipleModelProviders = useMemo(() => {
+    const providers = new Set<string>();
+    for (const m of modelOptions) {
+      providers.add(modelProvider(m) ?? "");
+      if (providers.size > 1) return true;
+    }
+    return false;
+  }, [modelOptions]);
+
   // Unified action registry backing both Cmd/Ctrl+K palette and inline / slash commands.
   const paletteActions = useMemo<PaletteAction[]>(() => {
     const modKey = navigator.platform.toLowerCase().includes("mac") ? "⌘" : "Ctrl+";
@@ -2120,12 +2143,14 @@ export const App: React.FC = () => {
     if (isLive && currentProfile) {
       for (const m of modelOptions) {
         if (m === currentProfile.model) continue;
+        const short = shortModelName(m);
+        const provider = modelProvider(m);
         items.push({
           id: `model:${m}`,
-          label: `Model: ${shortModelName(m)}`,
-          description: m,
+          label: `Model: ${hasMultipleModelProviders && provider ? `${provider}:${short}` : short}`,
+          description: hasMultipleModelProviders ? m : "Switch active model",
           category: "Model",
-          keywords: ["switch", "model", m],
+          keywords: ["switch", "model", short, m],
           run: () => handleModelChange(m, currentProfile.reasoning),
         });
       }
@@ -2161,6 +2186,7 @@ export const App: React.FC = () => {
     handleUnwindThread,
     isLive,
     isRootThread,
+    hasMultipleModelProviders,
     metadata?.jobs,
     modelOptions,
     opened,
@@ -2349,14 +2375,16 @@ export const App: React.FC = () => {
       }
       const all: SlashArgOption[] = modelOptions.map((m) => {
         const short = shortModelName(m);
+        const provider = modelProvider(m);
         const isCurrent = m === currentProfile.model;
         const ctx = windowById.get(m);
-        const uniqueVal = (shortCounts.get(short) ?? 0) > 1 ? m : short;
+        const hasCollision = (shortCounts.get(short) ?? 0) > 1;
+        const uniqueVal = hasCollision ? m : short;
         return {
           id: `model:${m}`,
           value: uniqueVal,
           label: short,
-          detail: short !== m ? m : undefined,
+          detail: hasMultipleModelProviders || hasCollision ? (provider ?? m) : undefined,
           badge: isCurrent ? "Current" : ctx ? `${formatTokens(ctx)} ctx` : undefined,
           badgeTone: isCurrent ? "accent" : "neutral",
           active: isCurrent,
@@ -2678,6 +2706,7 @@ export const App: React.FC = () => {
     handleModelChange,
     handleOpenJobs,
     handleToggleYolo,
+    hasMultipleModelProviders,
     metadata?.jobs,
     modelOptions,
     models,
@@ -3934,7 +3963,7 @@ export const App: React.FC = () => {
                         <textarea
                           ref={textareaRef}
                           className="composer-textarea"
-                          rows={2}
+                          rows={1}
                           disabled={opened.mode !== "live"}
                           placeholder={
                             opened.mode === "read_only"
@@ -4229,11 +4258,16 @@ export const App: React.FC = () => {
                           {currentProfile && (
                             <>
                               <label
-                                className="composer-select-wrap"
+                                className={`composer-select-wrap ${opened.mode !== "live" ? "disabled" : ""}`}
                                 title={`Model: ${currentProfile.model}`}
                               >
+                                <span className="composer-select-value model">
+                                  {compactModelLabel(currentProfile.model, hasMultipleModelProviders)}
+                                </span>
+                                <ChevronDown size={10} className="chip-caret" />
                                 <select
-                                  className="composer-select model"
+                                  className="composer-select-native"
+                                  aria-label="Model"
                                   disabled={opened.mode !== "live"}
                                   value={currentProfile.model}
                                   onChange={(e) =>
@@ -4242,15 +4276,16 @@ export const App: React.FC = () => {
                                 >
                                   {modelOptions.map((m) => (
                                     <option key={m} value={m}>
-                                      {compactModelLabel(m)}
+                                      {hasMultipleModelProviders && modelProvider(m)
+                                        ? `${modelProvider(m)}:${shortModelName(m)}`
+                                        : shortModelName(m)}
                                     </option>
                                   ))}
                                 </select>
-                                <ChevronDown size={10} className="chip-caret" />
                               </label>
 
                               <label
-                                className="composer-select-wrap"
+                                className={`composer-select-wrap ${opened.mode !== "live" ? "disabled" : ""}`}
                                 title={`Thinking effort: ${currentProfile.reasoning}`}
                               >
                                 <svg
@@ -4263,8 +4298,13 @@ export const App: React.FC = () => {
                                 >
                                   <path d="M5 0.5 6.2 3.8 9.5 5 6.2 6.2 5 9.5 3.8 6.2 0.5 5 3.8 3.8Z" />
                                 </svg>
+                                <span className="composer-select-value">
+                                  {REASONING_SHORT[currentProfile.reasoning]}
+                                </span>
+                                <ChevronDown size={10} className="chip-caret" />
                                 <select
-                                  className="composer-select thinking"
+                                  className="composer-select-native"
+                                  aria-label="Thinking effort"
                                   disabled={opened.mode !== "live"}
                                   value={currentProfile.reasoning}
                                   onChange={(e) =>
@@ -4280,7 +4320,6 @@ export const App: React.FC = () => {
                                     </option>
                                   ))}
                                 </select>
-                                <ChevronDown size={10} className="chip-caret" />
                               </label>
                             </>
                           )}

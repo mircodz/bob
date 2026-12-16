@@ -472,7 +472,7 @@ pub(super) fn draw_picker(
         let start = bob_ui::widgets::keep_visible(0, selected_pos, rows, filtered.len());
         let label_width = filtered
             .iter()
-            .map(|(_, item)| Line::raw(safe(&item.label)).width())
+            .map(|(_, item)| Line::raw(safe(picker.display_label(item))).width())
             .max()
             .unwrap_or(0)
             .min(inner.width.saturating_sub(3) as usize);
@@ -483,7 +483,7 @@ pub(super) fn draw_picker(
             } else {
                 Palette::POPUP_BG()
             };
-            let label = fit_text(&safe(&item.label), label_width);
+            let label = fit_text(&safe(picker.display_label(item)), label_width);
             let pad = label_width.saturating_sub(Line::raw(label.clone()).width());
             let mut spans = vec![Span::styled(
                 format!(" {} ", if selected { "❯" } else { " " }),

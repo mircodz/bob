@@ -339,6 +339,17 @@ export const api = {
   sendNotification: (title: string, body: string, urgent = false) =>
     invoke<void>("send_notification", { title, body, urgent }),
 
+  syncWindowTheme: (theme: "dark" | "light") =>
+    invoke<void>("sync_window_theme", { theme }),
+
+  windowMinimize: () => invoke<void>("window_minimize"),
+
+  windowToggleMaximize: () => invoke<boolean>("window_toggle_maximize"),
+
+  windowIsMaximized: () => invoke<boolean>("window_is_maximized"),
+
+  windowClose: () => invoke<void>("window_close"),
+
   onLiveSnapshot: (handler: (snapshot: LiveSnapshotDto) => void): Promise<UnlistenFn> =>
     listen<LiveSnapshotDto>("bob:live", (event) => handler(event.payload)),
 

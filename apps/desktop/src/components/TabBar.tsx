@@ -1,5 +1,6 @@
-import React from "react";
+import React, { useEffect, useState } from "react";
 import { Command, Eye, PanelRight, Plus, X } from "lucide-react";
+import { api } from "../api/tauri";
 import type { SessionTabStatus } from "../types/bob";
 import { workspaceName } from "../utils/format";
 
@@ -41,11 +42,35 @@ export const TabBar: React.FC<TabBarProps> = ({
   onNewTab,
 }) => {
   const isMac = navigator.platform.toLowerCase().includes("mac");
+  const isWindows =
+    !isMac &&
+    (navigator.userAgent.toLowerCase().includes("windows") ||
+      navigator.platform.toLowerCase().startsWith("win"));
   const modKey = isMac ? "⌘" : "Ctrl+";
+  const [isMaximized, setIsMaximized] = useState(false);
+
+  useEffect(() => {
+    if (!isWindows) return;
+    let alive = true;
+    const sync = () => {
+      void api
+        .windowIsMaximized()
+        .then((val) => {
+          if (alive) setIsMaximized(val);
+        })
+        .catch(() => {});
+    };
+    sync();
+    window.addEventListener("resize", sync);
+    return () => {
+      alive = false;
+      window.removeEventListener("resize", sync);
+    };
+  }, [isWindows]);
 
   return (
     <header
-      className={`window-titlebar ${isMac ? "mac-inset" : ""}`}
+      className={`window-titlebar ${isMac ? "mac-inset" : ""} ${isWindows ? "win-chrome" : ""}`}
       data-tauri-drag-region="deep"
     >
       <div className="tab-strip" role="tablist" aria-label="Open sessions">
@@ -165,6 +190,72 @@ export const TabBar: React.FC<TabBarProps> = ({
               </span>
             )}
           </button>
+        )}
+
+        {isWindows && (
+          <div className="win-window-controls" data-tauri-drag-region="false">
+            <button
+              type="button"
+              className="win-caption-btn"
+              title="Minimize"
+              aria-label="Minimize window"
+              onClick={() => void api.windowMinimize().catch(() => {})}
+            >
+              <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+                <path d="M1 5.5h8" stroke="currentColor" strokeWidth="1" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              className="win-caption-btn"
+              title={isMaximized ? "Restore" : "Maximize"}
+              aria-label={isMaximized ? "Restore window" : "Maximize window"}
+              onClick={() =>
+                void api
+                  .windowToggleMaximize()
+                  .then((val) => setIsMaximized(val))
+                  .catch(() => {})
+              }
+            >
+              {isMaximized ? (
+                <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+                  <path
+                    d="M3 1.5h5.5V7M1.5 3.5H7v5H1.5z"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1"
+                  />
+                </svg>
+              ) : (
+                <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+                  <rect
+                    x="1.5"
+                    y="1.5"
+                    width="7"
+                    height="7"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1"
+                  />
+                </svg>
+              )}
+            </button>
+            <button
+              type="button"
+              className="win-caption-btn close"
+              title="Close"
+              aria-label="Close window"
+              onClick={() => void api.windowClose().catch(() => {})}
+            >
+              <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+                <path
+                  d="M1.5 1.5l7 7M8.5 1.5l-7 7"
+                  stroke="currentColor"
+                  strokeWidth="1.05"
+                />
+              </svg>
+            </button>
+          </div>
         )}
       </div>
     </header>

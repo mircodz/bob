@@ -139,10 +139,21 @@ export function workspaceName(path: string): string {
   return parts[parts.length - 1] || clean || "~";
 }
 
+export function modelProvider(model: string): string | null {
+  if (!model) return null;
+  const colon = model.indexOf(":");
+  if (colon <= 0) return null;
+  const prefix = model.slice(0, colon);
+  if (prefix.includes("/") || /\s/.test(prefix)) return null;
+  return prefix;
+}
+
 export function shortModelName(model: string): string {
   if (!model) return "auto";
-  const slash = model.lastIndexOf("/");
-  return slash >= 0 ? model.slice(slash + 1) : model;
+  const provider = modelProvider(model);
+  const stripped = provider ? model.slice(provider.length + 1) : model;
+  const slash = stripped.lastIndexOf("/");
+  return slash >= 0 ? stripped.slice(slash + 1) : stripped;
 }
 
 export function formatTokens(n: number): string {

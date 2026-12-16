@@ -69,6 +69,28 @@ impl Picker {
     pub fn is_theme(&self) -> bool {
         self.command == "/theme"
     }
+    pub fn single_provider_prefix(&self) -> Option<&str> {
+        if self.command != "/model" || self.items.is_empty() {
+            return None;
+        }
+        let mut iter = self.items.iter().map(|item| item.label.split_once(':'));
+        let (provider, _) = iter.next()??;
+        if provider.is_empty() {
+            return None;
+        }
+        iter.all(|pair| matches!(pair, Some((p, _)) if p == provider))
+            .then_some(provider)
+    }
+    pub fn display_label<'a>(&self, item: &'a Item) -> &'a str {
+        if let Some(provider) = self.single_provider_prefix() {
+            item.label
+                .strip_prefix(provider)
+                .and_then(|rest| rest.strip_prefix(':'))
+                .unwrap_or(&item.label)
+        } else {
+            &item.label
+        }
+    }
     pub fn filtered_items(&self) -> Vec<(usize, &Item)> {
         let query = self.query.trim().to_lowercase();
         if !self.searchable || query.is_empty() {
@@ -79,7 +101,7 @@ impl Picker {
             .iter()
             .enumerate()
             .filter(|(_, item)| {
-                let label = item.label.to_lowercase();
+                let label = self.display_label(item).to_lowercase();
                 let desc = item.description.to_lowercase();
                 terms
                     .iter()
@@ -395,14 +417,20 @@ pub(super) async fn execute_with_defaults(
                 .iter()
                 .position(|item| item.label == current)
                 .unwrap_or(0);
-            return Ok(Outcome::Picker(Picker {
-                title: format!("Select a model (current: {current})"),
+            let mut picker = Picker {
+                title: String::new(),
                 items,
                 selected,
                 searchable: true,
                 query: String::new(),
                 command: "/model",
-            }));
+            };
+            let current_display = picker
+                .single_provider_prefix()
+                .and_then(|provider| current.strip_prefix(provider)?.strip_prefix(':'))
+                .unwrap_or(current.as_str());
+            picker.title = format!("Select a model (current: {current_display})");
+            return Ok(Outcome::Picker(picker));
         }
         Request::Reasoning(effort) => {
             let session = handle.context(thread.id.clone()).await?;
@@ -831,3 +859,81 @@ pub(super) fn ensure_session_idle(
 }
 
 pub(super) use bob_ui::commands::{COMMANDS, INIT_PROMPT};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model_picker(ids: &[&str], current: &str) -> Picker {
+        let items: Vec<Item> = ids
+            .iter()
+            .map(|id| Item {
+                label: (*id).into(),
+                description: "200k ctx".into(),
+            })
+            .collect();
+        let selected = items
+            .iter()
+            .position(|item| item.label == current)
+            .unwrap_or(0);
+        let mut picker = Picker {
+            title: String::new(),
+            items,
+            selected,
+            searchable: true,
+            query: String::new(),
+            command: "/model",
+        };
+        let current_display = picker
+            .single_provider_prefix()
+            .and_then(|provider| current.strip_prefix(provider)?.strip_prefix(':'))
+            .unwrap_or(current);
+        picker.title = format!("Select a model (current: {current_display})");
+        picker
+    }
+
+    #[test]
+    fn model_picker_hides_redundant_single_provider_prefix_but_submits_full_id() {
+        let mut picker = model_picker(
+            &["copilot:claude-opus-4-6", "copilot:gpt-5.4"],
+            "copilot:claude-opus-4-6",
+        );
+        assert_eq!(picker.single_provider_prefix(), Some("copilot"));
+        assert_eq!(picker.title, "Select a model (current: claude-opus-4-6)");
+        assert_eq!(picker.display_label(&picker.items[0]), "claude-opus-4-6");
+        assert_eq!(picker.display_label(&picker.items[1]), "gpt-5.4");
+        assert_eq!(
+            picker.command().as_deref(),
+            Some("/model copilot:claude-opus-4-6")
+        );
+
+        picker.query = "co".into();
+        assert!(picker.filtered_items().is_empty());
+
+        picker.query = "gpt".into();
+        let filtered = picker.filtered_items();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].1.label, "copilot:gpt-5.4");
+    }
+
+    #[test]
+    fn model_picker_keeps_provider_prefixes_when_multiple_providers_present() {
+        let picker = model_picker(
+            &["copilot:claude-opus-4-6", "anthropic:claude-opus-4-6"],
+            "copilot:claude-opus-4-6",
+        );
+        assert_eq!(picker.single_provider_prefix(), None);
+        assert_eq!(
+            picker.title,
+            "Select a model (current: copilot:claude-opus-4-6)"
+        );
+        assert_eq!(
+            picker.display_label(&picker.items[0]),
+            "copilot:claude-opus-4-6"
+        );
+        assert_eq!(
+            picker.display_label(&picker.items[1]),
+            "anthropic:claude-opus-4-6"
+        );
+    }
+}

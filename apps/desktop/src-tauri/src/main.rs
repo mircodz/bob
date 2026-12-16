@@ -15,7 +15,7 @@ use dto::{
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tauri::{AppHandle, Manager, State, WebviewWindow, WindowEvent};
+use tauri::{window::Color, AppHandle, Manager, State, Theme, WebviewWindow, WindowEvent};
 
 type CmdResult<T> = Result<T, String>;
 
@@ -645,6 +645,45 @@ async fn pick_folder() -> CmdResult<Option<String>> {
     }
 }
 
+#[tauri::command]
+fn sync_window_theme(window: WebviewWindow, theme: String) -> CmdResult<()> {
+    let (tauri_theme, bg) = if theme == "light" {
+        (Theme::Light, Color(239, 241, 245, 255))
+    } else {
+        (Theme::Dark, Color(23, 27, 34, 255))
+    };
+    let _ = window.set_theme(Some(tauri_theme));
+    let _ = window.set_background_color(Some(bg));
+    Ok(())
+}
+
+#[tauri::command]
+fn window_minimize(window: WebviewWindow) -> CmdResult<()> {
+    window.minimize().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn window_toggle_maximize(window: WebviewWindow) -> CmdResult<bool> {
+    let maximized = window.is_maximized().map_err(|e| e.to_string())?;
+    if maximized {
+        window.unmaximize().map_err(|e| e.to_string())?;
+        Ok(false)
+    } else {
+        window.maximize().map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+}
+
+#[tauri::command]
+fn window_is_maximized(window: WebviewWindow) -> CmdResult<bool> {
+    window.is_maximized().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn window_close(window: WebviewWindow) -> CmdResult<()> {
+    window.close().map_err(|e| e.to_string())
+}
+
 fn ensure_helper_env() {
     if std::env::var_os("BOB_EXEC_HELPER").is_some() {
         return;
@@ -690,6 +729,17 @@ fn main() {
     let closing = Arc::new(AtomicBool::new(false));
     tauri::Builder::default()
         .manage(state)
+        .setup(|app| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.set_background_color(Some(Color(23, 27, 34, 255)));
+                #[cfg(target_os = "windows")]
+                {
+                    let _ = window.set_decorations(false);
+                    let _ = window.set_shadow(true);
+                }
+            }
+            Ok(())
+        })
         .on_window_event(move |window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if !closing.swap(true, Ordering::SeqCst) {
@@ -754,6 +804,11 @@ fn main() {
             voice_set_model,
             voice_install_model,
             send_notification,
+            sync_window_theme,
+            window_minimize,
+            window_toggle_maximize,
+            window_is_maximized,
+            window_close,
         ])
         .run(tauri::generate_context!())
         .expect("error while running bob desktop");

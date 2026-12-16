@@ -14,14 +14,15 @@
               ? "light"
               : "dark";
         document.documentElement.dataset.theme = theme;
+        const ua = (navigator.userAgent || "").toLowerCase();
+        const plat = (navigator.platform || "").toLowerCase();
+        document.documentElement.dataset.platform = plat.includes("mac")
+          ? "macos"
+          : ua.includes("windows") || plat.startsWith("win")
+            ? "windows"
+            : "linux";
       } catch {}
     </script>
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
-      rel="stylesheet"
-    />
   </head>
   <body>
     <div id="root"></div>

@@ -17,6 +17,8 @@
 
   --border: rgba(220, 232, 250, 0.06);
   --border-strong: rgba(220, 232, 250, 0.14);
+  --scrollbar-thumb: rgba(220, 232, 250, 0.14);
+  --scrollbar-thumb-hover: rgba(220, 232, 250, 0.26);
 
   --text: #ecf0f6;
   --text-2: #9aa4b6;
@@ -66,8 +68,8 @@
   --sheet-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);
   --popover-shadow: 0 14px 36px rgba(0, 0, 0, 0.42);
 
-  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-sans: "Manrope", "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", "Cascadia Mono", Consolas, ui-monospace, SFMono-Regular, Menlo, monospace;
 
   --radius-sm: 7px;
   --radius-md: 10px;
@@ -90,6 +92,8 @@
 
   --border: rgba(15, 23, 42, 0.06);
   --border-strong: rgba(15, 23, 42, 0.14);
+  --scrollbar-thumb: rgba(15, 23, 42, 0.15);
+  --scrollbar-thumb-hover: rgba(15, 23, 42, 0.28);
 
   --text: #0f172a;
   --text-2: #475569;
@@ -159,7 +163,16 @@ body,
   font-family: var(--font-sans);
   font-size: 13.5px;
   line-height: 1.55;
+}
+
+/* Antialiased smoothing is ideal on macOS Retina; keep native ClearType on Windows. */
+[data-platform="macos"] body {
   -webkit-font-smoothing: antialiased;
+}
+
+[data-platform="windows"] body {
+  -webkit-font-smoothing: auto;
+  text-rendering: optimizeLegibility;
 }
 
 button,
@@ -170,20 +183,33 @@ select {
   color: inherit;
 }
 
+option {
+  background: var(--bg-elevated);
+  color: var(--text);
+}
+
 button {
   cursor: pointer;
 }
 
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 8px;
+  height: 8px;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
 }
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
 ::-webkit-scrollbar-thumb {
-  background: var(--border-strong);
+  background-color: var(--scrollbar-thumb);
+  background-clip: content-box;
+  border: 2px solid transparent;
   border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background-color: var(--scrollbar-thumb-hover);
 }
 
 /* Layout — Floating Canvas Sheet Chrome */
@@ -1505,7 +1531,7 @@ button {
 
 /* Above-input deck */
 .composer-deck {
-  padding: 0 24px 14px;
+  padding: 0 24px 12px;
   flex-shrink: 0;
 }
 .composer-deck-inner {
@@ -1513,15 +1539,15 @@ button {
   margin: 0 auto;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
 }
 
 .shell-jobs-bar,
 .todo-card {
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  padding: 8px 12px;
+  gap: 4px;
+  padding: 6px 11px;
   border-radius: var(--radius-md);
   background: var(--bg-surface);
   border: none;
@@ -1530,7 +1556,7 @@ button {
 .todo-card.embedded {
   border-radius: var(--radius-lg) var(--radius-lg) 0 0;
   background: var(--bg-surface);
-  padding: 8px 13px;
+  padding: 6px 12px;
 }
 
 .todo-list {
@@ -1666,7 +1692,7 @@ button {
   background: transparent;
   border: none;
   border-radius: var(--radius-lg);
-  padding: 9px 11px 8px;
+  padding: 7px 10px 7px;
 }
 .composer-shell.has-todos .composer-box {
   border-radius: 0 0 var(--radius-lg) var(--radius-lg);
@@ -1674,7 +1700,7 @@ button {
 
 .composer-textarea {
   width: 100%;
-  min-height: 40px;
+  min-height: 26px;
   max-height: 180px;
   border: none;
   background: transparent;
@@ -1682,8 +1708,8 @@ button {
   outline: none;
   color: var(--text);
   font-size: 13.5px;
-  line-height: 1.5;
-  padding: 2px 4px 6px;
+  line-height: 1.48;
+  padding: 2px 3px 4px;
 }
 .composer-textarea::placeholder {
   color: var(--text-3);
@@ -1693,8 +1719,8 @@ button {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
-  padding-top: 4px;
+  gap: 5px;
+  padding-top: 3px;
   border-top: none;
   flex-wrap: nowrap;
   min-width: 0;
@@ -1703,7 +1729,7 @@ button {
 .composer-controls {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   flex-wrap: nowrap;
   min-width: 0;
   flex: 1 1 auto;
@@ -2915,6 +2941,43 @@ button {
 .window-titlebar.mac-inset {
   padding-left: 82px;
 }
+.window-titlebar.win-chrome {
+  padding-right: 0;
+}
+.win-window-controls {
+  display: inline-flex;
+  align-items: stretch;
+  height: 40px;
+  margin-left: 4px;
+  flex-shrink: 0;
+}
+.win-caption-btn {
+  width: 46px;
+  height: 40px;
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+.win-caption-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+.win-caption-btn:active {
+  background: var(--bg-active);
+}
+.win-caption-btn.close:hover {
+  background: #c42b1c;
+  color: #ffffff;
+}
+.win-caption-btn.close:active {
+  background: #b02417;
+  color: #ffffff;
+}
 .titlebar-left {
   display: inline-flex;
   align-items: center;
@@ -2971,31 +3034,37 @@ button {
   height: 100%;
 }
 .session-tab {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  height: 29px;
+  height: 28px;
   max-width: 210px;
   min-width: 96px;
   padding: 0 6px 0 9px;
   border-radius: var(--radius-sm);
-  border: none;
+  border: 1px solid transparent;
   background: transparent;
-  color: var(--text-2);
-  font-size: 12.2px;
+  color: var(--text-3);
+  font-size: 12.1px;
   font-weight: 500;
   cursor: pointer;
   flex-shrink: 0;
-  transition: background 0.12s ease, color 0.12s ease;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease, box-shadow 0.12s ease;
 }
-.session-tab:hover {
+.session-tab:hover:not(.active) {
   background: var(--bg-hover);
-  color: var(--text);
+  color: var(--text-2);
 }
 .session-tab.active {
-  background: var(--bg-surface);
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
   color: var(--text);
-  font-weight: 540;
+  font-weight: 600;
+}
+[data-theme="light"] .session-tab.active {
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
 }
 .session-tab.unread:not(.active) {
   color: var(--text);
@@ -3329,14 +3398,16 @@ button {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 24px;
-  padding: 0 8px;
-  border-radius: var(--radius-sm);
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
   border: none;
   background: var(--bg-surface);
   color: var(--text-2);
-  font-size: 11.2px;
+  font-family: var(--font-mono);
+  font-size: 10.8px;
   font-weight: 520;
+  letter-spacing: -0.015em;
   white-space: nowrap;
   flex-shrink: 0;
   transition: background 0.12s ease, color 0.12s ease;
@@ -3445,67 +3516,76 @@ button {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 24px;
-  padding: 0 6px 0 7px;
-  border-radius: var(--radius-sm);
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
   border: none;
-  background: transparent;
+  background: var(--bg-surface);
   color: var(--text-2);
   min-width: 0;
   flex: 0 1 auto;
+  cursor: pointer;
   transition: background 0.12s ease, color 0.12s ease;
 }
-.composer-select-wrap:hover {
+.composer-select-wrap:hover:not(.disabled) {
   background: var(--bg-hover);
   color: var(--text);
 }
 .composer-select-wrap:focus-within {
-  background: var(--bg-surface);
+  background: var(--bg-hover);
   box-shadow: 0 0 0 1.5px var(--focus-ring);
 }
-.composer-select {
+.composer-select-wrap.disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.composer-select-value {
+  font-family: var(--font-mono);
+  font-size: 10.8px;
+  font-weight: 500;
+  letter-spacing: -0.015em;
+  line-height: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+.composer-select-value.model {
+  max-width: 170px;
+}
+.composer-select-native {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  margin: 0;
+  cursor: pointer;
   appearance: none;
   -webkit-appearance: none;
-  border: none;
-  background: transparent;
-  color: inherit;
-  font-size: 11.2px;
-  font-weight: 500;
-  font-family: var(--font-sans);
-  outline: none;
-  cursor: pointer;
-  min-width: 0;
-  text-overflow: ellipsis;
 }
-.composer-select.model {
-  max-width: 148px;
-}
-.composer-select.thinking {
-  max-width: 62px;
-}
-.composer-select:disabled {
+.composer-select-native:disabled {
   cursor: default;
-  opacity: 0.55;
 }
 
 .composer-icon-btn {
-  width: 24px;
-  height: 24px;
+  width: 22px;
+  height: 22px;
   padding: 0;
   border-radius: 5px;
   flex-shrink: 0;
 }
 .composer-act-btn {
-  height: 24px;
-  padding: 0 8px;
-  font-size: 11.4px;
+  height: 22px;
+  padding: 0 7px;
+  font-size: 11px;
   gap: 4px;
   flex-shrink: 0;
 }
 .composer-send-btn {
-  height: 26px;
+  height: 24px;
   padding: 0 10px;
-  font-size: 11.8px;
+  font-size: 11.4px;
   flex-shrink: 0;
 }
 
