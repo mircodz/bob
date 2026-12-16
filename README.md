@@ -18,15 +18,11 @@ Or with `wget`:
 wget -qO- https://raw.githubusercontent.com/mircodz/bob/main/install.sh | sh
 ```
 
-Installs to `~/.local/bin` by default (`BOB_INSTALL_DIR`, `BOB_VERSION`, and `BOB_NO_DESKTOP=1` are supported).
-
 ### Windows (x86_64, PowerShell)
 
 ```powershell
 irm https://raw.githubusercontent.com/mircodz/bob/main/install.ps1 | iex
 ```
-
-Installs to `%LOCALAPPDATA%\bob\bin` and adds it to your user `PATH` (`BOB_INSTALL_DIR`, `BOB_VERSION`, and `BOB_NO_DESKTOP=1` are supported).
 
 ### From source (any platform)
 
