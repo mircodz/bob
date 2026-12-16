@@ -33,7 +33,9 @@ pub(super) enum Request {
         entry: Option<i64>,
     },
     Memory(usize),
-    Mcp,
+    Mcp {
+        reload: Option<Option<String>>,
+    },
     Lsp,
     CycleMode,
 }
@@ -200,7 +202,22 @@ pub(super) fn route(
             arg.parse()
                 .context("Memory offset must be a nonnegative integer")?
         }),
-        "/mcp" => Request::Mcp,
+        "/mcp" => {
+            let mut parts = arg.split_whitespace();
+            match parts.next() {
+                None => Request::Mcp { reload: None },
+                Some("reload") => {
+                    let target = parts.next().map(str::to_owned);
+                    if parts.next().is_some() {
+                        bail!("Usage: /mcp [reload [server-name]]");
+                    }
+                    Request::Mcp {
+                        reload: Some(target),
+                    }
+                }
+                _ => bail!("Usage: /mcp [reload [server-name]]"),
+            }
+        }
         "/lsp" => Request::Lsp,
         "/init" => {
             return Ok(Action::Command(Command::Submit {
@@ -547,9 +564,21 @@ pub(super) async fn execute_with_defaults(
             .await??;
             return Ok(Outcome::Notice(text));
         }
-        Request::Mcp => {
+        Request::Mcp { reload } => {
             let services = services.context("MCP service has not connected")?;
-            let statuses = services.mcp_statuses();
+            let statuses = if let Some(target) = reload {
+                let ws = workspace.as_deref().unwrap_or_else(|| services.workspace());
+                let cfg = bob_core::core::config::load_config(ws)?;
+                let mode = match target {
+                    Some(name) => bob::services::McpReloadMode::ForceOne(name),
+                    None => bob::services::McpReloadMode::ForceAll,
+                };
+                let statuses = services.reload_mcp(&cfg.mcp_servers, mode).await;
+                handle.refresh_tools().await?;
+                statuses
+            } else {
+                services.mcp_statuses()
+            };
             let text = if statuses.is_empty() {
                 "No configured MCP servers.".into()
             } else {

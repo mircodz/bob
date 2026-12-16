@@ -150,6 +150,7 @@ mod tests {
                 .collect(),
             url: None,
             oauth: None,
+            config_file: None,
         };
         let transport = StdioTransport::connect(&cfg, Some(&server.root))
             .await

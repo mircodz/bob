@@ -32,6 +32,9 @@ pub struct McpServerConfig {
     /// OAuth configuration for an HTTP server that requires authorization.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth: Option<McpOAuthConfig>,
+    /// Optional external config file path edited directly in the UI (e.g. ~/.bob/kusto.toml).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_file: Option<String>,
 }
 
 impl McpServerConfig {
@@ -234,6 +237,7 @@ struct PartialMcpServer {
     env: Option<std::collections::HashMap<String, String>>,
     url: Option<String>,
     oauth: Option<McpOAuthConfig>,
+    config_file: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -293,6 +297,15 @@ fn resolve_server_paths(config: &mut PartialConfig, directory: &Path) {
     for server in config.mcp_servers.iter_mut().flatten() {
         command_path(&mut server.command, directory);
         args_paths(&mut server.args, directory);
+        if let Some(cfg) = &mut server.config_file {
+            if cfg
+                .strip_prefix("..")
+                .or_else(|| cfg.strip_prefix('.'))
+                .is_some_and(|suffix| suffix.starts_with(std::path::is_separator))
+            {
+                *cfg = directory.join(&*cfg).to_string_lossy().into_owned();
+            }
+        }
     }
     for server in config.lsp_servers.iter_mut().flatten() {
         command_path(&mut server.command, directory);
@@ -353,6 +366,7 @@ fn merge(mut base: BobConfig, over: PartialConfig) -> BobConfig {
                     env: Default::default(),
                     url: None,
                     oauth: None,
+                    config_file: None,
                 });
                 base.mcp_servers.len() - 1
             });
@@ -375,6 +389,13 @@ fn merge(mut base: BobConfig, over: PartialConfig) -> BobConfig {
         }
         if let Some(value) = server.oauth {
             entry.oauth = Some(value);
+        }
+        if let Some(value) = server.config_file {
+            entry.config_file = if value.trim().is_empty() {
+                None
+            } else {
+                Some(value)
+            };
         }
     }
     for server in over.lsp_servers.into_iter().flatten() {
@@ -664,6 +685,11 @@ fn set_mcp_servers(
             ot["callback_port"] = value(o.callback_port as i64);
             t["oauth"] = Item::Table(ot);
         }
+        if let Some(cfg) = &s.config_file {
+            if !cfg.trim().is_empty() {
+                t["config_file"] = value(cfg.as_str());
+            }
+        }
         tables.push(t);
     }
     doc["mcp_servers"] = Item::ArrayOfTables(tables);
@@ -787,7 +813,7 @@ pub fn set_voice_model_at(path: &Path, model: &str) -> anyhow::Result<()> {
     })
 }
 
-/// Remove an MCP server by name. Returns true if one was removed.
+/// Remove an MCP server by name from the global config file. Returns true if one was removed.
 pub fn remove_mcp_server(name: &str) -> anyhow::Result<bool> {
     update_config_doc_at(&global_config_path()?, |doc| {
         let Some(item) = doc.get_mut("mcp_servers") else {
@@ -801,6 +827,135 @@ pub fn remove_mcp_server(name: &str) -> anyhow::Result<bool> {
         let removed = entries.len() != before;
         Ok(removed)
     })
+}
+
+/// The configured MCP servers from project `.bob.config.toml` overlays (empty if none).
+pub fn list_project_mcp_servers(cwd: &Path) -> anyhow::Result<Vec<McpServerConfig>> {
+    Ok(load_project_config(BobConfig::default(), cwd)?.mcp_servers)
+}
+
+/// Add (or replace, by name) an MCP server in the nearest project `.bob.config.toml`.
+/// Returns true if an existing project server with the same name was replaced.
+pub fn add_mcp_server_in_project(cwd: &Path, server: McpServerConfig) -> anyhow::Result<bool> {
+    update_config_doc_at(&project_config_path(cwd)?, |doc| {
+        let mut single = toml_edit::DocumentMut::new();
+        set_mcp_servers(&mut single, std::slice::from_ref(&server))?;
+        replace_named_server(
+            doc,
+            "mcp_servers",
+            &server.name,
+            single["mcp_servers"]
+                .as_array_of_tables()
+                .unwrap()
+                .get(0)
+                .unwrap()
+                .clone(),
+        )
+    })
+}
+
+/// Remove (or disable if inherited) an MCP server by name in the nearest project `.bob.config.toml`.
+pub fn remove_mcp_server_in_project(cwd: &Path, name: &str) -> anyhow::Result<bool> {
+    let path = project_config_path(cwd)?;
+    let inherited = list_mcp_servers()?.iter().any(|s| s.name == name);
+    update_config_doc_at(&path, |doc| {
+        let mut removed = false;
+        if let Some(item) = doc.get_mut("mcp_servers") {
+            let entries = item
+                .as_array_of_tables_mut()
+                .ok_or_else(|| anyhow::anyhow!("mcp_servers must be an array of tables"))?;
+            let before = entries.len();
+            entries
+                .retain(|entry| entry.get("name").and_then(toml_edit::Item::as_str) != Some(name));
+            removed = entries.len() != before;
+        }
+        if !removed && inherited {
+            let mut disabled = toml_edit::Table::new();
+            disabled["name"] = toml_edit::value(name);
+            disabled["disabled"] = toml_edit::value(true);
+            replace_named_server(doc, "mcp_servers", name, disabled)?;
+            return Ok(true);
+        }
+        Ok(removed)
+    })
+}
+
+pub fn project_config_file(cwd: &Path) -> anyhow::Result<std::path::PathBuf> {
+    project_config_path(cwd)
+}
+
+const MAX_EDITABLE_CONFIG_BYTES: usize = 1024 * 1024;
+
+/// Resolve a user-provided config file path (expanding `~`/`~/` and relative paths against `workspace`).
+pub fn resolve_user_config_path(
+    raw: &str,
+    workspace: Option<&Path>,
+) -> anyhow::Result<std::path::PathBuf> {
+    let trimmed = raw.trim();
+    anyhow::ensure!(!trimmed.is_empty(), "config file path is empty");
+    let path = if trimmed == "~" {
+        std::env::home_dir().ok_or_else(|| anyhow::anyhow!("cannot locate home directory"))?
+    } else if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        std::env::home_dir()
+            .ok_or_else(|| anyhow::anyhow!("cannot locate home directory"))?
+            .join(rest)
+    } else {
+        let p = std::path::PathBuf::from(trimmed);
+        if p.is_absolute() {
+            p
+        } else if let Some(ws) = workspace {
+            ws.join(p)
+        } else {
+            p
+        }
+    };
+    Ok(path)
+}
+
+/// Read an editable UTF-8 config file (returns `("", false)` if it does not exist yet).
+pub fn read_editable_config_file(path: &Path) -> anyhow::Result<(String, bool)> {
+    if !path.exists() {
+        return Ok((String::new(), false));
+    }
+    let meta = std::fs::metadata(path)?;
+    anyhow::ensure!(meta.is_file(), "config path is not a regular file");
+    anyhow::ensure!(
+        meta.len() <= MAX_EDITABLE_CONFIG_BYTES as u64,
+        "config file exceeds 1 MiB limit"
+    );
+    let text = std::fs::read_to_string(path)?;
+    Ok((text, true))
+}
+
+/// Validate (TOML/JSON by extension) and atomically write an editable config file.
+pub fn write_editable_config_file(path: &Path, content: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        content.len() <= MAX_EDITABLE_CONFIG_BYTES,
+        "config file exceeds 1 MiB limit"
+    );
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("toml") => {
+            toml::from_str::<toml::Value>(content)
+                .map_err(|e| anyhow::anyhow!("Invalid TOML syntax: {e}"))?;
+        }
+        Some("json") => {
+            serde_json::from_str::<serde_json::Value>(content)
+                .map_err(|e| anyhow::anyhow!("Invalid JSON syntax: {e}"))?;
+        }
+        _ => {}
+    }
+    let target = update_path(path)?;
+    let _lock = FileLock::acquire(&sibling(&target, "lock"))?;
+    atomic_replace(&target, content.as_bytes(), false)?;
+    Ok(())
 }
 
 fn project_config_path(cwd: &Path) -> anyhow::Result<std::path::PathBuf> {
@@ -1297,6 +1452,7 @@ mod tests {
             env: std::collections::HashMap::new(),
             url: None,
             oauth: None,
+            config_file: Some("~/.bob/fs.toml".into()),
         }];
         set_mcp_servers(&mut doc, &servers).unwrap();
         let out = doc.to_string();
@@ -1304,6 +1460,7 @@ mod tests {
         assert!(out.contains("provider = \"anthropic\""));
         assert!(out.contains("[[mcp_servers]]"));
         assert!(out.contains("name = \"fs\""));
+        assert!(out.contains("config_file = \"~/.bob/fs.toml\""));
 
         #[derive(Deserialize, Default)]
         struct OnlyMcp {
@@ -1338,6 +1495,7 @@ mod tests {
                 scope: "repo".into(),
                 callback_port: 54546,
             }),
+            config_file: None,
         }];
         set_mcp_servers(&mut doc, &servers).unwrap();
         let out = doc.to_string();
@@ -1701,5 +1859,67 @@ mod tests {
         assert_eq!(cleared.system.as_deref(), Some("new prompt"));
         assert_eq!(cleared.max_turns, Some(12));
         assert_eq!(cleared.theme.as_deref(), Some("dark"));
+    }
+
+    #[test]
+    fn mcp_config_file_roundtrips_and_resolves_relative_paths() {
+        let root = TestDir::new();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        let server = McpServerConfig {
+            name: "analytics".into(),
+            command: "python3".into(),
+            args: vec!["server.py".into()],
+            env: std::collections::HashMap::new(),
+            url: None,
+            oauth: None,
+            config_file: Some("./analytics.toml".into()),
+        };
+        assert!(!add_mcp_server_in_project(&root, server.clone()).unwrap());
+        assert!(add_mcp_server_in_project(&root, server).unwrap());
+
+        let loaded = list_project_mcp_servers(&root).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "analytics");
+        assert_eq!(
+            loaded[0].config_file.as_deref(),
+            Some(root.join("./analytics.toml").to_string_lossy().as_ref())
+        );
+
+        assert!(remove_mcp_server_in_project(&root, "analytics").unwrap());
+        assert!(list_project_mcp_servers(&root).unwrap().is_empty());
+    }
+
+    #[test]
+    fn editable_config_file_validates_toml_and_json_before_writing() {
+        let root = TestDir::new();
+        let toml_path = resolve_user_config_path("clusters.toml", Some(&root)).unwrap();
+        assert_eq!(toml_path, root.join("clusters.toml"));
+
+        let (empty, exists) = read_editable_config_file(&toml_path).unwrap();
+        assert!(!exists);
+        assert!(empty.is_empty());
+
+        let err = write_editable_config_file(&toml_path, "not = [valid toml").unwrap_err();
+        assert!(err.to_string().contains("Invalid TOML syntax"));
+        assert!(!toml_path.exists());
+
+        write_editable_config_file(
+            &toml_path,
+            "[clusters.prod]\nurl = \"https://example.com\"\n",
+        )
+        .unwrap();
+        let (content, exists) = read_editable_config_file(&toml_path).unwrap();
+        assert!(exists);
+        assert!(content.contains("https://example.com"));
+
+        let json_path = resolve_user_config_path("settings.json", Some(&root)).unwrap();
+        let err = write_editable_config_file(&json_path, "{broken json").unwrap_err();
+        assert!(err.to_string().contains("Invalid JSON syntax"));
+        assert!(!json_path.exists());
+
+        write_editable_config_file(&json_path, "{\"enabled\": true}\n").unwrap();
+        let (json_content, json_exists) = read_editable_config_file(&json_path).unwrap();
+        assert!(json_exists);
+        assert!(json_content.contains("\"enabled\""));
     }
 }

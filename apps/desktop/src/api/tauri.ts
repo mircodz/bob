@@ -64,6 +64,65 @@ export type RemotePairEventDto =
   | { kind: "timeout" }
   | { kind: "error"; message: string };
 
+export interface McpOAuthConfigDto {
+  authorize_url: string;
+  token_url: string;
+  client_id: string;
+  scope: string;
+  callback_port: number;
+}
+
+export interface McpServerViewDto {
+  name: string;
+  scope: "global" | "project" | "override";
+  transport: "stdio" | "http";
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  url: string | null;
+  oauth: McpOAuthConfigDto | null;
+  config_file: string | null;
+  has_auth: boolean;
+  state: "ready" | "failed" | "disconnected" | "not_loaded";
+  tools: number;
+  tool_names: string[];
+  message: string | null;
+}
+
+export interface McpSnapshotDto {
+  global_config_path: string;
+  project_config_path: string | null;
+  has_live_session: boolean;
+  servers: McpServerViewDto[];
+}
+
+export interface SaveMcpServerInput {
+  name: string;
+  previous_name?: string | null;
+  scope: "global" | "project" | "override";
+  transport: "stdio" | "http";
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  url?: string | null;
+  oauth?: McpOAuthConfigDto | null;
+  config_file?: string | null;
+  bearer_token?: string | null;
+  clear_auth?: boolean;
+}
+
+export interface ConfigFileDto {
+  path: string;
+  resolved_path: string;
+  exists: boolean;
+  content: string;
+}
+
+export interface ConfigFileWriteResultDto {
+  file: ConfigFileDto;
+  mcp: McpSnapshotDto | null;
+}
+
 export const api = {
   getBootstrap: () => invoke<BootstrapDto>("get_bootstrap"),
 
@@ -387,6 +446,68 @@ export const api = {
 
   remoteSetService: (enabled: boolean) =>
     invoke<RemoteStatusDto>("remote_set_service", { enabled }),
+
+  listMcpServers: (workspace?: string | null, sessionId?: string | null) =>
+    invoke<McpSnapshotDto>("list_mcp_servers", {
+      workspace: workspace ?? null,
+      sessionId: sessionId ?? null,
+    }),
+
+  saveMcpServer: (
+    input: SaveMcpServerInput,
+    workspace?: string | null,
+    sessionId?: string | null
+  ) =>
+    invoke<McpSnapshotDto>("save_mcp_server", {
+      input,
+      workspace: workspace ?? null,
+      sessionId: sessionId ?? null,
+    }),
+
+  removeMcpServer: (
+    name: string,
+    scope: string,
+    workspace?: string | null,
+    sessionId?: string | null
+  ) =>
+    invoke<McpSnapshotDto>("remove_mcp_server", {
+      name,
+      scope,
+      workspace: workspace ?? null,
+      sessionId: sessionId ?? null,
+    }),
+
+  reloadMcpServers: (
+    serverName?: string | null,
+    workspace?: string | null,
+    sessionId?: string | null
+  ) =>
+    invoke<McpSnapshotDto>("reload_mcp_servers", {
+      serverName: serverName ?? null,
+      workspace: workspace ?? null,
+      sessionId: sessionId ?? null,
+    }),
+
+  readConfigFile: (path: string, workspace?: string | null) =>
+    invoke<ConfigFileDto>("read_config_file", {
+      path,
+      workspace: workspace ?? null,
+    }),
+
+  writeConfigFile: (
+    path: string,
+    content: string,
+    workspace?: string | null,
+    reloadServer?: string | null,
+    sessionId?: string | null
+  ) =>
+    invoke<ConfigFileWriteResultDto>("write_config_file", {
+      path,
+      content,
+      workspace: workspace ?? null,
+      reloadServer: reloadServer ?? null,
+      sessionId: sessionId ?? null,
+    }),
 
   onRemotePairEvent: (
     handler: (event: RemotePairEventDto) => void

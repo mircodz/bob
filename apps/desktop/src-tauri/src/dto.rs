@@ -239,3 +239,78 @@ pub struct MemorySnapshotDto {
     pub max_entry_chars: usize,
     pub entries: Vec<MemoryItemDto>,
 }
+
+#[derive(Clone, Debug, Serialize)]
+pub struct McpServerViewDto {
+    pub name: String,
+    pub scope: String,
+    pub transport: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: std::collections::BTreeMap<String, String>,
+    pub url: Option<String>,
+    pub oauth: Option<bob_core::core::config::McpOAuthConfig>,
+    pub config_file: Option<String>,
+    pub has_auth: bool,
+    pub state: String,
+    pub tools: usize,
+    pub tool_names: Vec<String>,
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct McpSnapshotDto {
+    pub global_config_path: String,
+    pub project_config_path: Option<String>,
+    pub has_live_session: bool,
+    pub servers: Vec<McpServerViewDto>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SaveMcpServerInput {
+    pub name: String,
+    #[serde(default)]
+    pub previous_name: Option<String>,
+    #[serde(default = "default_mcp_scope")]
+    pub scope: String,
+    #[serde(default = "default_mcp_transport")]
+    pub transport: String,
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub oauth: Option<bob_core::core::config::McpOAuthConfig>,
+    #[serde(default)]
+    pub config_file: Option<String>,
+    #[serde(default)]
+    pub bearer_token: Option<String>,
+    #[serde(default)]
+    pub clear_auth: bool,
+}
+
+fn default_mcp_scope() -> String {
+    "global".to_string()
+}
+
+fn default_mcp_transport() -> String {
+    "stdio".to_string()
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ConfigFileDto {
+    pub path: String,
+    pub resolved_path: String,
+    pub exists: bool,
+    pub content: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ConfigFileWriteResultDto {
+    pub file: ConfigFileDto,
+    pub mcp: Option<McpSnapshotDto>,
+}

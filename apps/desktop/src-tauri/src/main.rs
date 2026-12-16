@@ -9,8 +9,9 @@ use bob_kernel::{
 };
 use bridge::DesktopState;
 use dto::{
-    BootstrapDto, ClipboardImageDto, ClipboardReadDto, GitStatusDto, ImageAttachmentInput,
-    MemorySnapshotDto, OpenedSessionDto, PreviewSessionDto, SessionListDto, VoiceStatusDto,
+    BootstrapDto, ClipboardImageDto, ClipboardReadDto, ConfigFileDto, ConfigFileWriteResultDto,
+    GitStatusDto, ImageAttachmentInput, McpSnapshotDto, MemorySnapshotDto, OpenedSessionDto,
+    PreviewSessionDto, SaveMcpServerInput, SessionListDto, VoiceStatusDto,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -700,6 +701,82 @@ async fn pick_folder() -> CmdResult<Option<String>> {
 }
 
 #[tauri::command]
+async fn list_mcp_servers(
+    state: State<'_, Arc<DesktopState>>,
+    workspace: Option<String>,
+    session_id: Option<String>,
+) -> CmdResult<McpSnapshotDto> {
+    state
+        .list_mcp_servers(workspace, session_id)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn save_mcp_server(
+    state: State<'_, Arc<DesktopState>>,
+    input: SaveMcpServerInput,
+    workspace: Option<String>,
+    session_id: Option<String>,
+) -> CmdResult<McpSnapshotDto> {
+    state
+        .save_mcp_server(input, workspace, session_id)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn remove_mcp_server(
+    state: State<'_, Arc<DesktopState>>,
+    name: String,
+    scope: String,
+    workspace: Option<String>,
+    session_id: Option<String>,
+) -> CmdResult<McpSnapshotDto> {
+    state
+        .remove_mcp_server(name, scope, workspace, session_id)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn reload_mcp_servers(
+    state: State<'_, Arc<DesktopState>>,
+    server_name: Option<String>,
+    workspace: Option<String>,
+    session_id: Option<String>,
+) -> CmdResult<McpSnapshotDto> {
+    state
+        .reload_mcp_servers(server_name, workspace, session_id)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn read_config_file(
+    state: State<'_, Arc<DesktopState>>,
+    path: String,
+    workspace: Option<String>,
+) -> CmdResult<ConfigFileDto> {
+    state.read_config_file(path, workspace).await.map_err(err)
+}
+
+#[tauri::command]
+async fn write_config_file(
+    state: State<'_, Arc<DesktopState>>,
+    path: String,
+    content: String,
+    workspace: Option<String>,
+    reload_server: Option<String>,
+    session_id: Option<String>,
+) -> CmdResult<ConfigFileWriteResultDto> {
+    state
+        .write_config_file(path, content, workspace, reload_server, session_id)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
 fn sync_window_theme(window: WebviewWindow, theme: String) -> CmdResult<()> {
     let (tauri_theme, bg) = if theme == "light" {
         (Theme::Light, Color(239, 241, 245, 255))
@@ -864,6 +941,12 @@ fn main() {
             remote_cancel_pair,
             remote_revoke_device,
             remote_set_service,
+            list_mcp_servers,
+            save_mcp_server,
+            remove_mcp_server,
+            reload_mcp_servers,
+            read_config_file,
+            write_config_file,
             send_notification,
             sync_window_theme,
             window_minimize,

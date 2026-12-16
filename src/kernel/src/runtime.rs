@@ -73,6 +73,7 @@ enum Input {
     Command(Command, oneshot::Sender<anyhow::Result<Receipt>>),
     Catalog(oneshot::Sender<anyhow::Result<Vec<ModelCatalogEntry>>>),
     RefreshModels(oneshot::Sender<anyhow::Result<Vec<ModelCatalogEntry>>>),
+    RefreshTools(oneshot::Sender<anyhow::Result<usize>>),
     Diagnosis(SessionId, oneshot::Sender<anyhow::Result<Diagnosis>>),
     Shutdown(oneshot::Sender<anyhow::Result<()>>),
 }
@@ -186,7 +187,7 @@ impl Runtime {
                 let reader_context = crate::read_worker::ReaderContext {
                     executor: actor.executor.clone(),
                     catalog: actor.shared_catalog.clone(),
-                    tools: actor.tools.clone(),
+                    tools: actor.shared_tools.clone(),
                 };
                 let _ = ready_tx.send(Ok((actor.live.subscribe(), reader_context)));
                 let run_result = runtime.block_on(actor.run(rx));
@@ -338,6 +339,11 @@ impl Handle {
         self.tx.send(Input::RefreshModels(tx)).await?;
         rx.await?
     }
+    pub async fn refresh_tools(&self) -> anyhow::Result<usize> {
+        let (tx, rx) = oneshot::channel();
+        self.tx.send(Input::RefreshTools(tx)).await?;
+        rx.await?
+    }
     pub async fn catalog(&self) -> anyhow::Result<Vec<ModelCatalogEntry>> {
         let (tx, rx) = oneshot::channel();
         self.tx.send(Input::Catalog(tx)).await?;
@@ -422,6 +428,7 @@ struct Actor {
     model_catalog: Vec<ModelCatalogEntry>,
     shared_catalog: Arc<Mutex<Vec<ModelCatalogEntry>>>,
     tools: Arc<HashMap<String, ToolDescriptor>>,
+    shared_tools: Arc<Mutex<Arc<HashMap<String, ToolDescriptor>>>>,
     validators: HashMap<String, jsonschema::Validator>,
     workers: HashMap<OperationId, Worker>,
     waiting: HashMap<OperationId, (Instant, bool)>,
@@ -494,6 +501,51 @@ impl Actor {
         }
         Ok(catalog)
     }
+    fn build_tool_registry(
+        executor: &dyn Executor,
+    ) -> anyhow::Result<(
+        HashMap<String, ToolDescriptor>,
+        HashMap<String, jsonschema::Validator>,
+    )> {
+        let mut tools = HashMap::new();
+        let mut validators = HashMap::new();
+        for tool in executor
+            .tools()
+            .into_iter()
+            .chain(control_tools())
+            .chain(crate::controls::tools())
+            .chain(crate::jobs::tools())
+            .chain(crate::delegation::tools())
+            .chain(crate::coordination::tools())
+            .chain(crate::history::tools())
+            .chain(crate::conversations::tools())
+            .chain(crate::workflow::tools())
+        {
+            let name = tool.spec.name.clone();
+            ensure!(
+                !tools.contains_key(&name),
+                "duplicate tool registration {name}"
+            );
+            validators.insert(
+                name.clone(),
+                jsonschema::validator_for(&tool.spec.input_schema)
+                    .map_err(|e| anyhow::anyhow!("invalid tool schema: {e}"))?,
+            );
+            tools.insert(name, tool);
+        }
+        Ok((tools, validators))
+    }
+    fn refresh_tools(&mut self) -> anyhow::Result<usize> {
+        let (tools, validators) = Self::build_tool_registry(self.executor.as_ref())?;
+        let count = tools.len();
+        let tools = Arc::new(tools);
+        self.tools = tools.clone();
+        self.validators = validators;
+        if let Ok(mut shared) = self.shared_tools.lock() {
+            *shared = tools;
+        }
+        Ok(count)
+    }
     fn model_capabilities(&self, model: &str) -> ModelCapabilities {
         self.model_catalog
             .iter()
@@ -537,32 +589,9 @@ impl Actor {
 
     fn new(store: Store, executor: Arc<dyn Executor>) -> anyhow::Result<Self> {
         let models = Vec::new();
-        let mut tools = HashMap::new();
-        let mut validators = HashMap::new();
-        for tool in executor
-            .tools()
-            .into_iter()
-            .chain(control_tools())
-            .chain(crate::controls::tools())
-            .chain(crate::jobs::tools())
-            .chain(crate::delegation::tools())
-            .chain(crate::coordination::tools())
-            .chain(crate::history::tools())
-            .chain(crate::conversations::tools())
-            .chain(crate::workflow::tools())
-        {
-            let name = tool.spec.name.clone();
-            ensure!(
-                !tools.contains_key(&name),
-                "duplicate tool registration {name}"
-            );
-            validators.insert(
-                name.clone(),
-                jsonschema::validator_for(&tool.spec.input_schema)
-                    .map_err(|e| anyhow::anyhow!("invalid tool schema: {e}"))?,
-            );
-            tools.insert(name, tool);
-        }
+        let (tools, validators) = Self::build_tool_registry(executor.as_ref())?;
+        let tools = Arc::new(tools);
+        let shared_tools = Arc::new(Mutex::new(tools.clone()));
         let selected_session = store.claim.as_ref().map(|claim| claim.session().clone());
         let sequence = durable_sequence(&store.db)?;
         let (progress_tx, progress_rx) = mpsc::channel(512);
@@ -575,7 +604,8 @@ impl Actor {
             models,
             model_catalog: Vec::new(),
             shared_catalog: Arc::new(Mutex::new(Vec::new())),
-            tools: Arc::new(tools),
+            tools,
+            shared_tools,
             validators,
             workers: HashMap::new(),
             waiting: HashMap::new(),
@@ -665,6 +695,9 @@ impl Actor {
             }
             Input::RefreshModels(reply) => {
                 let _ = reply.send(self.refresh_models());
+            }
+            Input::RefreshTools(reply) => {
+                let _ = reply.send(self.refresh_tools());
             }
             Input::Catalog(reply) => {
                 let _ = reply.send(Ok(self.model_catalog.clone()));

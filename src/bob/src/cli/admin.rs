@@ -74,6 +74,8 @@ pub enum DaemonAction {
         #[arg(long)]
         local_only: bool,
     },
+    /// Start the daemon detached in the background if not already running.
+    Start,
     /// Show whether the daemon is running, its node ID, and paired device count.
     Status,
     /// Stop a running daemon gracefully.
@@ -200,14 +202,28 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
             DaemonAction::Run { name, local_only } => {
                 bob::daemon::run_foreground(name, local_only).await
             }
+            DaemonAction::Start => {
+                if bob::daemon::query_status(false)
+                    .await
+                    .map(|s| s.running)
+                    .unwrap_or(false)
+                {
+                    return Ok(());
+                }
+                let exe = std::env::current_exe().context("locate current bob executable")?;
+                bob::daemon::service::spawn_background(&exe)
+            }
             DaemonAction::Status => bob::daemon::run_status().await,
             DaemonAction::Stop => bob::daemon::run_stop().await,
             DaemonAction::Install => {
+                let _ = bob::daemon::stop_daemon().await;
                 println!("{}", bob::daemon::service::install()?);
                 Ok(())
             }
             DaemonAction::Uninstall => {
-                println!("{}", bob::daemon::service::uninstall()?);
+                let msg = bob::daemon::service::uninstall()?;
+                let _ = bob::daemon::stop_daemon().await;
+                println!("{msg}");
                 Ok(())
             }
         },
@@ -402,6 +418,7 @@ async fn run_mcp(action: McpAction) -> anyhow::Result<()> {
                     env: std::collections::HashMap::new(),
                     url: Some(url),
                     oauth: None,
+                    config_file: None,
                 })?;
                 println!(
                     "\x1b[32m{}\x1b[0m HTTP MCP server '{}' in ~/.bob/config.toml",
@@ -437,6 +454,7 @@ async fn run_mcp(action: McpAction) -> anyhow::Result<()> {
                 env: env_map,
                 url: None,
                 oauth: None,
+                config_file: None,
             })?;
             println!(
                 "\x1b[32m{}\x1b[0m MCP server '{}' in ~/.bob/config.toml",

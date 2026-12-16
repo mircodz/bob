@@ -37,7 +37,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ),
     ("/memory", "show saved memories (repo + global)"),
     ("/init", "generate an AGENTS.md describing this project"),
-    ("/mcp", "list configured MCP servers"),
+    ("/mcp", "list or reload MCP servers"),
     ("/lsp", "show language servers & their health"),
     ("/exit", "quit bob"),
 ];

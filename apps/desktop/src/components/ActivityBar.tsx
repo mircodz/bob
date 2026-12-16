@@ -7,6 +7,7 @@ import {
   MessageSquare,
   Mic,
   Moon,
+  Plug,
   Plus,
   Smartphone,
   Sun,
@@ -33,6 +34,7 @@ interface ActivityBarProps {
   onClickStats: () => void;
   onClickMemories: () => void;
   onOpenVoice: () => void;
+  onOpenMcp: () => void;
   onOpenRemote: () => void;
   onOpenDiagnose: () => void;
   onToggleTheme: () => void;
@@ -58,6 +60,7 @@ export const ActivityBar: React.FC<ActivityBarProps> = ({
   onClickStats,
   onClickMemories,
   onOpenVoice,
+  onOpenMcp,
   onOpenRemote,
   onOpenDiagnose,
   onToggleTheme,
@@ -162,6 +165,16 @@ export const ActivityBar: React.FC<ActivityBarProps> = ({
             {voiceListening && <span className="activity-dot danger" />}
           </button>
         )}
+
+        <button
+          type="button"
+          className="activity-btn"
+          onClick={onOpenMcp}
+          title="MCP Servers & Config · /mcp"
+          aria-label="MCP Servers and Configuration"
+        >
+          <Plug size={17} strokeWidth={1.75} />
+        </button>
 
         <button
           type="button"

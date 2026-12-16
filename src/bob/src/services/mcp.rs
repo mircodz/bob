@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -45,11 +45,12 @@ struct Server {
     reconnect: Option<(McpServerConfig, PathBuf)>,
     reconnect_lock: tokio::sync::Mutex<()>,
     identity: String,
+    discovered: Vec<McpToolMetadata>,
     schema_failures: Vec<String>,
 }
 
 struct BoundTool {
-    server: usize,
+    server: Arc<Server>,
     raw_name: String,
     descriptor: ToolDescriptor,
     identity: String,
@@ -65,27 +66,104 @@ struct PreparedCall {
     binding: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum McpReloadMode {
+    /// Only connect added, modified, or disconnected servers; keep healthy unchanged ones alive.
+    Diff,
+    /// Force reconnect and rediscover tools for every configured server.
+    ForceAll,
+    /// Force reconnect one named server while preserving healthy unchanged peers.
+    ForceOne(String),
+}
+
+#[derive(Default)]
+struct McpInner {
+    servers: Vec<Arc<Server>>,
+    tools: BTreeMap<String, BoundTool>,
+}
+
 #[derive(Default)]
 pub struct McpService {
-    servers: Vec<Server>,
-    tools: BTreeMap<String, BoundTool>,
+    inner: RwLock<McpInner>,
+    reload_lock: tokio::sync::Mutex<()>,
 }
 
 impl McpService {
     pub async fn start(configs: &[McpServerConfig], workspace: &Path) -> Self {
-        let mut service = Self::start_with(configs, |config| async move {
-            McpClient::connect_in(&config, workspace).await
-        })
+        let workspace_buf = workspace.to_path_buf();
+        let inner = Self::connect_set(
+            configs,
+            &[],
+            McpReloadMode::ForceAll,
+            Some(&workspace_buf),
+            |config| {
+                let ws = workspace_buf.clone();
+                async move { McpClient::connect_in(&config, &ws).await }
+            },
+        )
         .await;
-        for (server, config) in service.servers.iter_mut().zip(configs.iter()) {
-            if server.client.lock().unwrap().is_some() {
-                server.reconnect = Some((config.clone(), workspace.to_path_buf()));
-            }
+        Self {
+            inner: RwLock::new(inner),
+            reload_lock: tokio::sync::Mutex::new(()),
         }
-        service
     }
 
+    pub async fn reload(
+        &self,
+        configs: &[McpServerConfig],
+        workspace: &Path,
+        mode: McpReloadMode,
+    ) -> Vec<McpStatus> {
+        let _guard = self.reload_lock.lock().await;
+        let existing = self.inner.read().unwrap().servers.clone();
+        let workspace_buf = workspace.to_path_buf();
+        let next = Self::connect_set(configs, &existing, mode, Some(&workspace_buf), |config| {
+            let ws = workspace_buf.clone();
+            async move { McpClient::connect_in(&config, &ws).await }
+        })
+        .await;
+        *self.inner.write().unwrap() = next;
+        self.statuses()
+    }
+
+    #[cfg(test)]
     async fn start_with<F, Fut>(configs: &[McpServerConfig], connect: F) -> Self
+    where
+        F: Fn(McpServerConfig) -> Fut,
+        Fut: Future<Output = Result<McpClient>>,
+    {
+        let inner = Self::connect_set(configs, &[], McpReloadMode::ForceAll, None, connect).await;
+        Self {
+            inner: RwLock::new(inner),
+            reload_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    #[cfg(test)]
+    async fn reload_with<F, Fut>(
+        &self,
+        configs: &[McpServerConfig],
+        mode: McpReloadMode,
+        connect: F,
+    ) -> Vec<McpStatus>
+    where
+        F: Fn(McpServerConfig) -> Fut,
+        Fut: Future<Output = Result<McpClient>>,
+    {
+        let _guard = self.reload_lock.lock().await;
+        let existing = self.inner.read().unwrap().servers.clone();
+        let next = Self::connect_set(configs, &existing, mode, None, connect).await;
+        *self.inner.write().unwrap() = next;
+        self.statuses()
+    }
+
+    async fn connect_set<F, Fut>(
+        configs: &[McpServerConfig],
+        existing: &[Arc<Server>],
+        mode: McpReloadMode,
+        reconnect_workspace: Option<&PathBuf>,
+        connect: F,
+    ) -> McpInner
     where
         F: Fn(McpServerConfig) -> Fut,
         Fut: Future<Output = Result<McpClient>>,
@@ -94,10 +172,37 @@ impl McpService {
         for config in configs {
             *names.entry(config.name.as_str()).or_insert(0usize) += 1;
         }
+        let mut reusable: HashMap<(String, String), Arc<Server>> = HashMap::new();
+        if mode != McpReloadMode::ForceAll {
+            for server in existing {
+                let name = server.status.lock().unwrap().name.clone();
+                if matches!(&mode, McpReloadMode::ForceOne(target) if target == &name) {
+                    continue;
+                }
+                let healthy = server
+                    .client
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|c| !c.is_closed());
+                if healthy {
+                    reusable.insert((name, server.identity.clone()), server.clone());
+                }
+            }
+        }
+        let reusable = &reusable;
         let started = futures::future::join_all(configs.iter().map(|config| {
             let valid = !config.name.trim().is_empty() && names[config.name.as_str()] == 1;
             let connect = &connect;
             async move {
+                let identity =
+                    digest(&serde_json::to_value(config).expect("serializable MCP config"));
+                if valid {
+                    if let Some(prev) = reusable.get(&(config.name.clone(), identity.clone())) {
+                        let tools = prev.discovered.clone();
+                        return (prev.clone(), tools, true);
+                    }
+                }
                 let mut status = McpStatus {
                     name: config.name.clone(),
                     transport: if config.is_http() {
@@ -135,28 +240,28 @@ impl McpService {
                 } else {
                     status.message = Some("MCP server name is empty or duplicated".into());
                 }
-                let identity =
-                    digest(&serde_json::to_value(config).expect("serializable MCP config"));
-                (
-                    Server {
-                        status: Mutex::new(status),
-                        client: Mutex::new(client),
-                        reconnect: None,
-                        reconnect_lock: tokio::sync::Mutex::new(()),
-                        identity,
-                        schema_failures: Vec::new(),
-                    },
-                    tools,
-                )
+                let reconnect = client
+                    .as_ref()
+                    .and_then(|_| reconnect_workspace.map(|ws| (config.clone(), ws.clone())));
+                let server = Arc::new(Server {
+                    status: Mutex::new(status),
+                    client: Mutex::new(client),
+                    reconnect,
+                    reconnect_lock: tokio::sync::Mutex::new(()),
+                    identity,
+                    discovered: tools.clone(),
+                    schema_failures: Vec::new(),
+                });
+                (server, tools, false)
             }
         }))
         .await;
         Self::from_started(started)
     }
 
-    fn from_started(started: Vec<(Server, Vec<McpToolMetadata>)>) -> Self {
+    fn from_started(started: Vec<(Arc<Server>, Vec<McpToolMetadata>, bool)>) -> McpInner {
         let mut counts = HashMap::new();
-        for (server, tools) in &started {
+        for (server, tools, _) in &started {
             let status = server.status.lock().unwrap();
             for tool in tools {
                 *counts
@@ -164,26 +269,22 @@ impl McpService {
                     .or_insert(0usize) += 1;
             }
         }
-        let mut service = Self::default();
-        for (mut server, tools) in started {
-            let status = server.status.get_mut().unwrap();
-            if tools.iter().any(|tool| {
-                let name = format!("{}_{}", status.name, tool.name);
+        let mut inner = McpInner::default();
+        for (server, tools, reused) in started {
+            let server_name = server.status.lock().unwrap().name.clone();
+            let has_collision = tools.iter().any(|tool| {
+                let name = format!("{server_name}_{}", tool.name);
                 counts[&name] > 1 || reserved_tool_name(&name)
-            }) {
-                status.state = McpState::Failed;
-                status.tools = 0;
-                status.message = Some("MCP tool namespace collision".into());
-                *server.client.get_mut().unwrap() = None;
-            } else {
-                status.tools = 0;
+            });
+            let mut schema_failures = Vec::new();
+            let mut registered = Vec::new();
+            if !has_collision {
                 for tool in tools {
-                    let name = format!("{}_{}", status.name, tool.name);
+                    let name = format!("{server_name}_{}", tool.name);
                     if CompiledSchema::compile(&tool.input_schema).is_err() {
-                        server.schema_failures.push(name);
+                        schema_failures.push(name);
                         continue;
                     }
-                    status.tools += 1;
                     let identity = digest(&serde_json::json!({
                         "config": server.identity,
                         "name": name,
@@ -191,10 +292,56 @@ impl McpService {
                         "description": tool.description,
                         "input_schema": tool.input_schema,
                     }));
-                    service.tools.insert(
+                    registered.push((name, tool, identity));
+                }
+            }
+            let server = if reused {
+                let mut status = server.status.lock().unwrap();
+                if has_collision {
+                    status.state = McpState::Failed;
+                    status.tools = 0;
+                    status.message = Some("MCP tool namespace collision".into());
+                    *server.client.lock().unwrap() = None;
+                } else {
+                    status.tools = registered.len();
+                    if !schema_failures.is_empty() {
+                        status.state = McpState::Failed;
+                        status.message = Some(format!(
+                            "Invalid MCP tool schemas quarantined: {}",
+                            schema_failures.join(", ")
+                        ));
+                    }
+                }
+                drop(status);
+                server
+            } else {
+                let mut server = Arc::try_unwrap(server)
+                    .unwrap_or_else(|_| unreachable!("fresh server Arc has single owner"));
+                let status = server.status.get_mut().unwrap();
+                if has_collision {
+                    status.state = McpState::Failed;
+                    status.tools = 0;
+                    status.message = Some("MCP tool namespace collision".into());
+                    *server.client.get_mut().unwrap() = None;
+                } else {
+                    status.tools = registered.len();
+                    server.schema_failures = schema_failures;
+                    if !server.schema_failures.is_empty() {
+                        status.state = McpState::Failed;
+                        status.message = Some(format!(
+                            "Invalid MCP tool schemas quarantined: {}",
+                            server.schema_failures.join(", ")
+                        ));
+                    }
+                }
+                Arc::new(server)
+            };
+            if !has_collision {
+                for (name, tool, identity) in registered {
+                    inner.tools.insert(
                         name.clone(),
                         BoundTool {
-                            server: service.servers.len(),
+                            server: server.clone(),
                             raw_name: tool.name,
                             identity,
                             descriptor: ToolDescriptor {
@@ -208,40 +355,48 @@ impl McpService {
                         },
                     );
                 }
-                if !server.schema_failures.is_empty() {
-                    status.state = McpState::Failed;
-                    status.message = Some(format!(
-                        "Invalid MCP tool schemas quarantined: {}",
-                        server.schema_failures.join(", ")
-                    ));
-                }
             }
-            service.servers.push(server);
+            inner.servers.push(server);
         }
-        service
+        inner
     }
 
     pub fn descriptors(&self) -> Vec<ToolDescriptor> {
-        self.tools
+        self.inner
+            .read()
+            .unwrap()
+            .tools
             .values()
             .map(|tool| tool.descriptor.clone())
             .collect()
     }
 
-    pub fn contains(&self, name: &str) -> bool {
-        self.tools.contains_key(name)
+    pub fn tool_names_by_server(&self) -> HashMap<String, Vec<String>> {
+        let guard = self.inner.read().unwrap();
+        let mut by_server: HashMap<String, Vec<String>> = HashMap::new();
+        for (tool_name, bound) in &guard.tools {
+            let server_name = bound.server.status.lock().unwrap().name.clone();
+            by_server
+                .entry(server_name)
+                .or_default()
+                .push(tool_name.clone());
+        }
+        by_server
     }
 
-    pub fn prepare(&self, name: &str, input: &Value) -> Result<Value> {
-        let tool = self
+    pub fn contains(&self, name: &str) -> bool {
+        self.inner.read().unwrap().tools.contains_key(name)
+    }
+
+    fn prepare_in(inner: &McpInner, name: &str, input: &Value) -> Result<Value> {
+        let tool = inner
             .tools
             .get(name)
             .ok_or_else(|| anyhow::anyhow!("Unknown MCP tool"))?;
         ensure!(input.is_object(), "MCP tool input must be an object");
-        let server = &self.servers[tool.server];
         let prepared = PreparedCall {
             name: name.into(),
-            server: server.status.lock().unwrap().name.clone(),
+            server: tool.server.status.lock().unwrap().name.clone(),
             tool: tool.raw_name.clone(),
             input: input.clone(),
             binding: digest(&serde_json::json!({"tool":tool.identity,"input":input})),
@@ -249,15 +404,23 @@ impl McpService {
         Ok(serde_json::to_value(prepared)?)
     }
 
+    pub fn prepare(&self, name: &str, input: &Value) -> Result<Value> {
+        let guard = self.inner.read().unwrap();
+        Self::prepare_in(&guard, name, input)
+    }
+
     pub async fn execute(&self, name: &str, spec: &Value) -> Result<ToolOutcome> {
         let prepared: PreparedCall = serde_json::from_value(spec.clone())
             .map_err(|_| anyhow::anyhow!("Invalid prepared MCP call"))?;
-        ensure!(
-            self.prepare(name, &prepared.input)? == *spec,
-            "Prepared MCP binding changed"
-        );
-        let tool = &self.tools[name];
-        let server = &self.servers[tool.server];
+        let (server, raw_name) = {
+            let guard = self.inner.read().unwrap();
+            ensure!(
+                Self::prepare_in(&guard, name, &prepared.input)? == *spec,
+                "Prepared MCP binding changed"
+            );
+            let tool = &guard.tools[name];
+            (tool.server.clone(), tool.raw_name.clone())
+        };
         let mut client = server
             .client
             .lock()
@@ -303,7 +466,7 @@ impl McpService {
                 }
             }
         }
-        let result = match client.call_tool_raw(&tool.raw_name, prepared.input).await {
+        let result = match client.call_tool_raw(&raw_name, prepared.input).await {
             Ok(result) => {
                 let mut status = server.status.lock().unwrap();
                 status.state = if server.schema_failures.is_empty() {
@@ -348,7 +511,10 @@ impl McpService {
     }
 
     pub fn statuses(&self) -> Vec<McpStatus> {
-        self.servers
+        self.inner
+            .read()
+            .unwrap()
+            .servers
             .iter()
             .map(|server| {
                 let mut status = server.status.lock().unwrap().clone();
@@ -787,6 +953,82 @@ done
                 descriptor.spec.name
             );
         }
+    }
+
+    #[tokio::test]
+    async fn reload_diffs_healthy_peers_adds_updates_removes_and_invalidates_stale_prepared() {
+        let connects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let alpha_transport = MockTransport::new(json!([{"name":"ping"}]));
+        let beta_transport = MockTransport::new(json!([{"name":"query"}]));
+        let beta_v2_transport = MockTransport::new(json!([{"name":"query"},{"name":"write"}]));
+
+        let c = connects.clone();
+        let at = alpha_transport.clone();
+        let bt = beta_transport.clone();
+        let service = McpService::start_with(&[config("alpha"), config("beta")], move |cfg| {
+            let c = c.clone();
+            let at = at.clone();
+            let bt = bt.clone();
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                let t = if cfg.name == "alpha" { at } else { bt };
+                McpClient::from_transport(t).await
+            }
+        })
+        .await;
+        assert_eq!(connects.load(Ordering::SeqCst), 2);
+        assert!(service.contains("alpha_ping"));
+        assert!(service.contains("beta_query"));
+        let stale_beta = service.prepare("beta_query", &json!({})).unwrap();
+
+        // Update beta's config + keep alpha untouched: Diff mode must NOT reconnect alpha.
+        let mut beta_v2 = config("beta");
+        beta_v2.args.push("--v2".into());
+        let c = connects.clone();
+        let at = alpha_transport.clone();
+        let bt2 = beta_v2_transport.clone();
+        service
+            .reload_with(
+                &[config("alpha"), beta_v2.clone()],
+                McpReloadMode::Diff,
+                move |cfg| {
+                    let c = c.clone();
+                    let at = at.clone();
+                    let bt2 = bt2.clone();
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        let t = if cfg.name == "alpha" { at } else { bt2 };
+                        McpClient::from_transport(t).await
+                    }
+                },
+            )
+            .await;
+        assert_eq!(connects.load(Ordering::SeqCst), 3);
+        assert!(service.contains("alpha_ping"));
+        assert!(service.contains("beta_query"));
+        assert!(service.contains("beta_write"));
+        assert!(service.execute("beta_query", &stale_beta).await.is_err());
+
+        // Removing beta drops its tools while keeping alpha alive without reconnecting.
+        let c = connects.clone();
+        let at = alpha_transport.clone();
+        service
+            .reload_with(&[config("alpha")], McpReloadMode::Diff, move |_| {
+                let c = c.clone();
+                let at = at.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    McpClient::from_transport(at).await
+                }
+            })
+            .await;
+        assert_eq!(connects.load(Ordering::SeqCst), 3);
+        assert!(service.contains("alpha_ping"));
+        assert!(!service.contains("beta_query"));
+        assert_eq!(
+            service.tool_names_by_server().get("alpha").unwrap(),
+            &vec!["alpha_ping".to_owned()]
+        );
     }
 
     #[tokio::test]

@@ -3,7 +3,7 @@ mod mcp;
 mod memory;
 mod web;
 
-pub use mcp::{McpState, McpStatus, McpTransportKind};
+pub use mcp::{McpReloadMode, McpState, McpStatus, McpTransportKind};
 
 use anyhow::{ensure, Context, Result};
 use bob_core::core::config::BobConfig;
@@ -193,6 +193,22 @@ impl Services {
 
     pub fn mcp_statuses(&self) -> Vec<McpStatus> {
         self.mcp.statuses()
+    }
+
+    pub fn mcp_tool_names(&self) -> std::collections::HashMap<String, Vec<String>> {
+        self.mcp.tool_names_by_server()
+    }
+
+    pub async fn reload_mcp(
+        &self,
+        configs: &[bob_core::core::config::McpServerConfig],
+        mode: McpReloadMode,
+    ) -> Vec<McpStatus> {
+        self.mcp.reload(configs, &self.workspace, mode).await
+    }
+
+    pub fn workspace(&self) -> &Path {
+        &self.workspace
     }
 
     pub fn lsp_statuses(&self) -> Vec<(String, bob_core::lsp::Health)> {

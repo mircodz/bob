@@ -51,7 +51,9 @@ import { JobsModal } from "./components/JobsModal";
 import { MemoryView } from "./components/MemoryView";
 import { DiagnoseModal, InspectorModal, NewSessionModal } from "./components/Modals";
 import { PromptDeck, TodoShelf } from "./components/PromptDeck";
+import { McpModal } from "./components/McpModal";
 import { RemoteModal } from "./components/RemoteModal";
+import { SelectMenu } from "./components/SelectMenu";
 import { StatsView } from "./components/StatsView";
 import { TabBar, type OpenTab } from "./components/TabBar";
 import { TranscriptView } from "./components/TranscriptView";
@@ -95,6 +97,13 @@ const REASONING_SHORT: Record<ReasoningEffort, string> = {
   medium: "Med",
   high: "High",
   max: "Max",
+};
+const REASONING_DESC: Record<ReasoningEffort, string> = {
+  off: "No extended thinking",
+  low: "Fast, light reasoning",
+  medium: "Balanced depth & speed",
+  high: "Deep multi-step reasoning",
+  max: "Maximum reasoning budget",
 };
 const PAGE_SIZE = 80;
 const OLDER_PAGE_SIZE = 100;
@@ -316,6 +325,7 @@ export const App: React.FC = () => {
     useState<VoiceInstallProgressDto | null>(null);
   const [remoteModalOpen, setRemoteModalOpen] = useState(false);
   const [remoteRunning, setRemoteRunning] = useState(false);
+  const [mcpModalOpen, setMcpModalOpen] = useState(false);
 
   useEffect(() => {
     api
@@ -2206,6 +2216,15 @@ export const App: React.FC = () => {
         run: () => setVoiceModalOpen(true),
       },
       {
+        id: "mcp",
+        slash: "/mcp",
+        label: "MCP Servers & Config",
+        description: "Add, edit, hot-reload MCP servers and edit external config files",
+        category: "View",
+        keywords: ["mcp", "tools", "servers", "config", "reload", "integrations"],
+        run: () => setMcpModalOpen(true),
+      },
+      {
         id: "remote",
         slash: "/pair",
         label: "Remote Control & Phone Pairing",
@@ -3098,6 +3117,9 @@ export const App: React.FC = () => {
         } else if (voiceModalOpen) {
           e.preventDefault();
           setVoiceModalOpen(false);
+        } else if (mcpModalOpen) {
+          e.preventDefault();
+          setMcpModalOpen(false);
         } else if (remoteModalOpen) {
           e.preventDefault();
           setRemoteModalOpen(false);
@@ -3179,6 +3201,7 @@ export const App: React.FC = () => {
     slashArgPopoverOpen,
     slashPopoverOpen,
     toggleSidebar,
+    mcpModalOpen,
     remoteModalOpen,
     voiceModalOpen,
     voiceState,
@@ -3268,6 +3291,7 @@ export const App: React.FC = () => {
             setNav((prev) => (prev === "memories" ? "sessions" : "memories"))
           }
           onOpenVoice={() => setVoiceModalOpen(true)}
+          onOpenMcp={() => setMcpModalOpen(true)}
           onOpenRemote={() => setRemoteModalOpen(true)}
           onOpenDiagnose={() => void handleOpenDiagnose()}
           onToggleTheme={toggleTheme}
@@ -4295,7 +4319,10 @@ export const App: React.FC = () => {
                                       ? "Auto"
                                       : "Ask"}
                               </span>
-                              <ChevronDown size={10} className="chip-caret" />
+                              <ChevronDown
+                                size={10}
+                                className={`chip-caret ${policyMenuOpen ? "open" : ""}`}
+                              />
                             </button>
 
                             {policyMenuOpen && (
@@ -4357,70 +4384,68 @@ export const App: React.FC = () => {
 
                           {currentProfile && (
                             <>
-                              <label
-                                className={`composer-select-wrap ${opened.mode !== "live" ? "disabled" : ""}`}
+                              <SelectMenu
+                                variant="pill"
+                                placement="top"
+                                disabled={opened.mode !== "live"}
+                                ariaLabel="Model"
                                 title={`Model: ${currentProfile.model}`}
-                              >
-                                <span className="composer-select-value model">
-                                  {compactModelLabel(currentProfile.model, hasMultipleModelProviders)}
-                                </span>
-                                <ChevronDown size={10} className="chip-caret" />
-                                <select
-                                  className="composer-select-native"
-                                  aria-label="Model"
-                                  disabled={opened.mode !== "live"}
-                                  value={currentProfile.model}
-                                  onChange={(e) =>
-                                    handleModelChange(e.target.value, currentProfile.reasoning)
-                                  }
-                                >
-                                  {modelOptions.map((m) => (
-                                    <option key={m} value={m}>
-                                      {hasMultipleModelProviders && modelProvider(m)
-                                        ? `${modelProvider(m)}:${shortModelName(m)}`
-                                        : shortModelName(m)}
-                                    </option>
-                                  ))}
-                                </select>
-                              </label>
+                                value={currentProfile.model}
+                                triggerLabel={compactModelLabel(
+                                  currentProfile.model,
+                                  hasMultipleModelProviders
+                                )}
+                                valueClassName="model"
+                                menuWidth={272}
+                                maxHeight={300}
+                                searchable={modelOptions.length > 8}
+                                searchPlaceholder="Filter models…"
+                                options={modelOptions.map((m) => {
+                                  const prov = modelProvider(m);
+                                  return {
+                                    value: m,
+                                    label: shortModelName(m),
+                                    badge: hasMultipleModelProviders && prov ? prov : undefined,
+                                    mono: true,
+                                    keywords: m,
+                                  };
+                                })}
+                                onChange={(nextModel) =>
+                                  handleModelChange(nextModel, currentProfile.reasoning)
+                                }
+                              />
 
-                              <label
-                                className={`composer-select-wrap ${opened.mode !== "live" ? "disabled" : ""}`}
+                              <SelectMenu<ReasoningEffort>
+                                variant="pill"
+                                placement="top"
+                                disabled={opened.mode !== "live"}
+                                ariaLabel="Thinking effort"
                                 title={`Thinking effort: ${currentProfile.reasoning}`}
-                              >
-                                <svg
-                                  width="10"
-                                  height="10"
-                                  viewBox="0 0 10 10"
-                                  fill="currentColor"
-                                  className="chip-leading-icon"
-                                  aria-hidden="true"
-                                >
-                                  <path d="M5 0.5 6.2 3.8 9.5 5 6.2 6.2 5 9.5 3.8 6.2 0.5 5 3.8 3.8Z" />
-                                </svg>
-                                <span className="composer-select-value">
-                                  {REASONING_SHORT[currentProfile.reasoning]}
-                                </span>
-                                <ChevronDown size={10} className="chip-caret" />
-                                <select
-                                  className="composer-select-native"
-                                  aria-label="Thinking effort"
-                                  disabled={opened.mode !== "live"}
-                                  value={currentProfile.reasoning}
-                                  onChange={(e) =>
-                                    handleModelChange(
-                                      currentProfile.model,
-                                      e.target.value as ReasoningEffort
-                                    )
-                                  }
-                                >
-                                  {REASONING_LEVELS.map((lvl) => (
-                                    <option key={lvl} value={lvl}>
-                                      {REASONING_SHORT[lvl]}
-                                    </option>
-                                  ))}
-                                </select>
-                              </label>
+                                value={currentProfile.reasoning}
+                                triggerLabel={REASONING_SHORT[currentProfile.reasoning]}
+                                menuWidth={220}
+                                leadingIcon={
+                                  <svg
+                                    width="10"
+                                    height="10"
+                                    viewBox="0 0 10 10"
+                                    fill="currentColor"
+                                    className="chip-leading-icon"
+                                    aria-hidden="true"
+                                  >
+                                    <path d="M5 0.5 6.2 3.8 9.5 5 6.2 6.2 5 9.5 3.8 6.2 0.5 5 3.8 3.8Z" />
+                                  </svg>
+                                }
+                                options={REASONING_LEVELS.map((lvl) => ({
+                                  value: lvl,
+                                  label:
+                                    lvl === "medium" ? "Medium" : REASONING_SHORT[lvl],
+                                  description: REASONING_DESC[lvl],
+                                }))}
+                                onChange={(nextReasoning) =>
+                                  handleModelChange(currentProfile.model, nextReasoning)
+                                }
+                              />
                             </>
                           )}
                         </div>
@@ -4622,6 +4647,14 @@ export const App: React.FC = () => {
           workspace={opened?.session.workspace ?? bootstrap?.default_workspace}
           onStatusChange={setVoiceStatus}
           onClose={() => setVoiceModalOpen(false)}
+        />
+      )}
+
+      {mcpModalOpen && (
+        <McpModal
+          workspace={opened?.session.workspace ?? bootstrap?.default_workspace}
+          sessionId={opened?.session.id ?? null}
+          onClose={() => setMcpModalOpen(false)}
         />
       )}
 

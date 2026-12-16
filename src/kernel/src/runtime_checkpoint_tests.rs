@@ -544,6 +544,85 @@ fn invalid_model_refresh_retains_entire_validated_catalog() {
 }
 
 #[tokio::test]
+async fn refresh_tools_updates_live_registry_and_retains_valid_tools_on_error() {
+    struct DynamicToolExecutor {
+        models: Vec<ModelInfo>,
+        tools: Mutex<Vec<ToolDescriptor>>,
+    }
+    #[async_trait::async_trait]
+    impl Executor for DynamicToolExecutor {
+        fn models(&self) -> Vec<ModelInfo> {
+            self.models.clone()
+        }
+        fn tools(&self) -> Vec<ToolDescriptor> {
+            self.tools.lock().unwrap().clone()
+        }
+        async fn generate(
+            &self,
+            _: RequestSpec,
+            _: watch::Receiver<bool>,
+            _: crate::ModelProgress,
+        ) -> anyhow::Result<Completion> {
+            unreachable!()
+        }
+        async fn prepare(&self, _: Invocation) -> anyhow::Result<PreparedTool> {
+            unreachable!()
+        }
+        async fn execute(
+            &self,
+            _: PreparedTool,
+            _: watch::Receiver<bool>,
+        ) -> anyhow::Result<ToolOutcome> {
+            unreachable!()
+        }
+    }
+
+    let (_dir, store, _root, models) = fixture();
+    let executor = Arc::new(DynamicToolExecutor {
+        models,
+        tools: Mutex::new(vec![ToolDescriptor {
+            spec: bob_types::ToolSpec {
+                name: "mcp_alpha".into(),
+                description: "alpha".into(),
+                input_schema: json!({"type":"object"}),
+            },
+            effect: EffectClass::Write,
+        }]),
+    });
+    let mut actor = Actor::new(store, executor.clone()).unwrap();
+    assert!(actor.tools.contains_key("mcp_alpha"));
+    assert!(!actor.tools.contains_key("mcp_beta"));
+
+    // Invalid duplicate tool name fails without clobbering the live tool registry.
+    executor.tools.lock().unwrap().push(ToolDescriptor {
+        spec: bob_types::ToolSpec {
+            name: "mcp_alpha".into(),
+            description: "dup".into(),
+            input_schema: json!({"type":"object"}),
+        },
+        effect: EffectClass::Write,
+    });
+    assert!(actor.refresh_tools().is_err());
+    assert!(actor.tools.contains_key("mcp_alpha"));
+
+    // Valid hot-swap adds mcp_beta and removes mcp_alpha across actor and shared reader context.
+    *executor.tools.lock().unwrap() = vec![ToolDescriptor {
+        spec: bob_types::ToolSpec {
+            name: "mcp_beta".into(),
+            description: "beta".into(),
+            input_schema: json!({"type":"object","properties":{"x":{"type":"string"}}}),
+        },
+        effect: EffectClass::Write,
+    }];
+    let count = actor.refresh_tools().unwrap();
+    assert!(count > 0);
+    assert!(!actor.tools.contains_key("mcp_alpha"));
+    assert!(actor.tools.contains_key("mcp_beta"));
+    assert!(actor.validators.contains_key("mcp_beta"));
+    assert!(actor.shared_tools.lock().unwrap().contains_key("mcp_beta"));
+}
+
+#[tokio::test]
 async fn idle_scheduler_and_titles_do_not_acquire_database_writer() {
     let (dir, store, _root, models) = fixture();
     let mut actor = Actor::new_owned(store, Arc::new(CheckpointExecutor::new(models))).unwrap();

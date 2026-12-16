@@ -16,7 +16,7 @@ use tokio::sync::{mpsc, oneshot};
 pub(crate) struct ReaderContext {
     pub executor: Arc<dyn Executor>,
     pub catalog: Arc<Mutex<Vec<ModelCatalogEntry>>>,
-    pub tools: Arc<HashMap<String, ToolDescriptor>>,
+    pub tools: Arc<Mutex<Arc<HashMap<String, ToolDescriptor>>>>,
 }
 
 enum Input {
@@ -239,11 +239,12 @@ impl Reader {
                         let result = match &context {
                             Some(ctx) => {
                                 let catalog = ctx.catalog.lock().unwrap().clone();
+                                let tools = ctx.tools.lock().unwrap().clone();
                                 crate::runtime::context_snapshot_from(
                                     &store.db,
                                     ctx.executor.as_ref(),
                                     &catalog,
-                                    &ctx.tools,
+                                    &tools,
                                     &thread,
                                 )
                             }
@@ -257,13 +258,14 @@ impl Reader {
                             ensure!(tracked.len() <= 1024, "too many tracked submissions");
                             let ctx = context.as_ref().context("reader context unavailable")?;
                             let catalog = ctx.catalog.lock().unwrap().clone();
+                            let tools = ctx.tools.lock().unwrap().clone();
                             let _snapshot = store.db.unchecked_transaction()?;
                             let sequence = crate::runtime::durable_sequence(&store.db)?;
                             let context = crate::runtime::context_snapshot_from(
                                 &store.db,
                                 ctx.executor.as_ref(),
                                 &catalog,
-                                &ctx.tools,
+                                &tools,
                                 &thread,
                             )?;
                             let controls = crate::controls::snapshot(&store.db, &thread)?;

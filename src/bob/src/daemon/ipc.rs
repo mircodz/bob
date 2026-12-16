@@ -124,6 +124,18 @@ pub mod platform {
         pub fn bind(paths: &RemotePaths) -> Result<Self> {
             paths.ensure_dir()?;
             let path = ctl_path(paths);
+            if path.exists() {
+                let already_running = std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<ControlInfo>(&raw).ok())
+                    .is_some_and(|info| {
+                        std::net::TcpStream::connect(("127.0.0.1", info.port)).is_ok()
+                    });
+                if already_running {
+                    anyhow::bail!("bob daemon is already running ({})", path.display());
+                }
+                let _ = std::fs::remove_file(&path);
+            }
             let std_listener = std::net::TcpListener::bind("127.0.0.1:0")
                 .context("bind loopback daemon control port")?;
             std_listener.set_nonblocking(true)?;

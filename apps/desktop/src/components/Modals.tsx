@@ -4,6 +4,7 @@ import { api } from "../api/tauri";
 import type { Diagnosis, ReasoningEffort } from "../types/bob";
 import { formatBytes, formatDuration, percentile, workspaceName } from "../utils/format";
 import { Markdown } from "./Markdown";
+import { SelectMenu } from "./SelectMenu";
 
 export const NewSessionModal: React.FC<{
   defaultWorkspace: string;
@@ -101,18 +102,24 @@ export const NewSessionModal: React.FC<{
 
         <div>
           <label className="field-label">Reasoning effort</label>
-          <select
-            className="text-input"
+          <SelectMenu
             value={reasoning}
-            onChange={(e) => setReasoning(e.target.value)}
-          >
-            <option value="">Default from bob config</option>
-            <option value="off">Off</option>
-            <option value="low">Low</option>
-            <option value="medium">Medium</option>
-            <option value="high">High</option>
-            <option value="max">Max</option>
-          </select>
+            onChange={setReasoning}
+            ariaLabel="Reasoning effort"
+            options={[
+              {
+                value: "",
+                label: "Default",
+                badge: "config",
+                description: "Inherit default from bob config",
+              },
+              { value: "off", label: "Off", description: "No extended thinking" },
+              { value: "low", label: "Low", description: "Fast, light reasoning" },
+              { value: "medium", label: "Medium", description: "Balanced depth & speed" },
+              { value: "high", label: "High", description: "Deep multi-step reasoning" },
+              { value: "max", label: "Max", description: "Maximum reasoning budget" },
+            ]}
+          />
         </div>
 
         {error && <div style={{ color: "var(--red-text)", fontSize: 12.5 }}>{error}</div>}

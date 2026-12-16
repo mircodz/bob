@@ -43,13 +43,17 @@ server = MCPServer(
 _credential = InteractiveBrowserCredential(
     cache_persistence_options=TokenCachePersistenceOptions(name="bob-kusto-mcp")
 )
-_clients: dict[str, KustoClient] = {}
+_clients: dict[str, tuple[str, KustoClient]] = {}
 
 
 def _config() -> dict:
     if not CONFIG_PATH.exists():
         raise ToolError(f"No Kusto config found at {CONFIG_PATH}; add a [clusters.<name>] entry.")
-    return tomllib.loads(CONFIG_PATH.read_text()).get("clusters", {})
+    clusters = tomllib.loads(CONFIG_PATH.read_text()).get("clusters", {})
+    for cached in list(_clients):
+        if cached not in clusters:
+            _clients.pop(cached, None)
+    return clusters
 
 
 def _cluster(name: str) -> dict:
@@ -61,11 +65,12 @@ def _cluster(name: str) -> dict:
 
 
 def _client(name: str) -> KustoClient:
-    if name not in _clients:
-        url = _cluster(name)["url"]
+    url = _cluster(name)["url"]
+    cached = _clients.get(name)
+    if cached is None or cached[0] != url:
         builder = KustoConnectionStringBuilder.with_azure_token_credential(url, _credential)
-        _clients[name] = KustoClient(builder)
-    return _clients[name]
+        _clients[name] = (url, KustoClient(builder))
+    return _clients[name][1]
 
 
 def _database(cluster: str, database: str | None) -> str:

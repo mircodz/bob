@@ -19,6 +19,67 @@ pub fn is_installed() -> bool {
     is_installed_platform()
 }
 
+/// Spawn `bob daemon run` detached in the background, logging to `~/.bob/remote/daemon.log`.
+pub fn spawn_background(exe: &std::path::Path) -> Result<()> {
+    let clean_exe = strip_verbatim_prefix(exe);
+    let mut cmd = std::process::Command::new(&clean_exe);
+    cmd.args(["daemon", "run"])
+        .stdin(std::process::Stdio::null());
+
+    if let Some(home) = std::env::home_dir() {
+        let log_dir = home.join(".bob").join("remote");
+        if std::fs::create_dir_all(&log_dir).is_ok() {
+            if let Ok(log_file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log_dir.join("daemon.log"))
+            {
+                if let Ok(err_file) = log_file.try_clone() {
+                    cmd.stdout(std::process::Stdio::from(log_file))
+                        .stderr(std::process::Stdio::from(err_file));
+                } else {
+                    cmd.stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null());
+                }
+            } else {
+                cmd.stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+            }
+        }
+    } else {
+        cmd.stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
+    }
+
+    cmd.spawn()
+        .with_context(|| format!("spawn background daemon ({clean_exe})"))?;
+    Ok(())
+}
+
+fn strip_verbatim_prefix(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.into_owned()
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_run_command(exe: &std::path::Path) -> String {
+    format!("\"{}\" daemon start", strip_verbatim_prefix(exe))
+}
+
 #[cfg(target_os = "macos")]
 fn install_for_exe(exe: &std::path::Path) -> Result<String> {
     let home = std::env::home_dir().context("locate home directory")?;
@@ -143,43 +204,80 @@ fn uninstall_platform() -> Result<String> {
 }
 
 #[cfg(target_os = "windows")]
+const WINDOWS_RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(target_os = "windows")]
+const WINDOWS_RUN_VALUE: &str = "BobDaemon";
+
+#[cfg(target_os = "windows")]
+fn hidden_command(program: &str) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = std::process::Command::new(program);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+#[cfg(target_os = "windows")]
 fn install_for_exe(exe: &std::path::Path) -> Result<String> {
-    let task_cmd = format!("\"{}\" daemon run", exe.display());
-    let status = std::process::Command::new("schtasks")
+    let run_cmd = windows_run_command(exe);
+    let output = hidden_command("reg")
         .args([
-            "/Create",
-            "/F",
-            "/SC",
-            "ONLOGON",
-            "/TN",
-            "BobDaemon",
-            "/TR",
-            &task_cmd,
+            "add",
+            WINDOWS_RUN_KEY,
+            "/v",
+            WINDOWS_RUN_VALUE,
+            "/t",
+            "REG_SZ",
+            "/d",
+            &run_cmd,
+            "/f",
         ])
-        .status()
-        .context("register Windows scheduled task")?;
-    if !status.success() {
-        bail!("schtasks /Create failed with status {status}");
+        .output()
+        .context("register Windows logon autostart entry")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else {
+            stdout.trim()
+        };
+        if detail.is_empty() {
+            bail!("reg add failed with status {}", output.status);
+        }
+        bail!("reg add failed with status {}: {detail}", output.status);
     }
-    let _ = std::process::Command::new("schtasks")
-        .args(["/Run", "/TN", "BobDaemon"])
-        .status();
-    Ok("Installed and started Windows logon task 'BobDaemon'.".into())
+    // Best-effort cleanup of any legacy scheduled task from earlier versions.
+    let _ = hidden_command("schtasks")
+        .args(["/End", "/TN", WINDOWS_RUN_VALUE])
+        .output();
+    let _ = hidden_command("schtasks")
+        .args(["/Delete", "/F", "/TN", WINDOWS_RUN_VALUE])
+        .output();
+
+    spawn_background(exe)?;
+    Ok("Installed Windows logon autostart (HKCU\\...\\Run\\BobDaemon) and started background daemon.".into())
 }
 
 #[cfg(target_os = "windows")]
 fn uninstall_platform() -> Result<String> {
-    let _ = std::process::Command::new("schtasks")
-        .args(["/End", "/TN", "BobDaemon"])
-        .status();
-    let status = std::process::Command::new("schtasks")
-        .args(["/Delete", "/F", "/TN", "BobDaemon"])
-        .status()
-        .context("remove Windows scheduled task")?;
-    if status.success() {
-        Ok("Removed Windows logon task 'BobDaemon'.".into())
+    let reg_removed = hidden_command("reg")
+        .args(["delete", WINDOWS_RUN_KEY, "/v", WINDOWS_RUN_VALUE, "/f"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    let _ = hidden_command("schtasks")
+        .args(["/End", "/TN", WINDOWS_RUN_VALUE])
+        .output();
+    let task_removed = hidden_command("schtasks")
+        .args(["/Delete", "/F", "/TN", WINDOWS_RUN_VALUE])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if reg_removed || task_removed {
+        Ok("Removed Windows logon autostart 'BobDaemon'.".into())
     } else {
-        Ok("No Windows task 'BobDaemon' installed.".into())
+        Ok("No Windows background service 'BobDaemon' installed.".into())
     }
 }
 
@@ -220,8 +318,18 @@ fn is_installed_platform() -> bool {
 
 #[cfg(target_os = "windows")]
 fn is_installed_platform() -> bool {
-    std::process::Command::new("schtasks")
-        .args(["/Query", "/TN", "BobDaemon"])
+    let reg_present = hidden_command("reg")
+        .args(["query", WINDOWS_RUN_KEY, "/v", WINDOWS_RUN_VALUE])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if reg_present {
+        return true;
+    }
+    hidden_command("schtasks")
+        .args(["/Query", "/TN", WINDOWS_RUN_VALUE])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
@@ -232,4 +340,34 @@ fn is_installed_platform() -> bool {
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn is_installed_platform() -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn strip_verbatim_prefix_normalizes_local_and_unc_paths() {
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\C:\Users\alice\bin\bob.exe")),
+            r"C:\Users\alice\bin\bob.exe"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\bob.exe")),
+            r"\\server\share\bob.exe"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new("/usr/local/bin/bob")),
+            "/usr/local/bin/bob"
+        );
+    }
+
+    #[test]
+    fn windows_run_command_quotes_clean_executable_for_detached_start() {
+        assert_eq!(
+            windows_run_command(Path::new(r"\\?\C:\Program Files\bob\bob.exe")),
+            r#""C:\Program Files\bob\bob.exe" daemon start"#
+        );
+    }
 }

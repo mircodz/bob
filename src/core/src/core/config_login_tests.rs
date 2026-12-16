@@ -172,6 +172,7 @@ fn config_subprocess_worker() {
                     env: Default::default(),
                     url: None,
                     oauth: None,
+                    config_file: None,
                 })
                 .unwrap();
             }
