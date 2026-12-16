@@ -42,6 +42,54 @@ pub enum Command {
     Update,
     /// Launch the bob desktop app.
     Desktop,
+    /// Run or manage the persistent P2P background daemon for remote control.
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonAction,
+    },
+    /// Pair a phone or remote controller via QR code / bobpair://v2 link.
+    Pair {
+        /// Optional friendly name for this machine (defaults to hostname).
+        #[arg(long)]
+        name: Option<String>,
+        /// How long the one-time pairing code remains valid, in seconds.
+        #[arg(long, default_value_t = 300)]
+        timeout: u64,
+    },
+    /// List or revoke paired remote devices.
+    Devices {
+        #[command(subcommand)]
+        action: DevicesAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DaemonAction {
+    /// Run the daemon in the foreground (Ctrl+C to stop).
+    Run {
+        /// Optional friendly name for this machine (defaults to hostname).
+        #[arg(long)]
+        name: Option<String>,
+        /// Disable public relay/DNS lookup (LAN/loopback testing only).
+        #[arg(long)]
+        local_only: bool,
+    },
+    /// Show whether the daemon is running, its node ID, and paired device count.
+    Status,
+    /// Stop a running daemon gracefully.
+    Stop,
+    /// Register and start the daemon as a user-level background service.
+    Install,
+    /// Stop and remove the user-level background service.
+    Uninstall,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DevicesAction {
+    /// Show all paired remote devices.
+    List,
+    /// Revoke a paired device by name or endpoint ID prefix.
+    Revoke { device: String },
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -148,6 +196,26 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
         },
         Command::Update => super::update::run().await,
         Command::Desktop => run_desktop(),
+        Command::Daemon { action } => match action {
+            DaemonAction::Run { name, local_only } => {
+                bob::daemon::run_foreground(name, local_only).await
+            }
+            DaemonAction::Status => bob::daemon::run_status().await,
+            DaemonAction::Stop => bob::daemon::run_stop().await,
+            DaemonAction::Install => {
+                println!("{}", bob::daemon::service::install()?);
+                Ok(())
+            }
+            DaemonAction::Uninstall => {
+                println!("{}", bob::daemon::service::uninstall()?);
+                Ok(())
+            }
+        },
+        Command::Pair { name, timeout } => bob::daemon::run_pair(name, timeout).await,
+        Command::Devices { action } => match action {
+            DevicesAction::List => bob::daemon::run_devices_list().await,
+            DevicesAction::Revoke { device } => bob::daemon::run_devices_revoke(&device).await,
+        },
     }
 }
 

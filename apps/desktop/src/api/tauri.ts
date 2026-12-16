@@ -31,6 +31,39 @@ import type {
   VoiceStatusDto,
 } from "../types/bob";
 
+export interface RemoteDeviceDto {
+  endpoint_id: string;
+  name: string;
+  paired_at: number;
+  last_seen_at: number;
+  allow_yolo: boolean;
+}
+
+export interface RemoteStatusDto {
+  running: boolean;
+  embedded: boolean;
+  pid: number | null;
+  endpoint_id: string | null;
+  machine_name: string;
+  relay_url: string | null;
+  active_sessions: number;
+  service_installed: boolean;
+  devices: RemoteDeviceDto[];
+}
+
+export interface PairTicketDto {
+  url: string;
+  qr_svg: string;
+  endpoint_id: string;
+  machine_name: string;
+  expires_in_secs: number;
+}
+
+export type RemotePairEventDto =
+  | { kind: "paired"; device: RemoteDeviceDto }
+  | { kind: "timeout" }
+  | { kind: "error"; message: string };
+
 export const api = {
   getBootstrap: () => invoke<BootstrapDto>("get_bootstrap"),
 
@@ -335,6 +368,32 @@ export const api = {
       model,
       workspace: workspace ?? null,
     }),
+
+  remoteStatus: () => invoke<RemoteStatusDto>("remote_status"),
+
+  remoteStart: () => invoke<RemoteStatusDto>("remote_start"),
+
+  remoteStop: () => invoke<RemoteStatusDto>("remote_stop"),
+
+  remoteStartPair: (timeoutSecs?: number | null) =>
+    invoke<PairTicketDto>("remote_start_pair", {
+      timeoutSecs: timeoutSecs ?? null,
+    }),
+
+  remoteCancelPair: () => invoke<void>("remote_cancel_pair"),
+
+  remoteRevokeDevice: (endpointId: string) =>
+    invoke<RemoteStatusDto>("remote_revoke_device", { endpointId }),
+
+  remoteSetService: (enabled: boolean) =>
+    invoke<RemoteStatusDto>("remote_set_service", { enabled }),
+
+  onRemotePairEvent: (
+    handler: (event: RemotePairEventDto) => void
+  ): Promise<UnlistenFn> =>
+    listen<RemotePairEventDto>("bob:remote-pair-event", (event) =>
+      handler(event.payload)
+    ),
 
   sendNotification: (title: string, body: string, urgent = false) =>
     invoke<void>("send_notification", { title, body, urgent }),

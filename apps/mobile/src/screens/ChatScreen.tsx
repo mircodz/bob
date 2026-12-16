@@ -1,0 +1,1027 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ArrowLeft,
+  ArrowUp,
+  GitBranch,
+  ImagePlus,
+  Loader2,
+  Moon,
+  MoreVertical,
+  Play,
+  RotateCcw,
+  Shrink,
+  Square,
+  Sun,
+  Terminal,
+  Trash2,
+  Users,
+  X,
+} from "lucide-react";
+import {
+  AgentsSidebar,
+  Markdown,
+  PromptDeck,
+  TodoShelf,
+  TranscriptView,
+} from "@bob/ui";
+import type {
+  Entry,
+  GitStatusDto,
+  ImageAttachmentInput,
+  LiveAttemptDto,
+  LiveSnapshotDto,
+  MetadataSnapshot,
+  ModelInfo,
+  OpenedSessionDto,
+  PermissionMode,
+  ReasoningEffort,
+  SessionSnapshot,
+  View,
+} from "@bob/ui/types/bob";
+import {
+  extractTodosFromEntries,
+  modelProvider,
+  shortModelName,
+  workspaceName,
+} from "@bob/ui/utils/format";
+import { remoteApi, type ConnectionStateEvent } from "../api/remote";
+
+interface ChatScreenProps {
+  sessionId: string;
+  initialOpened?: OpenedSessionDto | null;
+  connection: ConnectionStateEvent;
+  theme: "dark" | "light";
+  onToggleTheme: () => void;
+  onBack: () => void;
+  onReconnect: () => Promise<void>;
+}
+
+interface PendingImage extends ImageAttachmentInput {
+  id: string;
+  previewUrl: string;
+}
+
+const REASONING_LEVELS: ReasoningEffort[] = ["off", "low", "medium", "high", "max"];
+const PAGE_LIMIT = 80;
+
+function mergeEntries(existing: Entry[], incoming: Entry[]): Entry[] {
+  if (incoming.length === 0) return existing;
+  const bySeq = new Map<number, Entry>();
+  for (const e of existing) bySeq.set(e.sequence, e);
+  for (const e of incoming) bySeq.set(e.sequence, e);
+  return Array.from(bySeq.values()).sort((a, b) => a.sequence - b.sequence);
+}
+
+export const ChatScreen: React.FC<ChatScreenProps> = ({
+  sessionId,
+  initialOpened,
+  connection,
+  theme,
+  onToggleTheme,
+  onBack,
+  onReconnect,
+}) => {
+  const [mode, setMode] = useState<"live" | "read_only" | "connecting">(
+    initialOpened?.mode ?? "connecting"
+  );
+  const [session, setSession] = useState<SessionSnapshot | null>(
+    initialOpened?.session ?? null
+  );
+  const [view, setView] = useState<View | null>(initialOpened?.view ?? null);
+  const [entries, setEntries] = useState<Entry[]>(
+    initialOpened?.view.entries ?? []
+  );
+  const [metadata, setMetadata] = useState<MetadataSnapshot | null>(
+    initialOpened?.metadata ?? null
+  );
+  const [models, setModels] = useState<ModelInfo[]>(initialOpened?.models ?? []);
+  const [selectedThreadId, setSelectedThreadId] = useState<string>(
+    initialOpened?.session.thread ?? ""
+  );
+  const [liveSnapshot, setLiveSnapshot] = useState<LiveSnapshotDto | null>(null);
+  const [loading, setLoading] = useState(!initialOpened);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [hasMoreBefore, setHasMoreBefore] = useState(
+    (initialOpened?.view.entries.length ?? 0) >= PAGE_LIMIT
+  );
+  const [error, setError] = useState<string | null>(null);
+
+  const [draft, setDraft] = useState("");
+  const [sending, setSending] = useState(false);
+  const [pendingImages, setPendingImages] = useState<PendingImage[]>([]);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const [agentsOpen, setAgentsOpen] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [gitSheet, setGitSheet] = useState<{
+    status: GitStatusDto | null;
+    diff: string;
+    loading: boolean;
+  } | null>(null);
+  const [inspector, setInspector] = useState<{
+    title: string;
+    text?: string;
+    markdown?: boolean;
+    imageUrl?: string;
+    meta?: string;
+  } | null>(null);
+
+  const selectedThreadRef = useRef(selectedThreadId);
+  selectedThreadRef.current = selectedThreadId;
+
+  const refreshView = useCallback(
+    async (threadId?: string) => {
+      const target = threadId || selectedThreadRef.current;
+      if (!target) return;
+      try {
+        const [v, meta] = await Promise.all([
+          remoteApi.getView(target, null, PAGE_LIMIT, sessionId),
+          remoteApi.getMetadata(target, sessionId).catch(() => null),
+        ]);
+        setView(v);
+        setEntries((prev) =>
+          target === selectedThreadRef.current ? mergeEntries(prev, v.entries) : v.entries
+        );
+        if (meta) {
+          setMetadata(meta);
+          setSession(meta.session);
+        }
+      } catch (err) {
+        setError(String(err));
+      }
+    },
+    [sessionId]
+  );
+
+  // Open session if not passed via initialOpened (or re-open after reconnect)
+  useEffect(() => {
+    if (connection.state !== "connected") return;
+    if (initialOpened && initialOpened.session.id === sessionId && session) {
+      return;
+    }
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    remoteApi
+      .openSession(sessionId)
+      .then((opened) => {
+        if (cancelled) return;
+        if (!opened) {
+          setError("Session could not be opened.");
+          return;
+        }
+        setMode(opened.mode);
+        setSession(opened.session);
+        setView(opened.view);
+        setEntries(opened.view.entries);
+        setMetadata(opened.metadata);
+        setModels(opened.models);
+        setSelectedThreadId(opened.session.thread);
+        setHasMoreBefore(opened.view.entries.length >= PAGE_LIMIT);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(String(err));
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionId, connection.state, initialOpened, session]);
+
+  // Subscribe to pushed live snapshots & readonly ticks
+  useEffect(() => {
+    let unlistenLive: (() => void) | null = null;
+    let unlistenTick: (() => void) | null = null;
+    let lastSeq = view?.sequence ?? 0;
+
+    remoteApi
+      .onLiveSnapshot((snap) => {
+        if (snap.session_id !== sessionId) return;
+        setLiveSnapshot(snap);
+        if (snap.sequence > lastSeq) {
+          lastSeq = snap.sequence;
+          void refreshView();
+        }
+      })
+      .then((fn) => {
+        unlistenLive = fn;
+      });
+
+    remoteApi
+      .onReadonlyTick((tick) => {
+        if (tick.session_id !== sessionId) return;
+        if (tick.sequence > lastSeq) {
+          lastSeq = tick.sequence;
+          void refreshView();
+        }
+      })
+      .then((fn) => {
+        unlistenTick = fn;
+      });
+
+    return () => {
+      unlistenLive?.();
+      unlistenTick?.();
+    };
+  }, [sessionId, refreshView, view?.sequence]);
+
+  // Auto-size mobile composer textarea
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
+  }, [draft]);
+
+  const handleSelectThread = async (threadId: string) => {
+    setSelectedThreadId(threadId);
+    setAgentsOpen(false);
+    setLoading(true);
+    try {
+      const [v, meta] = await Promise.all([
+        remoteApi.getView(threadId, null, PAGE_LIMIT, sessionId),
+        remoteApi.getMetadata(threadId, sessionId).catch(() => null),
+      ]);
+      setView(v);
+      setEntries(v.entries);
+      setHasMoreBefore(v.entries.length >= PAGE_LIMIT);
+      if (meta) {
+        setMetadata(meta);
+        setSession(meta.session);
+      }
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleLoadMore = async () => {
+    if (loadingMore || !hasMoreBefore || entries.length === 0 || !selectedThreadId) {
+      return;
+    }
+    const oldest = entries[0].sequence;
+    setLoadingMore(true);
+    try {
+      const older = await remoteApi.getView(
+        selectedThreadId,
+        oldest,
+        PAGE_LIMIT,
+        sessionId
+      );
+      if (older.entries.length < PAGE_LIMIT) {
+        setHasMoreBefore(false);
+      }
+      setEntries((prev) => mergeEntries(older.entries, prev));
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setLoadingMore(false);
+    }
+  };
+
+  const rootThreadId = session?.thread ?? selectedThreadId;
+  const isRootThread = selectedThreadId === rootThreadId;
+  const currentThread = useMemo(
+    () => view?.threads.find((t) => t.id === selectedThreadId) ?? null,
+    [view?.threads, selectedThreadId]
+  );
+
+  // Filter retired live attempts by settled_sequence (prevents stale Working indicators)
+  const latestEntrySeq =
+    entries.length > 0 ? entries[entries.length - 1].sequence : 0;
+  const activeAttempt: LiveAttemptDto | null = useMemo(() => {
+    if (!liveSnapshot) return null;
+    const match = liveSnapshot.attempts.find((a) => {
+      if (a.thread !== selectedThreadId) return false;
+      if (a.settled_sequence !== null && a.settled_sequence <= latestEntrySeq) {
+        return false;
+      }
+      return true;
+    });
+    return match ?? null;
+  }, [liveSnapshot, selectedThreadId, latestEntrySeq]);
+
+  const isBusy =
+    currentThread?.state === "active" ||
+    currentThread?.state === "stopping" ||
+    activeAttempt !== null;
+  const isStopping =
+    currentThread?.state === "stopping" || Boolean(activeAttempt?.stopping);
+
+  const waitingAgentsCount = useMemo(
+    () =>
+      (view?.threads ?? []).filter(
+        (t) =>
+          t.id !== rootThreadId &&
+          (t.needs_approval || t.state === "held" || t.state === "interrupted")
+      ).length,
+    [view?.threads, rootThreadId]
+  );
+
+  const fallbackTodos = useMemo(() => extractTodosFromEntries(entries), [entries]);
+  const todos =
+    metadata?.controls.todos && metadata.controls.todos.length > 0
+      ? metadata.controls.todos
+      : fallbackTodos;
+
+  const runningShellJobs = useMemo(
+    () =>
+      (metadata?.jobs ?? []).filter(
+        (j) =>
+          j.kind === "shell" && (j.state === "running" || j.state === "queued")
+      ),
+    [metadata?.jobs]
+  );
+
+  const singleProvider = useMemo(() => {
+    const providers = new Set(
+      models.map((m) => modelProvider(m.id)).filter(Boolean)
+    );
+    return providers.size <= 1;
+  }, [models]);
+
+  const displayModelLabel = (id: string) =>
+    singleProvider ? shortModelName(id) : id;
+
+  const handleSend = async () => {
+    const text = draft.trim();
+    if (!text && pendingImages.length === 0) return;
+    if (!selectedThreadId || mode !== "live") return;
+    setSending(true);
+    setError(null);
+    const steer = isBusy;
+    const attachments: ImageAttachmentInput[] = pendingImages.map((img) => ({
+      media_type: img.media_type,
+      filename: img.filename,
+      data_base64: img.data_base64,
+    }));
+    try {
+      await remoteApi.submitMessage(
+        selectedThreadId,
+        text,
+        steer,
+        sessionId,
+        attachments.length > 0 ? attachments : undefined
+      );
+      setDraft("");
+      setPendingImages([]);
+      await refreshView();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleStop = async () => {
+    if (!selectedThreadId) return;
+    try {
+      await remoteApi.stopThread(selectedThreadId, sessionId);
+      await refreshView();
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
+  const handlePickImages = (files: FileList | null) => {
+    if (!files) return;
+    for (const file of Array.from(files)) {
+      if (!file.type.startsWith("image/")) continue;
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = String(reader.result || "");
+        const comma = result.indexOf(",");
+        if (comma < 0) return;
+        const b64 = result.slice(comma + 1);
+        setPendingImages((prev) => [
+          ...prev,
+          {
+            id: `${Date.now()}-${Math.random()}`,
+            media_type: file.type,
+            filename: file.name,
+            data_base64: b64,
+            previewUrl: result,
+          },
+        ]);
+      };
+      reader.readAsDataURL(file);
+    }
+  };
+
+  const policyValue = session?.policy.yolo
+    ? "yolo"
+    : session?.permissions.mode ?? "normal";
+
+  const handlePolicyChange = async (next: string) => {
+    if (!session) return;
+    try {
+      if (next === "yolo") {
+        await remoteApi.setYolo(true, sessionId);
+      } else {
+        if (session.policy.yolo) {
+          await remoteApi.setYolo(false, sessionId);
+        }
+        await remoteApi.setPermissionMode(next as PermissionMode, sessionId);
+      }
+      await refreshView();
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
+  const handleModelChange = async (nextModel: string) => {
+    if (!selectedThreadId || !session) return;
+    try {
+      const updated = await remoteApi.setModel(
+        selectedThreadId,
+        nextModel,
+        session.profile.reasoning,
+        sessionId
+      );
+      setSession(updated);
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
+  const handleReasoningChange = async (nextReasoning: string) => {
+    if (!selectedThreadId || !session) return;
+    try {
+      const updated = await remoteApi.setModel(
+        selectedThreadId,
+        session.profile.model,
+        nextReasoning,
+        sessionId
+      );
+      setSession(updated);
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
+  const handleOpenGitDiff = async () => {
+    if (!session) return;
+    setMenuOpen(false);
+    setGitSheet({ status: null, diff: "", loading: true });
+    try {
+      const [status, diff] = await Promise.all([
+        remoteApi.getGitStatus(session.workspace),
+        remoteApi.getGitDiff(session.workspace),
+      ]);
+      setGitSheet({ status, diff, loading: false });
+    } catch (err) {
+      setGitSheet(null);
+      setError(String(err));
+    }
+  };
+
+  const handleInspectJob = async (jobId: string, title: string) => {
+    try {
+      const out = await remoteApi.getJobOutput(jobId, sessionId);
+      setInspector({ title, text: out || "(no output yet)" });
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
+  const headerTitle = isRootThread
+    ? session?.title?.trim() ||
+      (session ? workspaceName(session.workspace) : "Session")
+    : currentThread?.name || "Subagent";
+
+  return (
+    <div className="mobile-root">
+      <header className="mobile-topbar">
+        <button
+          type="button"
+          className="mobile-icon-btn"
+          onClick={() => {
+            if (!isRootThread && rootThreadId) {
+              void handleSelectThread(rootThreadId);
+            } else {
+              onBack();
+            }
+          }}
+          title={isRootThread ? "Back to sessions" : "Back to main thread"}
+        >
+          <ArrowLeft size={19} />
+        </button>
+
+        <div className="mobile-topbar-title">
+          <span className="mobile-topbar-heading">{headerTitle}</span>
+          <span className="mobile-topbar-sub">
+            {session ? workspaceName(session.workspace) : ""}
+            {mode === "read_only" ? " · read-only" : ""}
+          </span>
+        </div>
+
+        <span
+          className={`conn-dot ${connection.state}`}
+          title={`Connection: ${connection.state}`}
+        />
+
+        {(view?.threads.length ?? 0) > 1 && (
+          <button
+            type="button"
+            className="mobile-icon-btn"
+            onClick={() => setAgentsOpen(true)}
+            title="Agents"
+          >
+            <Users size={18} />
+            {waitingAgentsCount > 0 && (
+              <span className="mobile-badge">{waitingAgentsCount}</span>
+            )}
+          </button>
+        )}
+
+        <button
+          type="button"
+          className="mobile-icon-btn"
+          onClick={() => setMenuOpen(true)}
+          title="Session actions"
+        >
+          <MoreVertical size={18} />
+        </button>
+      </header>
+
+      {connection.state !== "connected" && (
+        <div className="mobile-banner warn" style={{ margin: "6px 10px 0" }}>
+          <span style={{ flex: 1 }}>
+            {connection.state === "connecting"
+              ? "Reconnecting to host…"
+              : "Disconnected from host."}
+          </span>
+          {connection.state === "disconnected" && (
+            <button
+              type="button"
+              className="mobile-btn subtle"
+              style={{ height: 28, padding: "0 10px", fontSize: 12 }}
+              onClick={() => onReconnect()}
+            >
+              Reconnect
+            </button>
+          )}
+        </div>
+      )}
+
+      {error && (
+        <div className="mobile-banner error" style={{ margin: "6px 10px 0" }}>
+          <span style={{ flex: 1 }}>{error}</span>
+          <button
+            type="button"
+            className="mobile-icon-btn"
+            style={{ width: 24, height: 24 }}
+            onClick={() => setError(null)}
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
+      <div className="mobile-chat-body">
+        <div className="mobile-chat-transcript">
+          {loading && entries.length === 0 ? (
+            <div className="mobile-empty">
+              <Loader2 size={22} className="spin" />
+              <span>Loading conversation…</span>
+            </div>
+          ) : (
+            <TranscriptView
+              sessionId={sessionId}
+              entries={entries}
+              isRootThread={isRootThread}
+              threadId={selectedThreadId}
+              liveAttempt={activeAttempt}
+              isBusy={isBusy}
+              isStopping={isStopping}
+              hasMoreBefore={hasMoreBefore}
+              loadingMore={loadingMore}
+              onLoadMore={handleLoadMore}
+              showTimeline={false}
+              onInspect={(title, text, markdown) =>
+                setInspector({ title, text, markdown })
+              }
+              onInspectImage={(title, imageUrl, meta) =>
+                setInspector({ title, imageUrl, meta })
+              }
+            />
+          )}
+        </div>
+
+        {/* Approvals, questions, plan reviews */}
+        <PromptDeck
+          sessionId={sessionId}
+          mode={mode}
+          decisions={view?.decisions ?? []}
+          controls={metadata?.controls ?? null}
+          fallbackTodos={fallbackTodos}
+          jobs={[]}
+          hideTodos={true}
+          onRefresh={() => {
+            void refreshView();
+          }}
+          onError={(msg) => setError(msg)}
+        />
+
+        {/* Running background shells only (hidden when empty) */}
+        {runningShellJobs.length > 0 && (
+          <div className="mobile-jobs-bar">
+            {runningShellJobs.map((job) => (
+              <button
+                key={job.id}
+                type="button"
+                className="mobile-job-pill"
+                onClick={() => handleInspectJob(job.id, job.title)}
+              >
+                <Terminal size={12} />
+                <span>{job.title}</span>
+              </button>
+            ))}
+          </div>
+        )}
+
+        {/* Composer */}
+        <div className="mobile-composer-wrap">
+          <div className="mobile-composer-shell">
+            {todos.length > 0 && <TodoShelf todos={todos} embedded={true} />}
+
+            {pendingImages.length > 0 && (
+              <div className="mobile-composer-attachments">
+                {pendingImages.map((img) => (
+                  <div key={img.id} className="mobile-attachment-chip">
+                    <img src={img.previewUrl} alt={img.filename ?? "attachment"} />
+                    <button
+                      type="button"
+                      className="mobile-attachment-remove"
+                      onClick={() =>
+                        setPendingImages((prev) =>
+                          prev.filter((item) => item.id !== img.id)
+                        )
+                      }
+                    >
+                      <X size={11} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="mobile-composer-row">
+              <textarea
+                ref={textareaRef}
+                rows={1}
+                className="mobile-composer-input"
+                placeholder={
+                  mode === "read_only"
+                    ? "Read-only session (active in CLI)"
+                    : isBusy
+                      ? "Steer bob while working…"
+                      : "Message bob…"
+                }
+                disabled={mode !== "live" || connection.state !== "connected"}
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey && !e.metaKey && !e.ctrlKey) {
+                    e.preventDefault();
+                    void handleSend();
+                  }
+                }}
+              />
+
+              {isBusy && !draft.trim() && pendingImages.length === 0 ? (
+                <button
+                  type="button"
+                  className="mobile-send-btn stop"
+                  onClick={handleStop}
+                  disabled={isStopping}
+                  title="Stop"
+                >
+                  <Square size={15} fill="currentColor" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="mobile-send-btn"
+                  onClick={handleSend}
+                  disabled={
+                    sending ||
+                    mode !== "live" ||
+                    connection.state !== "connected" ||
+                    (!draft.trim() && pendingImages.length === 0)
+                  }
+                  title={isBusy ? "Steer" : "Send"}
+                >
+                  {sending ? (
+                    <Loader2 size={16} className="spin" />
+                  ) : (
+                    <ArrowUp size={17} />
+                  )}
+                </button>
+              )}
+            </div>
+
+            <div className="mobile-composer-footer">
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/*"
+                multiple
+                style={{ display: "none" }}
+                onChange={(e) => {
+                  handlePickImages(e.target.files);
+                  e.target.value = "";
+                }}
+              />
+              <button
+                type="button"
+                className="mobile-pill-btn"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={mode !== "live"}
+                title="Attach image"
+              >
+                <ImagePlus size={13} />
+              </button>
+
+              {session && (
+                <>
+                  <select
+                    className={`mobile-pill-select ${
+                      policyValue === "yolo"
+                        ? "yolo"
+                        : policyValue === "plan"
+                          ? "plan"
+                          : ""
+                    }`}
+                    value={policyValue}
+                    disabled={mode !== "live"}
+                    onChange={(e) => handlePolicyChange(e.target.value)}
+                    aria-label="Permission policy"
+                  >
+                    <option value="normal">Ask</option>
+                    <option value="auto_accept">Auto-Accept</option>
+                    <option value="plan">Plan</option>
+                    <option value="yolo">YOLO</option>
+                  </select>
+
+                  <select
+                    className="mobile-pill-select"
+                    value={session.profile.model}
+                    disabled={mode !== "live"}
+                    onChange={(e) => handleModelChange(e.target.value)}
+                    aria-label="Model"
+                  >
+                    {models.length > 0 ? (
+                      models.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {displayModelLabel(m.id)}
+                        </option>
+                      ))
+                    ) : (
+                      <option value={session.profile.model}>
+                        {displayModelLabel(session.profile.model)}
+                      </option>
+                    )}
+                  </select>
+
+                  <select
+                    className="mobile-pill-select"
+                    value={session.profile.reasoning}
+                    disabled={mode !== "live"}
+                    onChange={(e) => handleReasoningChange(e.target.value)}
+                    aria-label="Thinking effort"
+                  >
+                    {REASONING_LEVELS.map((lvl) => (
+                      <option key={lvl} value={lvl}>
+                        ✦ {lvl}
+                      </option>
+                    ))}
+                  </select>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Agents sheet */}
+      {agentsOpen && view && (
+        <div
+          className="mobile-sheet-backdrop"
+          onClick={() => setAgentsOpen(false)}
+        >
+          <div className="mobile-sheet" onClick={(e) => e.stopPropagation()}>
+            <AgentsSidebar
+              threads={view.threads}
+              threadDetails={metadata?.threads ?? []}
+              rootThreadId={rootThreadId}
+              selectedThreadId={selectedThreadId}
+              mode={mode}
+              onSelect={handleSelectThread}
+              onStop={async (tid) => {
+                await remoteApi.stopThread(tid, sessionId);
+                await refreshView();
+              }}
+              onResume={async (tid) => {
+                await remoteApi.resumeThread(tid, sessionId);
+                await refreshView();
+              }}
+              onClose={() => setAgentsOpen(false)}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* Session actions menu sheet */}
+      {menuOpen && (
+        <div
+          className="mobile-sheet-backdrop"
+          onClick={() => setMenuOpen(false)}
+        >
+          <div className="mobile-sheet" onClick={(e) => e.stopPropagation()}>
+            <div className="mobile-sheet-head">
+              <span className="mobile-sheet-title">Session Actions</span>
+              <button
+                type="button"
+                className="mobile-icon-btn"
+                onClick={() => setMenuOpen(false)}
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <div className="mobile-sheet-body">
+              <button
+                type="button"
+                className="mobile-menu-item"
+                onClick={handleOpenGitDiff}
+              >
+                <GitBranch size={17} />
+                Git status & diff
+              </button>
+              {mode === "live" && (
+                <>
+                  <button
+                    type="button"
+                    className="mobile-menu-item"
+                    onClick={async () => {
+                      setMenuOpen(false);
+                      await remoteApi.resumeThread(selectedThreadId, sessionId);
+                      await refreshView();
+                    }}
+                  >
+                    <Play size={17} />
+                    Resume thread
+                  </button>
+                  <button
+                    type="button"
+                    className="mobile-menu-item"
+                    onClick={async () => {
+                      setMenuOpen(false);
+                      await remoteApi.compactThread(selectedThreadId, sessionId);
+                      await refreshView();
+                    }}
+                  >
+                    <Shrink size={17} />
+                    Compact context
+                  </button>
+                  <button
+                    type="button"
+                    className="mobile-menu-item"
+                    onClick={async () => {
+                      setMenuOpen(false);
+                      await remoteApi.unwindThread(selectedThreadId, sessionId);
+                      await refreshView();
+                    }}
+                  >
+                    <RotateCcw size={17} />
+                    Unwind last turn
+                  </button>
+                  <button
+                    type="button"
+                    className="mobile-menu-item"
+                    style={{ color: "var(--red-text)" }}
+                    onClick={async () => {
+                      setMenuOpen(false);
+                      await remoteApi.clearThread(selectedThreadId, sessionId);
+                      setEntries([]);
+                      await refreshView();
+                    }}
+                  >
+                    <Trash2 size={17} />
+                    Clear thread
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                className="mobile-menu-item"
+                onClick={() => {
+                  onToggleTheme();
+                  setMenuOpen(false);
+                }}
+              >
+                {theme === "dark" ? <Sun size={17} /> : <Moon size={17} />}
+                Switch to {theme === "dark" ? "light" : "dark"} theme
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Git status & diff sheet */}
+      {gitSheet && (
+        <div
+          className="mobile-sheet-backdrop"
+          onClick={() => setGitSheet(null)}
+        >
+          <div className="mobile-sheet" onClick={(e) => e.stopPropagation()}>
+            <div className="mobile-sheet-head">
+              <GitBranch size={16} />
+              <span className="mobile-sheet-title">
+                {gitSheet.status?.branch || "Git diff"}
+              </span>
+              <button
+                type="button"
+                className="mobile-icon-btn"
+                onClick={() => setGitSheet(null)}
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <div className="mobile-sheet-body">
+              {gitSheet.loading ? (
+                <div className="mobile-empty">
+                  <Loader2 size={20} className="spin" />
+                </div>
+              ) : (
+                <>
+                  {gitSheet.status && (
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                      {gitSheet.status.files.map((f) => (
+                        <span key={f.path} className="session-chip">
+                          {f.status} {f.path}
+                        </span>
+                      ))}
+                      {gitSheet.status.files.length === 0 && (
+                        <span style={{ color: "var(--text-3)", fontSize: 13 }}>
+                          Working tree is clean.
+                        </span>
+                      )}
+                    </div>
+                  )}
+                  {gitSheet.diff && (
+                    <pre className="mobile-inspector-pre">{gitSheet.diff}</pre>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Full output / image inspector sheet */}
+      {inspector && (
+        <div
+          className="mobile-sheet-backdrop"
+          onClick={() => setInspector(null)}
+        >
+          <div className="mobile-sheet" onClick={(e) => e.stopPropagation()}>
+            <div className="mobile-sheet-head">
+              <span className="mobile-sheet-title">{inspector.title}</span>
+              <button
+                type="button"
+                className="mobile-icon-btn"
+                onClick={() => setInspector(null)}
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <div className="mobile-sheet-body">
+              {inspector.imageUrl ? (
+                <img
+                  src={inspector.imageUrl}
+                  alt={inspector.title}
+                  style={{
+                    width: "100%",
+                    borderRadius: 10,
+                    objectFit: "contain",
+                  }}
+                />
+              ) : inspector.markdown && inspector.text ? (
+                <Markdown content={inspector.text} />
+              ) : (
+                <pre className="mobile-inspector-pre">
+                  {inspector.text ?? ""}
+                </pre>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

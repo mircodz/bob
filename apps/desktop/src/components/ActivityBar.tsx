@@ -8,6 +8,7 @@ import {
   Mic,
   Moon,
   Plus,
+  Smartphone,
   Sun,
   Terminal,
 } from "lucide-react";
@@ -23,6 +24,7 @@ interface ActivityBarProps {
   isLive: boolean;
   voiceListening: boolean;
   voiceSupported: boolean;
+  remoteRunning: boolean;
   theme: "light" | "dark";
   onClickSessions: () => void;
   onNewSession: () => void;
@@ -31,6 +33,7 @@ interface ActivityBarProps {
   onClickStats: () => void;
   onClickMemories: () => void;
   onOpenVoice: () => void;
+  onOpenRemote: () => void;
   onOpenDiagnose: () => void;
   onToggleTheme: () => void;
 }
@@ -46,6 +49,7 @@ export const ActivityBar: React.FC<ActivityBarProps> = ({
   isLive,
   voiceListening,
   voiceSupported,
+  remoteRunning,
   theme,
   onClickSessions,
   onNewSession,
@@ -54,6 +58,7 @@ export const ActivityBar: React.FC<ActivityBarProps> = ({
   onClickStats,
   onClickMemories,
   onOpenVoice,
+  onOpenRemote,
   onOpenDiagnose,
   onToggleTheme,
 }) => {
@@ -157,6 +162,21 @@ export const ActivityBar: React.FC<ActivityBarProps> = ({
             {voiceListening && <span className="activity-dot danger" />}
           </button>
         )}
+
+        <button
+          type="button"
+          className="activity-btn"
+          onClick={onOpenRemote}
+          title={
+            remoteRunning
+              ? "Remote Control & Phone Pairing (Online) · /pair"
+              : "Remote Control & Phone Pairing · /pair"
+          }
+          aria-label="Remote Control and Phone Pairing"
+        >
+          <Smartphone size={17} strokeWidth={1.75} />
+          {remoteRunning && <span className="activity-dot live" />}
+        </button>
 
         <button
           type="button"

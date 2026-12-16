@@ -14,7 +14,12 @@
     "strict": true,
     "noUnusedLocals": true,
     "noUnusedParameters": true,
-    "noFallthroughCasesInSwitch": true
+    "noFallthroughCasesInSwitch": true,
+    "paths": {
+      "@bob/ui": ["../../packages/ui/src/index.ts"],
+      "@bob/ui/*": ["../../packages/ui/src/*"],
+      "*": ["./node_modules/@types/*", "./node_modules/*"]
+    }
   },
-  "include": ["src"]
+  "include": ["src", "../../packages/ui/src"]
 }

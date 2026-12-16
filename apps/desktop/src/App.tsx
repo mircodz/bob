@@ -51,6 +51,7 @@ import { JobsModal } from "./components/JobsModal";
 import { MemoryView } from "./components/MemoryView";
 import { DiagnoseModal, InspectorModal, NewSessionModal } from "./components/Modals";
 import { PromptDeck, TodoShelf } from "./components/PromptDeck";
+import { RemoteModal } from "./components/RemoteModal";
 import { StatsView } from "./components/StatsView";
 import { TabBar, type OpenTab } from "./components/TabBar";
 import { TranscriptView } from "./components/TranscriptView";
@@ -313,6 +314,15 @@ export const App: React.FC = () => {
   const [voiceModalOpen, setVoiceModalOpen] = useState(false);
   const [voiceInstallProgress, setVoiceInstallProgress] =
     useState<VoiceInstallProgressDto | null>(null);
+  const [remoteModalOpen, setRemoteModalOpen] = useState(false);
+  const [remoteRunning, setRemoteRunning] = useState(false);
+
+  useEffect(() => {
+    api
+      .remoteStatus()
+      .then((s) => setRemoteRunning(s.running))
+      .catch(() => {});
+  }, []);
 
   // Composer inline popovers (/ commands, /cmd <args>, & @file completion)
   const [popoverDismissedFor, setPopoverDismissedFor] = useState<string | null>(null);
@@ -775,6 +785,26 @@ export const App: React.FC = () => {
     }, 90);
   }, [refreshActiveThread]);
 
+  const tabsHydratedRef = useRef(false);
+
+  // Persist open tabs and active tab across Desktop restarts
+  useEffect(() => {
+    if (!tabsHydratedRef.current) return;
+    try {
+      const payload = {
+        tabs: openTabs.slice(0, 20).map((t) => ({
+          sessionId: t.sessionId,
+          title: t.title,
+          workspace: t.workspace,
+        })),
+        activeTabId,
+      };
+      localStorage.setItem("bob-open-tabs-v1", JSON.stringify(payload));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [activeTabId, openTabs]);
+
   // Initial bootstrap
   useEffect(() => {
     let alive = true;
@@ -787,7 +817,51 @@ export const App: React.FC = () => {
         setActiveIds(new Set(boot.active_session_ids));
         setNextBefore(boot.sessions.next_before);
         setLoadingSessions(false);
-        if (boot.sessions.sessions.length > 0) {
+
+        const knownById = new Map(boot.sessions.sessions.map((s) => [s.id, s]));
+        let restoredTabs: OpenTab[] = [];
+        let restoredActive: string | null = null;
+        try {
+          const raw = localStorage.getItem("bob-open-tabs-v1");
+          if (raw) {
+            const parsed = JSON.parse(raw) as {
+              tabs?: Array<{ sessionId?: string; title?: string; workspace?: string }>;
+              activeTabId?: string | null;
+            };
+            const seen = new Set<string>();
+            for (const item of parsed.tabs ?? []) {
+              const sid = typeof item?.sessionId === "string" ? item.sessionId : "";
+              if (!sid || seen.has(sid)) continue;
+              seen.add(sid);
+              const meta = knownById.get(sid);
+              restoredTabs.push({
+                sessionId: sid,
+                title: meta?.title || item.title || "Untitled session",
+                workspace: meta?.workspace || item.workspace || "",
+                mode: "connecting",
+                status: "idle",
+                waitingCount: 0,
+                unread: false,
+              });
+            }
+            if (
+              typeof parsed.activeTabId === "string" &&
+              restoredTabs.some((t) => t.sessionId === parsed.activeTabId)
+            ) {
+              restoredActive = parsed.activeTabId;
+            }
+          }
+        } catch {
+          restoredTabs = [];
+          restoredActive = null;
+        }
+
+        tabsHydratedRef.current = true;
+        if (restoredTabs.length > 0) {
+          setOpenTabs(restoredTabs);
+          const targetId = restoredActive ?? restoredTabs[0].sessionId;
+          openSession(targetId);
+        } else if (boot.sessions.sessions.length > 0) {
           openSession(boot.sessions.sessions[0].id);
         }
       })
@@ -2118,6 +2192,17 @@ export const App: React.FC = () => {
         run: () => setVoiceModalOpen(true),
       },
       {
+        id: "remote",
+        slash: "/pair",
+        label: "Remote Control & Phone Pairing",
+        description: remoteRunning
+          ? "Remote P2P host is online · pair a phone or manage devices"
+          : "Pair your iPhone / Android over P2P and manage remote access",
+        category: "View",
+        keywords: ["phone", "iphone", "mobile", "remote", "qr", "pair", "daemon"],
+        run: () => setRemoteModalOpen(true),
+      },
+      {
         id: "close-tab",
         label: "Close Current Tab",
         description: "Close the active session tab and release its lease",
@@ -2999,6 +3084,9 @@ export const App: React.FC = () => {
         } else if (voiceModalOpen) {
           e.preventDefault();
           setVoiceModalOpen(false);
+        } else if (remoteModalOpen) {
+          e.preventDefault();
+          setRemoteModalOpen(false);
         } else if (inspector) {
           e.preventDefault();
           setInspector(null);
@@ -3077,6 +3165,7 @@ export const App: React.FC = () => {
     slashArgPopoverOpen,
     slashPopoverOpen,
     toggleSidebar,
+    remoteModalOpen,
     voiceModalOpen,
     voiceState,
   ]);
@@ -3143,6 +3232,7 @@ export const App: React.FC = () => {
           isLive={isLive}
           voiceListening={voiceState === "listening"}
           voiceSupported={voiceStatus?.supported !== false}
+          remoteRunning={remoteRunning}
           theme={theme}
           onClickSessions={() => {
             if (nav !== "sessions") {
@@ -3164,6 +3254,7 @@ export const App: React.FC = () => {
             setNav((prev) => (prev === "memories" ? "sessions" : "memories"))
           }
           onOpenVoice={() => setVoiceModalOpen(true)}
+          onOpenRemote={() => setRemoteModalOpen(true)}
           onOpenDiagnose={() => void handleOpenDiagnose()}
           onToggleTheme={toggleTheme}
         />
@@ -4522,6 +4613,13 @@ export const App: React.FC = () => {
           workspace={opened?.session.workspace ?? bootstrap?.default_workspace}
           onStatusChange={setVoiceStatus}
           onClose={() => setVoiceModalOpen(false)}
+        />
+      )}
+
+      {remoteModalOpen && (
+        <RemoteModal
+          onStatusChange={(s) => setRemoteRunning(s.running)}
+          onClose={() => setRemoteModalOpen(false)}
         />
       )}
 

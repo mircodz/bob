@@ -1,0 +1,16 @@
+[package]
+name = "bob-p2p"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+base64 = "0.22"
+bob-rpc = { path = "../rpc" }
+dirs = "5"
+iroh = "1"
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["full"] }

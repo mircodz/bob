@@ -418,6 +418,60 @@ async fn voice_install_model(
 }
 
 #[tauri::command]
+async fn remote_status(
+    state: State<'_, Arc<DesktopState>>,
+) -> CmdResult<bob::daemon::RemoteStatusInfo> {
+    state.remote_status().await.map_err(err)
+}
+
+#[tauri::command]
+async fn remote_start(
+    state: State<'_, Arc<DesktopState>>,
+) -> CmdResult<bob::daemon::RemoteStatusInfo> {
+    state.remote_start().await.map_err(err)
+}
+
+#[tauri::command]
+async fn remote_stop(
+    state: State<'_, Arc<DesktopState>>,
+) -> CmdResult<bob::daemon::RemoteStatusInfo> {
+    state.remote_stop().await.map_err(err)
+}
+
+#[tauri::command]
+async fn remote_start_pair(
+    app: AppHandle,
+    state: State<'_, Arc<DesktopState>>,
+    timeout_secs: Option<u64>,
+) -> CmdResult<bob::daemon::PairTicketInfo> {
+    state
+        .remote_start_pair(&app, timeout_secs)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn remote_cancel_pair(state: State<'_, Arc<DesktopState>>) -> CmdResult<()> {
+    state.remote_cancel_pair().await.map_err(err)
+}
+
+#[tauri::command]
+async fn remote_revoke_device(
+    state: State<'_, Arc<DesktopState>>,
+    endpoint_id: String,
+) -> CmdResult<bob::daemon::RemoteStatusInfo> {
+    state.remote_revoke_device(endpoint_id).await.map_err(err)
+}
+
+#[tauri::command]
+async fn remote_set_service(
+    state: State<'_, Arc<DesktopState>>,
+    enabled: bool,
+) -> CmdResult<bob::daemon::RemoteStatusInfo> {
+    state.remote_set_service(enabled).await.map_err(err)
+}
+
+#[tauri::command]
 async fn send_notification(
     window: WebviewWindow,
     title: String,
@@ -803,6 +857,13 @@ fn main() {
             voice_cancel,
             voice_set_model,
             voice_install_model,
+            remote_status,
+            remote_start,
+            remote_stop,
+            remote_start_pair,
+            remote_cancel_pair,
+            remote_revoke_device,
+            remote_set_service,
             send_notification,
             sync_window_theme,
             window_minimize,

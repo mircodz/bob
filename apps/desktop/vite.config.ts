@@ -1,12 +1,43 @@
-import { defineConfig } from "vite";
+import path from "node:path";
+import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 
+const sharedUiRoot = path.resolve(__dirname, "../../packages/ui");
+const appEntry = path.resolve(__dirname, "src/main.tsx");
+
+function resolveSharedUiDeps(): Plugin {
+  return {
+    name: "resolve-shared-ui-deps",
+    async resolveId(source, importer, options) {
+      if (
+        importer &&
+        importer.startsWith(sharedUiRoot) &&
+        !source.startsWith(".") &&
+        !source.startsWith("/") &&
+        !source.startsWith("@bob/ui")
+      ) {
+        return this.resolve(source, appEntry, { ...options, skipSelf: true });
+      }
+      return null;
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react()],
+  plugins: [resolveSharedUiDeps(), react()],
   clearScreen: false,
+  resolve: {
+    dedupe: ["react", "react-dom"],
+    alias: {
+      "@bob/ui": path.resolve(__dirname, "../../packages/ui/src"),
+    },
+  },
   server: {
     port: 1420,
     strictPort: true,
+    fs: {
+      allow: [path.resolve(__dirname, "../..")],
+    },
     watch: {
       ignored: ["**/src-tauri/**"],
     },
