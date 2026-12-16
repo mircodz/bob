@@ -239,7 +239,13 @@ fn successful_file_edits_show_the_diff_without_a_status_line() {
         exit_code: None,
     });
     let (call, output) = entries("edit_file", json!({"path":"source.rs"}), &failed);
-    assert!(text(&render(&call, &output, false)).contains("Edit failed"));
+    let collapsed = render(&call, &output, false);
+    assert_eq!(collapsed[0].line.spans[0].style.fg, Some(Palette::ERROR()));
+    assert!(!text(&collapsed).contains("failed"));
+    assert!(!text(&collapsed).contains("Edit failed"));
+    assert!(!text(&collapsed).contains("old_string was not found"));
+    assert!(text(&render(&call, &output, true)).contains("Edit failed"));
+    assert!(text(&render(&call, &output, true)).contains("old_string was not found"));
 }
 
 #[test]
@@ -321,8 +327,10 @@ fn collapsed_exploration_keeps_errors_visible_and_hides_agent_warnings() {
         failed.is_error = true;
         let (call, output) = entries(name, json!({"path":"target"}), &failed);
         let rows = render(&call, &output, false);
-        assert!(text(&rows).contains("permission denied for target"));
         assert_eq!(rows[0].line.spans[0].style.fg, Some(Palette::ERROR()));
+        assert!(!text(&rows).contains("failed"));
+        assert!(!text(&rows).contains("permission denied for target"));
+        assert!(text(&render(&call, &output, true)).contains("permission denied for target"));
 
         let mut incomplete = outcome("{\"truncated\":true,\"entries\":[]}");
         incomplete.presentation = Some(ToolResultPresentation {
@@ -488,7 +496,15 @@ fn inline_tool_failures_strip_internal_rust_error_prefixes() {
     );
     failed.is_error = true;
     let (call, output) = entries("read_file", json!({"path":"missing.rs"}), &failed);
-    let shown = text(&render(&call, &output, false));
+    let collapsed = render(&call, &output, false);
+    assert_eq!(collapsed[0].line.spans[0].style.fg, Some(Palette::ERROR()));
+    let collapsed_text = text(&collapsed);
+    assert!(
+        !collapsed_text.contains("No such file or directory"),
+        "{collapsed_text}"
+    );
+    assert!(!collapsed_text.contains("failed"), "{collapsed_text}");
+    let shown = text(&render(&call, &output, true));
     assert!(shown.contains("No such file or directory"), "{shown}");
     assert!(!shown.contains("Preparation failed"), "{shown}");
     assert!(!shown.contains("open anchored component"), "{shown}");

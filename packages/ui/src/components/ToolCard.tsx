@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { ChevronDown, ChevronRight, Maximize2 } from "lucide-react";
+import { ArrowUpRight, ChevronDown, ChevronRight, Maximize2 } from "lucide-react";
 import { useBobTransport } from "../transport";
-import type { Entry, OperationState } from "../types/bob";
+import type { Entry, OperationState, ThreadSummary } from "../types/bob";
 import {
   cleanErrorText,
   extractFileEditDelta,
@@ -20,6 +20,8 @@ interface ToolCardProps {
   forceExpanded?: boolean;
   onExpandedChange?: (expanded: boolean) => void;
   onInspect?: (title: string, text: string, markdown?: boolean) => void;
+  navigateThread?: ThreadSummary | null;
+  onNavigateThread?: (threadId: string) => void;
 }
 
 const FILE_DIFF_TOOLS = new Set(["edit_file", "multi_edit", "write_file", "create_file"]);
@@ -133,6 +135,8 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
     forceExpanded = false,
     onExpandedChange,
     onInspect,
+    navigateThread = null,
+    onNavigateThread,
   }) => {
     const transport = useBobTransport();
     const tool = entry.tool;
@@ -221,7 +225,31 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
 
     const renderAsMarkdown = isMarkdownTool(tool.name);
 
+    const canNavigateToAgent = Boolean(
+      (tool.name === "spawn_agent" || tool.name === "launch_agent") &&
+        navigateThread &&
+        onNavigateThread
+    );
+
+    const agentBulletClass = navigateThread
+      ? navigateThread.needs_approval ||
+        navigateThread.state === "held" ||
+        navigateThread.state === "interrupted"
+        ? "approval"
+        : navigateThread.state === "active" || navigateThread.state === "stopping"
+          ? "running"
+          : navigateThread.state === "failed"
+            ? "failed"
+            : navigateThread.state === "completed" || navigateThread.state === "cancelled"
+              ? "done"
+              : "neutral"
+      : bClass;
+
     const toggleExpand = () => {
+      if (canNavigateToAgent && navigateThread && onNavigateThread) {
+        onNavigateThread(navigateThread.id);
+        return;
+      }
       if (!hasExpandable) return;
       const next = !expanded;
       setExpanded(next);
@@ -258,12 +286,16 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
       <div className={`tool-row ${nested ? "nested" : ""} ${isError ? "error" : ""}`}>
         <button
           type="button"
-          className="tool-head"
+          className={`tool-head ${canNavigateToAgent ? "agent-nav-head" : ""}`}
           onClick={toggleExpand}
-          title="Click to expand or collapse"
+          title={
+            canNavigateToAgent && navigateThread
+              ? `Open agent "${navigateThread.name}"`
+              : "Click to expand or collapse"
+          }
         >
           <div className="tool-head-left">
-            <span className={`tool-bullet ${bClass}`} />
+            <span className={`tool-bullet ${canNavigateToAgent ? agentBulletClass : bClass}`} />
             <span className="tool-verb">{display.verb}</span>
             {display.target && <span className="tool-target">{display.target}</span>}
             {isError && summaryText && !expanded && (
@@ -271,6 +303,12 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
             )}
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+            {canNavigateToAgent && (
+              <span className="agent-jump-pill">
+                Open
+                <ArrowUpRight size={12} />
+              </span>
+            )}
             {fileDelta && (fileDelta.added > 0 || fileDelta.removed > 0) && (
               <span className="tool-diff-counts mono">
                 {fileDelta.added > 0 && (
@@ -286,7 +324,7 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
                 {exitBadge}
               </span>
             )}
-            {expanded && onInspect && (
+            {!canNavigateToAgent && expanded && onInspect && (
               <span
                 role="button"
                 tabIndex={0}
@@ -301,7 +339,8 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
                 <Maximize2 size={12} />
               </span>
             )}
-            {hasExpandable &&
+            {!canNavigateToAgent &&
+              hasExpandable &&
               (expanded ? (
                 <ChevronDown size={13} color="var(--text-3)" />
               ) : (

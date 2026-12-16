@@ -718,16 +718,13 @@ fn schemas_require_recipient_and_text_and_execution_rejects_conflicting_aliases(
         json!({}),
         json!({"to":"agent"}),
         json!({"message":"hello"}),
-        json!({"to":1,"text":"hello"}),
+        json!({"to":1,"message":"hello"}),
     ] {
         assert!(schema.validate(&invalid).is_err());
     }
-    for valid in [
-        json!({"to":"agent","message":"hello"}),
-        json!({"thread_id":"agent","text":"hello"}),
-    ] {
-        schema.validate(&valid).unwrap();
-    }
+    schema
+        .validate(&json!({"to":"agent","message":"hello"}))
+        .unwrap();
     let (_dir, mut store, receipt, _) = fixture();
     let source = receipt.thread;
     let source_run = run(&store.db, &source, "active");

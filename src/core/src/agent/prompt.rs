@@ -115,6 +115,10 @@ fn normalize_volatile_environment(instructions: &str) -> String {
         if in_git_status {
             if line.starts_with("# Project material trust boundary")
                 || line.starts_with("# Worker model")
+                || line.starts_with("# Durable coordination")
+                || line.starts_with("# Current child role override")
+                || line.starts_with("# Learned memory")
+                || line.starts_with("# Session identity")
             {
                 in_git_status = false;
             } else {
@@ -143,8 +147,6 @@ pub fn build_system_prompt(
 ) -> String {
     let mut out = String::new();
     out.push_str(user_override.unwrap_or(BASE_PROMPT));
-    out.push_str("\n\n");
-    out.push_str(&environment_block(cwd, shell));
     if let Some(project) = project_context(cwd) {
         out.push_str("\n\n");
         out.push_str(&project);
@@ -152,6 +154,8 @@ pub fn build_system_prompt(
         out.push_str("\n\n");
         out.push_str(project_material_trust_block());
     }
+    out.push_str("\n\n");
+    out.push_str(&environment_block(cwd, shell));
     out
 }
 
@@ -184,7 +188,7 @@ fn environment_block(cwd: &Path, shell: &CommandShell) -> String {
     if let Some(branch) = git_branch {
         s.push_str(&format!("\n- Git branch: {branch}"));
     }
-    s.push_str("\n- The user is running you in a terminal UI; output is rendered as Markdown.");
+    s.push_str("\n- Output is rendered as Markdown.");
     if let Some(status) = git_status {
         s.push_str("\n\n");
         s.push_str(&status);

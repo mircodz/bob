@@ -145,7 +145,7 @@ pub(super) fn display(name: &str, input: &Value) -> (String, String) {
         "edit_file" | "multi_edit" => ("Edit", arg(input, "path")),
         "project_instructions" => ("Instructions", arg(input, "path")),
         "lsp" => {
-            let target = match arg(input, "filePath") {
+            let target = match aliased_arg(input, "filePath", "path") {
                 "" => arg(input, "query"),
                 path => path,
             };
@@ -155,8 +155,8 @@ pub(super) fn display(name: &str, input: &Value) -> (String, String) {
                 format!("{operation} {target}").trim().to_owned(),
             );
         }
-        "rename_symbol" => ("Rename symbol", arg(input, "filePath")),
-        "code_action" => ("Code action", arg(input, "filePath")),
+        "rename_symbol" => ("Rename symbol", aliased_arg(input, "filePath", "path")),
+        "code_action" => ("Code action", aliased_arg(input, "filePath", "path")),
         "list_dir" => ("List", arg(input, "path")),
         "glob" => ("Glob", arg(input, "pattern")),
         "grep" => ("Grep", arg(input, "pattern")),
@@ -1009,11 +1009,6 @@ pub(super) fn tool_with_input_state(
             format!("    exit {code}"),
             Style::default().fg(Palette::ERROR()),
         ));
-    } else if failed {
-        status.push(Line::styled(
-            "    failed",
-            Style::default().fg(Palette::ERROR()),
-        ));
     }
     let state = match tool.state {
         OperationState::Unknown => Some("unknown outcome"),
@@ -1081,20 +1076,22 @@ pub(super) fn tool_with_input_state(
             }
         }
     } else if let Some(work) = work {
-        truncated = push_wrapped(
-            rows,
-            entry,
-            work.lines,
-            "    ",
-            body_width,
-            if expanded && recall {
-                archive_recall::EXPANDED_ROWS
-            } else if expanded {
-                EXPANDED_MAX
-            } else {
-                PREVIEW
-            },
-        ) || (!recall && result.is_some_and(|result| result.is_preview));
+        if expanded || !failed || work.structured {
+            truncated = push_wrapped(
+                rows,
+                entry,
+                work.lines,
+                "    ",
+                body_width,
+                if expanded && recall {
+                    archive_recall::EXPANDED_ROWS
+                } else if expanded {
+                    EXPANDED_MAX
+                } else {
+                    PREVIEW
+                },
+            ) || (!recall && result.is_some_and(|result| result.is_preview));
+        }
     } else if communication {
         let mut fields: Vec<(&str, String)> = Vec::new();
         match tool.name.as_str() {
@@ -1125,7 +1122,7 @@ pub(super) fn tool_with_input_state(
             }
             "send_message" => {
                 fields.push(("", aliased_arg(input, "message", "text").into()));
-                if expanded || failed {
+                if expanded {
                     if let Some(output) = output {
                         fields.push((
                             if failed { "Error" } else { "Result" },
@@ -1139,7 +1136,7 @@ pub(super) fn tool_with_input_state(
                 }
             }
             _ => {
-                if expanded || failed || arg(input, "action") == "list" {
+                if expanded || (!failed && arg(input, "action") == "list") {
                     if let Some(output) = output {
                         let text = compact_result(output);
                         fields.push((
@@ -1191,13 +1188,14 @@ pub(super) fn tool_with_input_state(
             truncated |= clipped && expanded;
         }
     } else if !expanded
-        && !failed
-        && matches!(tool.state, OperationState::Done | OperationState::Resolved)
-        && matches!(
-            tool.name.as_str(),
-            "read_file" | "grep" | "glob" | "list_dir"
-        )
-        && (output.is_some() || (tool.name == "read_file" && presentation.is_some()))
+        && ((failed && !shell)
+            || (!failed
+                && matches!(tool.state, OperationState::Done | OperationState::Resolved)
+                && matches!(
+                    tool.name.as_str(),
+                    "read_file" | "grep" | "glob" | "list_dir"
+                )
+                && (output.is_some() || (tool.name == "read_file" && presentation.is_some()))))
     {
     } else {
         if let Some(summary) = presentation

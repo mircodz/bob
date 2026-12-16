@@ -369,8 +369,10 @@ fn history_pages_stay_compact_inspectable_and_source_preserving() {
     failed.kind = EntryKind::ToolError;
     failed.tool.as_mut().unwrap().state = OperationState::Failed;
     let rendered = rows(&failed, false, 100);
-    assert!(screen(&rendered).contains("cannot read another session"));
+    assert!(!screen(&rendered).contains("cannot read another session"));
+    assert!(!screen(&rendered).contains("failed"));
     assert!(has_color(&rendered[..1], "•", Palette::ERROR()));
+    assert!(screen(&rows(&failed, true, 100)).contains("cannot read another session"));
 }
 
 #[test]
@@ -400,9 +402,10 @@ fn spawn_remains_static_and_stop_wait_and_errors_remain_readable() {
     failure.kind = EntryKind::ToolError;
     failure.tool.as_mut().unwrap().state = OperationState::Failed;
     let rendered = rows(&failure, false, 100);
-    assert!(screen(&rendered).contains("unknown subagent_type invalid"));
+    assert!(!screen(&rendered).contains("unknown subagent_type invalid"));
     assert!(!screen(&rendered).contains("Started agent:"));
     assert!(has_color(&rendered[..1], "•", Palette::ERROR()));
+    assert!(screen(&rows(&failure, true, 100)).contains("unknown subagent_type invalid"));
 }
 
 #[test]

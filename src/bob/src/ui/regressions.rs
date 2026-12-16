@@ -717,12 +717,20 @@ fn root_coordination_is_hidden_and_children_keep_failure_content() {
     let root = screen(&render(&mut app, 100, 20));
     assert!(!root.contains("delivery failed"));
     let rows = render::transcript(app.pane().unwrap(), false, 100);
-    assert!(rows
+    assert!(!rows
         .iter()
         .any(|row| row.line.to_string().contains("delivery failed")));
     assert!(rows
         .iter()
         .any(|row| row.line.to_string().contains("inspectable child message")));
+    app.pane_mut()
+        .unwrap()
+        .expanded
+        .insert(OperationId("send".into()));
+    let expanded_rows = render::transcript(app.pane().unwrap(), false, 100);
+    assert!(expanded_rows
+        .iter()
+        .any(|row| row.line.to_string().contains("delivery failed")));
     let rows = render::transcript(app.pane().unwrap(), true, 100);
     assert!(!rows
         .iter()

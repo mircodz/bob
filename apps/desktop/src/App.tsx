@@ -1385,6 +1385,20 @@ export const App: React.FC = () => {
     [handleSelectThread, openSession]
   );
 
+  const activeSessionIdForJump = opened?.session.id ?? null;
+  const handleJumpToActiveSequence = useCallback(
+    (seq: number, align?: "center" | "start") => {
+      if (!activeSessionIdForJump || !selectedThreadId) return;
+      void handleJumpToSequenceInThread(
+        activeSessionIdForJump,
+        selectedThreadId,
+        seq,
+        align
+      );
+    },
+    [activeSessionIdForJump, handleJumpToSequenceInThread, selectedThreadId]
+  );
+
   const entrySequence = view?.entry_sequence ?? 0;
   useEffect(() => {
     if (!selectedThreadId) {
@@ -3724,6 +3738,8 @@ export const App: React.FC = () => {
                   entries={combinedEntries}
                   isRootThread={isRootThread}
                   threadId={selectedThreadId}
+                  threads={view.threads}
+                  onSelectThread={handleSelectThread}
                   liveAttempt={liveAttempt}
                   isBusy={isThreadBusy}
                   isStopping={isThreadStopping}
@@ -3741,14 +3757,7 @@ export const App: React.FC = () => {
                   findOpen={findOpen}
                   findFocusToken={findFocusToken}
                   onCloseFind={handleCloseFind}
-                  onJumpToSequence={(seq, align) =>
-                    void handleJumpToSequenceInThread(
-                      opened.session.id,
-                      selectedThreadId,
-                      seq,
-                      align
-                    )
-                  }
+                  onJumpToSequence={handleJumpToActiveSequence}
                   onInspect={handleInspect}
                   onInspectImage={handleInspectImage}
                 />

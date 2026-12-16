@@ -66,7 +66,7 @@ impl LspService {
         [
             ("lsp", EffectClass::Read,
              "Query configured language servers: diagnostics, definition, references, hover, implementation, document_symbols, workspace_symbols. Diagnostics explicitly wait for a fresh publication, never silently report cached results as clean. Positions use 1-based Unicode scalar columns. Prefer this over grep for symbol definitions and references.",
-             json!({"operation":{"type":"string","enum":["diagnostics","definition","references","hover","implementation","document_symbols","workspace_symbols"]},"filePath":file,"line":position,"character":position,"query":{"type":"string"},"severity":{"type":"string","enum":["error","warning","all"]}}), vec!["operation"]),
+             json!({"operation":{"type":"string","enum":["diagnostics","definition","references","hover","implementation","document_symbols","workspace_symbols"]},"filePath":file,"path":file,"line":position,"character":position,"query":{"type":"string"},"severity":{"type":"string","enum":["error","warning","all"]}}), vec!["operation"]),
             ("rename_symbol", EffectClass::Write,
              "Rename a symbol across the workspace via a configured language server. Give any occurrence using 1-based line and column, plus newName. Prepares exact validated file changes for approval; rejects stale snapshots, unsupported resource operations, and external targets. Returns changed-file diffs.",
              json!({"filePath":file,"line":position,"character":position,"newName":{"type":"string","minLength":1}}), vec!["filePath","line","character","newName"]),
@@ -249,7 +249,7 @@ impl LspService {
         cancel: &watch::Receiver<bool>,
     ) -> Result<(LspClient, PathBuf, String, bob_core::lsp::SyncStamp)> {
         let workspace = self.workspace.clone();
-        let requested = required_string(input, "filePath")?.to_owned();
+        let requested = required_file_path(input)?.to_owned();
         let (path, text) = blocking(cancel, move |_| {
             let path = workspace_file(&workspace, &requested)?;
             let text = read_snapshot(&path)?.0;
@@ -675,20 +675,33 @@ fn coordinate(input: &Value, key: &str) -> Result<usize> {
         .with_context(|| format!("{key} must be a positive 1-based integer"))
 }
 
+fn required_file_path(input: &Value) -> Result<&str> {
+    let primary = input.get("filePath").and_then(Value::as_str);
+    let alias = input.get("path").and_then(Value::as_str);
+    match (primary, alias) {
+        (Some(a), Some(b)) if a != b => bail!("conflicting filePath and path arguments"),
+        (Some(a), _) if !a.trim().is_empty() => Ok(a),
+        (_, Some(b)) if !b.trim().is_empty() => Ok(b),
+        _ => bail!("filePath is required"),
+    }
+}
+
 fn validate_input(name: &str, input: &Value) -> Result<()> {
     let object = input.as_object().context("LSP input must be an object")?;
     let allowed: &[&str] = match name {
         "lsp" => &[
             "operation",
             "filePath",
+            "path",
             "line",
             "character",
             "query",
             "severity",
         ],
-        "rename_symbol" => &["filePath", "line", "character", "newName"],
+        "rename_symbol" => &["filePath", "path", "line", "character", "newName"],
         "code_action" => &[
             "filePath",
+            "path",
             "line",
             "character",
             "endLine",
@@ -700,10 +713,16 @@ fn validate_input(name: &str, input: &Value) -> Result<()> {
     for key in object.keys() {
         ensure!(allowed.contains(&key.as_str()), "unknown LSP field {key}");
     }
-    for key in ["filePath", "query", "severity", "apply", "newName"] {
+    for key in ["filePath", "path", "query", "severity", "apply", "newName"] {
         if let Some(value) = input.get(key) {
             ensure!(value.is_string(), "{key} must be a string");
         }
+    }
+    if let (Some(a), Some(b)) = (
+        input.get("filePath").and_then(Value::as_str),
+        input.get("path").and_then(Value::as_str),
+    ) {
+        ensure!(a == b, "conflicting filePath and path arguments");
     }
     for key in ["line", "character", "endLine", "endCharacter"] {
         if input.get(key).is_some() {
@@ -737,7 +756,7 @@ fn validate_input(name: &str, input: &Value) -> Result<()> {
         "unknown LSP operation {operation}"
     );
     if operation != "workspace_symbols" {
-        required_string(input, "filePath")?;
+        required_file_path(input)?;
     }
     if matches!(
         operation,
@@ -1227,7 +1246,17 @@ mod tests {
                 &json!({"operation":operation,"filePath":"a.rs","line":1,"character":1}),
             )
             .unwrap();
+            validate_input(
+                "lsp",
+                &json!({"operation":operation,"path":"a.rs","line":1,"character":1}),
+            )
+            .unwrap();
         }
+        assert!(validate_input(
+            "lsp",
+            &json!({"operation":"hover","filePath":"a.rs","path":"b.rs","line":1,"character":1})
+        )
+        .is_err());
         assert_eq!(
             descriptors[0].spec.input_schema["properties"]["operation"]["enum"]
                 .as_array()

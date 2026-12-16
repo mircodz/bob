@@ -684,17 +684,29 @@ async fn kernel_submission_approval_and_failed_or_unknown_output_render_end_to_e
             result: Ok(view),
         });
         let (buffer, text) = render(&mut app);
-        assert!(text.contains("retained failure body"), "{text}");
-        assert!(text.contains(if interrupted {
-            "unknown outcome"
+        let header_row = text
+            .lines()
+            .position(|line| line.contains("Write src/main.rs"))
+            .unwrap() as u16;
+        assert_eq!(buffer[(4, header_row)].fg, Palette::ERROR());
+        if interrupted {
+            assert!(text.contains("unknown outcome"), "{text}");
         } else {
-            "failed"
-        }));
-        let row = text
+            assert!(!text.contains("\n        failed"), "{text}");
+        }
+        assert!(!text.contains("retained failure body"), "{text}");
+        app.pane_mut().unwrap().expanded.insert(operation.clone());
+        let (expanded_buffer, expanded_text) = render(&mut app);
+        assert!(
+            expanded_text.contains("retained failure body"),
+            "{expanded_text}"
+        );
+        let row = expanded_text
             .lines()
             .position(|line| line.contains("retained failure body"))
             .unwrap() as u16;
-        assert_eq!(buffer[(8, row)].fg, Palette::ERROR());
+        assert_eq!(expanded_buffer[(8, row)].fg, Palette::ERROR());
+        app.pane_mut().unwrap().expanded.remove(&operation);
         assert_eq!(app.draft_mut().text, "unsent separate draft");
         assert_eq!(executor.executions.load(Ordering::SeqCst), 1);
         app.inspect(sequence, 0, &mut jobs);

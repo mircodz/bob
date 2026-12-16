@@ -39,9 +39,9 @@ import type {
   View,
 } from "@bob/ui/types/bob";
 import {
+  compactModelLabel,
   extractTodosFromEntries,
   modelProvider,
-  shortModelName,
   workspaceName,
 } from "@bob/ui/utils/format";
 import { remoteApi, type ConnectionStateEvent } from "../api/remote";
@@ -63,6 +63,8 @@ interface PendingImage extends ImageAttachmentInput {
 
 const REASONING_LEVELS: ReasoningEffort[] = ["off", "low", "medium", "high", "max"];
 const PAGE_LIMIT = 80;
+const MAX_PENDING_IMAGES = 8;
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 
 function mergeEntries(existing: Entry[], incoming: Entry[]): Entry[] {
   if (incoming.length === 0) return existing;
@@ -132,9 +134,13 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   const openedSessionRef = useRef<string | null>(
     initialOpened?.session.id ?? null
   );
+  const initialOpenedConsumedRef = useRef(
+    Boolean(initialOpened && initialOpened.session.id === sessionId)
+  );
   const lastSeqRef = useRef<number>(initialOpened?.view.sequence ?? 0);
   const refreshingRef = useRef(false);
   const refreshPendingRef = useRef(false);
+  const refreshTimerRef = useRef<number | null>(null);
 
   const refreshView = useCallback(
     async (threadId?: string) => {
@@ -172,10 +178,28 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     [sessionId]
   );
 
+  const scheduleRefresh = useCallback(() => {
+    if (refreshTimerRef.current !== null) return;
+    refreshTimerRef.current = window.setTimeout(() => {
+      refreshTimerRef.current = null;
+      void refreshView();
+    }, 80);
+  }, [refreshView]);
+
+  useEffect(() => {
+    return () => {
+      if (refreshTimerRef.current !== null) {
+        window.clearTimeout(refreshTimerRef.current);
+        refreshTimerRef.current = null;
+      }
+    };
+  }, []);
+
   // Reset opened guard when P2P disconnects so reconnecting cleanly re-opens once
   useEffect(() => {
     if (connection.state === "disconnected") {
       openedSessionRef.current = null;
+      initialOpenedConsumedRef.current = true;
     }
   }, [connection.state]);
 
@@ -183,7 +207,12 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   useEffect(() => {
     if (connection.state !== "connected") return;
     if (openedSessionRef.current === sessionId) return;
-    if (initialOpened && initialOpened.session.id === sessionId) {
+    if (
+      !initialOpenedConsumedRef.current &&
+      initialOpened &&
+      initialOpened.session.id === sessionId
+    ) {
+      initialOpenedConsumedRef.current = true;
       openedSessionRef.current = sessionId;
       lastSeqRef.current = initialOpened.view.sequence;
       return;
@@ -237,7 +266,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         setLiveSnapshot(snap);
         if (snap.sequence > lastSeqRef.current) {
           lastSeqRef.current = snap.sequence;
-          void refreshView();
+          scheduleRefresh();
         }
       })
       .then((fn) => {
@@ -253,7 +282,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         if (disposed || tick.session_id !== sessionId) return;
         if (tick.sequence > lastSeqRef.current) {
           lastSeqRef.current = tick.sequence;
-          void refreshView();
+          scheduleRefresh();
         }
       })
       .then((fn) => {
@@ -269,7 +298,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
       unlistenLive?.();
       unlistenTick?.();
     };
-  }, [sessionId, refreshView]);
+  }, [sessionId, scheduleRefresh]);
 
   // Auto-size mobile composer textarea
   useEffect(() => {
@@ -279,30 +308,33 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
   }, [draft]);
 
-  const handleSelectThread = async (threadId: string) => {
-    setSelectedThreadId(threadId);
-    setAgentsOpen(false);
-    setLoading(true);
-    try {
-      const [v, meta] = await Promise.all([
-        remoteApi.getView(threadId, null, PAGE_LIMIT, sessionId),
-        remoteApi.getMetadata(threadId, sessionId).catch(() => null),
-      ]);
-      setView(v);
-      setEntries(v.entries);
-      setHasMoreBefore(v.entries.length >= PAGE_LIMIT);
-      if (meta) {
-        setMetadata(meta);
-        setSession(meta.session);
+  const handleSelectThread = useCallback(
+    async (threadId: string) => {
+      setSelectedThreadId(threadId);
+      setAgentsOpen(false);
+      setLoading(true);
+      try {
+        const [v, meta] = await Promise.all([
+          remoteApi.getView(threadId, null, PAGE_LIMIT, sessionId),
+          remoteApi.getMetadata(threadId, sessionId).catch(() => null),
+        ]);
+        setView(v);
+        setEntries(v.entries);
+        setHasMoreBefore(v.entries.length >= PAGE_LIMIT);
+        if (meta) {
+          setMetadata(meta);
+          setSession(meta.session);
+        }
+      } catch (err) {
+        setError(String(err));
+      } finally {
+        setLoading(false);
       }
-    } catch (err) {
-      setError(String(err));
-    } finally {
-      setLoading(false);
-    }
-  };
+    },
+    [sessionId]
+  );
 
-  const handleLoadMore = async () => {
+  const handleLoadMore = useCallback(async () => {
     if (loadingMore || !hasMoreBefore || entries.length === 0 || !selectedThreadId) {
       return;
     }
@@ -324,7 +356,21 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     } finally {
       setLoadingMore(false);
     }
-  };
+  }, [entries, hasMoreBefore, loadingMore, selectedThreadId, sessionId]);
+
+  const handleInspect = useCallback(
+    (title: string, text: string, markdown?: boolean) => {
+      setInspector({ title, text, markdown });
+    },
+    []
+  );
+
+  const handleInspectImage = useCallback(
+    (title: string, imageUrl: string, meta?: string) => {
+      setInspector({ title, imageUrl, meta });
+    },
+    []
+  );
 
   const rootThreadId = session?.thread ?? selectedThreadId;
   const isRootThread = selectedThreadId === rootThreadId;
@@ -388,7 +434,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   }, [models]);
 
   const displayModelLabel = (id: string) =>
-    singleProvider ? shortModelName(id) : id;
+    compactModelLabel(id, !singleProvider);
 
   const handleSend = async () => {
     const text = draft.trim();
@@ -432,24 +478,37 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
 
   const handlePickImages = (files: FileList | null) => {
     if (!files) return;
+    let remaining = Math.max(0, MAX_PENDING_IMAGES - pendingImages.length);
     for (const file of Array.from(files)) {
       if (!file.type.startsWith("image/")) continue;
+      if (remaining <= 0) {
+        setError(`At most ${MAX_PENDING_IMAGES} images can be attached per message.`);
+        break;
+      }
+      if (file.size > MAX_IMAGE_BYTES) {
+        setError(`"${file.name}" exceeds the 10 MB image limit.`);
+        continue;
+      }
+      remaining -= 1;
       const reader = new FileReader();
       reader.onload = () => {
         const result = String(reader.result || "");
         const comma = result.indexOf(",");
         if (comma < 0) return;
         const b64 = result.slice(comma + 1);
-        setPendingImages((prev) => [
-          ...prev,
-          {
-            id: `${Date.now()}-${Math.random()}`,
-            media_type: file.type,
-            filename: file.name,
-            data_base64: b64,
-            previewUrl: result,
-          },
-        ]);
+        setPendingImages((prev) => {
+          if (prev.length >= MAX_PENDING_IMAGES) return prev;
+          return [
+            ...prev,
+            {
+              id: `${Date.now()}-${Math.random()}`,
+              media_type: file.type,
+              filename: file.name,
+              data_base64: b64,
+              previewUrl: result,
+            },
+          ];
+        });
       };
       reader.readAsDataURL(file);
     }
@@ -638,6 +697,8 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
               entries={entries}
               isRootThread={isRootThread}
               threadId={selectedThreadId}
+              threads={view?.threads}
+              onSelectThread={handleSelectThread}
               liveAttempt={activeAttempt}
               isBusy={isBusy}
               isStopping={isStopping}
@@ -645,12 +706,9 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
               loadingMore={loadingMore}
               onLoadMore={handleLoadMore}
               showTimeline={false}
-              onInspect={(title, text, markdown) =>
-                setInspector({ title, text, markdown })
-              }
-              onInspectImage={(title, imageUrl, meta) =>
-                setInspector({ title, imageUrl, meta })
-              }
+              overscanPx={800}
+              onInspect={handleInspect}
+              onInspectImage={handleInspectImage}
             />
           )}
         </div>

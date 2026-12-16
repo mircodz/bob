@@ -8,6 +8,7 @@ import React, {
 } from "react";
 import {
   ArrowDown,
+  ArrowUpRight,
   ChevronDown,
   ChevronRight,
   ChevronUp,
@@ -15,6 +16,7 @@ import {
   Image as ImageIcon,
   Loader2,
   Maximize2,
+  MessageSquare,
   Search,
   Sparkles,
   X,
@@ -25,6 +27,7 @@ import type {
   ContentSearchMatch,
   Entry,
   LiveAttemptDto,
+  ThreadSummary,
   ThreadTurn,
 } from "../types/bob";
 import {
@@ -35,6 +38,7 @@ import {
   isEntryVisible,
   isFullContrastNotice,
   parseChildReportAlert,
+  resolveAgentThread,
   summarizeToolGroup,
   summarizeTurnChanges,
   type ChildReportAlert,
@@ -58,6 +62,51 @@ function cacheAttachmentUrl(id: string, url: string) {
   }
 }
 
+// Bounded in-memory cache for auto-fetched full entry text (avoids re-fetching on virtual scroll)
+const fullEntryTextCache = new Map<string, string>();
+const MAX_FULL_ENTRY_CACHE = 128;
+
+function cacheFullEntryText(key: string, text: string) {
+  fullEntryTextCache.delete(key);
+  fullEntryTextCache.set(key, text);
+  if (fullEntryTextCache.size > MAX_FULL_ENTRY_CACHE) {
+    const oldest = fullEntryTextCache.keys().next().value;
+    if (oldest) fullEntryTextCache.delete(oldest);
+  }
+}
+
+function useFullEntryText(entry: Entry, threadId: string): string {
+  const transport = useBobTransport();
+  const cacheKey = `${threadId}:${entry.sequence}`;
+  const [fullText, setFullText] = useState<string | null>(
+    () => fullEntryTextCache.get(cacheKey) ?? null
+  );
+
+  useEffect(() => {
+    const cached = fullEntryTextCache.get(cacheKey) ?? null;
+    setFullText(cached);
+    if (!entry.is_preview || cached !== null) return;
+    let alive = true;
+    transport
+      .getEntryText(threadId, entry.sequence)
+      .then((text) => {
+        if (!alive) return;
+        cacheFullEntryText(cacheKey, text);
+        setFullText(text);
+      })
+      .catch(() => {
+        // Keep preview text if fetch fails
+      });
+    return () => {
+      alive = false;
+    };
+  }, [cacheKey, entry.is_preview, entry.sequence, threadId, transport]);
+
+  return fullText ?? entry.text;
+}
+
+const EMPTY_THREADS: ThreadSummary[] = [];
+
 type FindFilter = "all" | "text" | "tools" | "errors";
 
 interface TranscriptViewProps {
@@ -65,6 +114,8 @@ interface TranscriptViewProps {
   entries: Entry[];
   isRootThread: boolean;
   threadId: string;
+  threads?: ThreadSummary[];
+  onSelectThread?: (threadId: string) => void;
   liveAttempt: LiveAttemptDto | null;
   isBusy: boolean;
   isStopping: boolean;
@@ -86,6 +137,7 @@ interface TranscriptViewProps {
   onInspect: (title: string, text: string, markdown?: boolean) => void;
   onInspectImage?: (title: string, imageUrl: string, meta?: string) => void;
   showTimeline?: boolean;
+  overscanPx?: number;
 }
 
 type DisplayItem =
@@ -569,12 +621,9 @@ const AssistantEntryRow: React.FC<{
     forceThinkingOpen = false,
     onThinkingOpenChange,
   }) => {
-    const transport = useBobTransport();
     const [thinkingOpen, setThinkingOpen] = useState(
       initialThinkingOpen || forceThinkingOpen
     );
-    const [fullText, setFullText] = useState<string | null>(null);
-    const [loadingFull, setLoadingFull] = useState(false);
 
     useEffect(() => {
       if (forceThinkingOpen && !thinkingOpen) {
@@ -583,23 +632,12 @@ const AssistantEntryRow: React.FC<{
       }
     }, [forceThinkingOpen, onThinkingOpenChange, thinkingOpen]);
 
-    const loadFull = async () => {
-      if (loadingFull) return;
-      setLoadingFull(true);
-      try {
-        const text = await transport.getEntryText(threadId, entry.sequence);
-        setFullText(text);
-      } finally {
-        setLoadingFull(false);
-      }
-    };
-
-    const body = fullText ?? entry.text;
+    const body = useFullEntryText(entry, threadId);
 
     return (
       <div className="msg-assistant">
         {entry.thinking && entry.thinking.trim() && (
-          <>
+          <div className={`thinking-block ${thinkingOpen ? "open" : ""}`}>
             <button
               type="button"
               className="thinking-toggle"
@@ -611,23 +649,17 @@ const AssistantEntryRow: React.FC<{
                 })
               }
             >
-              Thinking
+              {thinkingOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+              <span>Thought</span>
             </button>
-            {thinkingOpen && <div className="thinking-body">{entry.thinking}</div>}
-          </>
+            {thinkingOpen && (
+              <div className="thinking-body">
+                <Markdown content={entry.thinking} />
+              </div>
+            )}
+          </div>
         )}
         {body.trim() && <Markdown content={body} />}
-        {entry.is_preview && fullText === null && (
-          <button
-            type="button"
-            className="btn-secondary"
-            style={{ alignSelf: "flex-start", height: 26, fontSize: 12 }}
-            onClick={loadFull}
-            disabled={loadingFull}
-          >
-            {loadingFull ? "Loading full message…" : "Show full message"}
-          </button>
-        )}
       </div>
     );
   }
@@ -704,11 +736,7 @@ const HumanEntryRow: React.FC<{
   threadId: string;
   onInspectImage?: (title: string, imageUrl: string, meta?: string) => void;
 }> = React.memo(({ entry, sessionId, threadId, onInspectImage }) => {
-  const transport = useBobTransport();
-  const [fullText, setFullText] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
-
-  const body = fullText ?? entry.text;
+  const body = useFullEntryText(entry, threadId);
   const isGuidance = Boolean(entry.parent_guidance || entry.sender?.name);
   const senderLabel = entry.parent_guidance
     ? `Parent${entry.sender?.name ? ` · ${entry.sender.name}` : ""}`
@@ -742,35 +770,147 @@ const HumanEntryRow: React.FC<{
           </div>
         )}
         {body.trim().length > 0 && <div className="msg-human-body">{body}</div>}
-        {entry.is_preview && fullText === null && (
-          <button
-            type="button"
-            className="btn-ghost"
-            style={{ marginTop: 6, height: 24, fontSize: 12 }}
-            disabled={loading}
-            onClick={async () => {
-              setLoading(true);
-              try {
-                setFullText(await transport.getEntryText(threadId, entry.sequence));
-              } finally {
-                setLoading(false);
-              }
-            }}
-          >
-            {loading ? "Loading…" : "Load full prompt"}
-          </button>
-        )}
       </div>
     </div>
   );
 });
 HumanEntryRow.displayName = "HumanEntryRow";
 
+const CoordinationEntryRow: React.FC<{
+  entry: Entry;
+  threadId: string;
+  isRootThread: boolean;
+  senderThread: ThreadSummary | null;
+  onSelectThread?: (threadId: string) => void;
+  initialOpen?: boolean;
+  onOpenChange?: (open: boolean) => void;
+}> = React.memo(
+  ({
+    entry,
+    threadId,
+    isRootThread,
+    senderThread,
+    onSelectThread,
+    initialOpen = false,
+    onOpenChange,
+  }) => {
+    const body = useFullEntryText(entry, threadId);
+    const [open, setOpen] = useState(initialOpen);
+    const isParent = Boolean(
+      entry.parent_guidance || (senderThread && senderThread.parent_thread === null)
+    );
+    const senderName =
+      entry.sender?.name?.trim() ||
+      senderThread?.name?.trim() ||
+      (isParent ? "Parent" : "Agent");
+    const label = isParent
+      ? entry.sender?.name && entry.sender.name.toLowerCase() !== "root"
+        ? `From Parent · ${entry.sender.name}`
+        : "From Parent"
+      : `From ${senderName}`;
+    const canJump = Boolean(senderThread && onSelectThread && senderThread.id !== threadId);
+
+    if (isRootThread) {
+      const preview = body.replace(/\s+/g, " ").trim();
+      return (
+        <div className={`coord-compact ${isParent ? "parent" : ""}`}>
+          <div className="coord-compact-head">
+            <button
+              type="button"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                minWidth: 0,
+                flex: 1,
+                border: "none",
+                background: "transparent",
+                padding: 0,
+                textAlign: "left",
+                color: "inherit",
+                cursor: "pointer",
+              }}
+              onClick={() =>
+                setOpen((v) => {
+                  const next = !v;
+                  onOpenChange?.(next);
+                  return next;
+                })
+              }
+            >
+              {open ? (
+                <ChevronDown size={13} color="var(--text-3)" style={{ flexShrink: 0 }} />
+              ) : (
+                <ChevronRight size={13} color="var(--text-3)" style={{ flexShrink: 0 }} />
+              )}
+              <MessageSquare size={12} style={{ flexShrink: 0, opacity: 0.78 }} />
+              <span className="coord-compact-tag">{label}</span>
+              {!open && preview && (
+                <span className="coord-compact-preview">{preview}</span>
+              )}
+            </button>
+            {canJump && senderThread && onSelectThread && (
+              <button
+                type="button"
+                className="coord-jump-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onSelectThread(senderThread.id);
+                }}
+                title={`Open ${senderThread.name}`}
+              >
+                Open
+                <ArrowUpRight size={11} />
+              </button>
+            )}
+          </div>
+          {open && body.trim() && (
+            <div className="coord-compact-body">
+              <Markdown content={body} />
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    return (
+      <div className={`coord-card ${isParent ? "parent" : "peer"}`}>
+        <div className="coord-card-head">
+          <span className="coord-card-label">
+            <MessageSquare size={12} />
+            <span>{label}</span>
+          </span>
+          {canJump && senderThread && onSelectThread && (
+            <button
+              type="button"
+              className="coord-jump-btn"
+              onClick={() => onSelectThread(senderThread.id)}
+              title={`Open ${senderThread.name}`}
+            >
+              Open
+              <ArrowUpRight size={11} />
+            </button>
+          )}
+        </div>
+        {body.trim() && (
+          <div className="coord-card-body">
+            <Markdown content={body} />
+          </div>
+        )}
+      </div>
+    );
+  }
+);
+CoordinationEntryRow.displayName = "CoordinationEntryRow";
+
 interface VirtualRowItemProps {
   item: DisplayItem;
   vKey: string;
   sessionId: string;
   threadId: string;
+  isRootThread: boolean;
+  threads: ThreadSummary[];
+  onSelectThread?: (threadId: string) => void;
   rowHighlightClass: string;
   isActiveFind: boolean;
   isJumpPulse: boolean;
@@ -790,6 +930,9 @@ const VirtualRowItem = React.memo<VirtualRowItemProps>(
     vKey,
     sessionId,
     threadId,
+    isRootThread,
+    threads,
+    onSelectThread,
     rowHighlightClass,
     isActiveFind,
     isJumpPulse,
@@ -853,7 +996,20 @@ const VirtualRowItem = React.memo<VirtualRowItemProps>(
             onInspect={onInspect}
           />
         );
-      } else if (entry.kind === "submission" || entry.kind === "coordination") {
+      } else if (entry.kind === "coordination") {
+        const senderThread = resolveAgentThread(entry, threads);
+        content = (
+          <CoordinationEntryRow
+            entry={entry}
+            threadId={threadId}
+            isRootThread={isRootThread}
+            senderThread={senderThread}
+            onSelectThread={onSelectThread}
+            initialOpen={initialOpen}
+            onOpenChange={handleOpenChange}
+          />
+        );
+      } else if (entry.kind === "submission") {
         content = (
           <HumanEntryRow
             entry={entry}
@@ -878,6 +1034,10 @@ const VirtualRowItem = React.memo<VirtualRowItemProps>(
           entry.kind === "tool_result" ||
           entry.kind === "tool_error")
       ) {
+        const navigateThread =
+          entry.tool.name === "spawn_agent" || entry.tool.name === "launch_agent"
+            ? resolveAgentThread(entry, threads)
+            : null;
         content = (
           <ToolCard
             entry={entry}
@@ -885,6 +1045,8 @@ const VirtualRowItem = React.memo<VirtualRowItemProps>(
             forceExpanded={isActiveFind && hasFindTerms}
             onExpandedChange={handleOpenChange}
             onInspect={onInspect}
+            navigateThread={navigateThread}
+            onNavigateThread={onSelectThread}
           />
         );
       } else if (entry.kind === "recovery") {
@@ -896,19 +1058,55 @@ const VirtualRowItem = React.memo<VirtualRowItemProps>(
           />
         );
       } else if (entry.kind === "agent_started" || isFullContrastNotice(entry)) {
-        content = (
-          <div className="notice-row contrast">
-            <span
-              className={`tool-bullet ${
-                entry.kind === "agent_started" ? "running" : "done"
-              }`}
-              style={
-                entry.kind === "agent_started" ? { animation: "none" } : undefined
-              }
-            />
-            <span>{entry.text}</span>
-          </div>
-        );
+        const startedThread =
+          entry.kind === "agent_started" ? resolveAgentThread(entry, threads) : null;
+        const startedBulletClass = startedThread
+          ? startedThread.needs_approval ||
+            startedThread.state === "held" ||
+            startedThread.state === "interrupted"
+            ? "approval"
+            : startedThread.state === "active" || startedThread.state === "stopping"
+              ? "running"
+              : startedThread.state === "failed"
+                ? "failed"
+                : startedThread.state === "completed" || startedThread.state === "cancelled"
+                  ? "done"
+                  : "neutral"
+          : entry.kind === "agent_started"
+            ? "running"
+            : "done";
+
+        if (startedThread && onSelectThread) {
+          content = (
+            <button
+              type="button"
+              className="notice-row contrast agent-launch-link"
+              onClick={() => onSelectThread(startedThread.id)}
+              title={`Open agent "${startedThread.name}"`}
+            >
+              <span className="agent-launch-left">
+                <span className={`tool-bullet ${startedBulletClass}`} />
+                <span>{entry.text}</span>
+              </span>
+              <span className="agent-jump-pill">
+                Open
+                <ArrowUpRight size={12} />
+              </span>
+            </button>
+          );
+        } else {
+          content = (
+            <div className="notice-row contrast">
+              <span
+                className={`tool-bullet ${startedBulletClass}`}
+                style={
+                  entry.kind === "agent_started" ? { animation: "none" } : undefined
+                }
+              />
+              <span>{entry.text}</span>
+            </div>
+          );
+        }
       } else {
         content = (
           <div className="notice-row muted">
@@ -931,6 +1129,8 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
   entries,
   isRootThread,
   threadId,
+  threads = EMPTY_THREADS,
+  onSelectThread,
   liveAttempt,
   isBusy,
   isStopping,
@@ -952,6 +1152,7 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
   onInspect,
   onInspectImage,
   showTimeline = true,
+  overscanPx = 2400,
 }) => {
   const transport = useBobTransport();
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -999,6 +1200,8 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
     prevResetKeyRef.current = resetKey;
     expandedStateRef.current.clear();
   }
+
+  const hasLiveAttempt = Boolean(liveAttempt);
 
   const items = useMemo<DisplayItem[]>(() => {
     // 1. Deduplicate queued/steered submissions by submission.id (matching TUI history.rs):
@@ -1120,12 +1323,12 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
       out.push({ kind: "entry", entry });
     }
     flushReads();
-    if (!liveAttempt && !hasMoreAfter) {
+    if (!hasLiveAttempt && !hasMoreAfter) {
       const tailSeq = visible[visible.length - 1]?.sequence ?? 0;
       flushTurnDiff(`tail-${tailSeq}`, tailSeq);
     }
     return out;
-  }, [entries, hasMoreAfter, isRootThread, liveAttempt]);
+  }, [entries, hasLiveAttempt, hasMoreAfter, isRootThread]);
 
   const {
     startIndex,
@@ -1142,8 +1345,8 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
     getKey: getDisplayItemKey,
     estimateHeight: estimateDisplayItemHeight,
     gap: 0,
-    overscanPx: 3000,
-    hysteresisPx: 1000,
+    overscanPx,
+    hysteresisPx: Math.min(1000, Math.max(300, Math.floor(overscanPx / 3))),
     stickToBottom: stickToBottom && !hasMoreAfter,
     resetKey,
     topOffsetPx: 20,
@@ -1812,6 +2015,9 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
                 vKey={vKey}
                 sessionId={sessionId}
                 threadId={threadId}
+                isRootThread={isRootThread}
+                threads={threads}
+                onSelectThread={onSelectThread}
                 rowHighlightClass={rowHighlightClass}
                 isActiveFind={isActiveFind}
                 isJumpPulse={isJumpPulse}
@@ -1849,20 +2055,27 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
               Boolean(liveAttempt.error)) && (
               <div className="live-stream-body">
                 {liveAttempt.reasoning.length > 0 && (
-                  <>
+                  <div className={`thinking-block ${liveThinkingOpen ? "open" : ""}`}>
                     <button
                       type="button"
                       className="thinking-toggle"
                       onClick={() => setLiveThinkingOpen((v) => !v)}
                     >
-                      Thinking
+                      {liveThinkingOpen ? (
+                        <ChevronDown size={13} />
+                      ) : (
+                        <ChevronRight size={13} />
+                      )}
+                      <span>Thinking…</span>
                     </button>
                     {liveThinkingOpen && (
                       <div className="thinking-body">
-                        {liveAttempt.reasoning.map((r) => r.text).join("\n\n")}
+                        <Markdown
+                          content={liveAttempt.reasoning.map((r) => r.text).join("\n\n")}
+                        />
                       </div>
                     )}
-                  </>
+                  </div>
                 )}
 
                 {liveAttempt.text && <Markdown content={liveAttempt.text} />}

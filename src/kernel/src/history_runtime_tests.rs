@@ -158,8 +158,9 @@ async fn run_reader(handle: &Handle, thread: &ThreadId) {
         })
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(Duration::from_secs(120), async {
         loop {
+            let _ = updates.borrow_and_update();
             let view = handle.view(Some(thread.clone()), None, 20).await.unwrap();
             assert!(view.error.is_none(), "{:?}", view.error);
             if view

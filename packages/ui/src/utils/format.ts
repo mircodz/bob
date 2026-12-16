@@ -1,7 +1,6 @@
-import type { Entry, TodoItem, ToolSummary } from "../types/bob";
+import type { Entry, ThreadSummary, TodoItem, ToolSummary } from "../types/bob";
 
 const HIDDEN_ROOT_TOOLS = new Set([
-  "send_message",
   "wait_agent",
   "wait_message",
   "job_status",
@@ -86,6 +85,61 @@ export function parseChildReportAlert(entry: Entry): ChildReportAlert | null {
   return null;
 }
 
+export function isAgentAutoReport(entry: Entry): boolean {
+  return entry.kind === "coordination" && AGENT_REPORT_RE.test(entry.text);
+}
+
+const STARTED_AGENT_ID_RE =
+  /\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/i;
+
+export function resolveAgentThread(
+  entry: Entry,
+  threads: ThreadSummary[]
+): ThreadSummary | null {
+  if (!threads.length) return null;
+
+  // 1. Direct sender match (e.g. coordination entries from a child or peer)
+  if (entry.sender?.thread) {
+    const bySender = threads.find((t) => t.id === entry.sender?.thread);
+    if (bySender) return bySender;
+  }
+
+  // 2. Explicit UUID inside result text (e.g. "Started agent <uuid>." or "Agent <uuid> ...")
+  const idMatch = STARTED_AGENT_ID_RE.exec(entry.text);
+  if (idMatch) {
+    const byId = threads.find((t) => t.id === idMatch[1]);
+    if (byId) return byId;
+  }
+
+  // 3. Tool input target / name match (spawn_agent, send_message, read_agent, stop_agent)
+  const input = entry.tool?.input_preview;
+  if (input) {
+    for (const key of ["thread_id", "to", "agent", "name"]) {
+      const val = input[key];
+      if (typeof val !== "string" || !val.trim()) continue;
+      const needle = val.trim();
+      const byExactId = threads.find((t) => t.id === needle);
+      if (byExactId) return byExactId;
+      const byName = threads.find(
+        (t) => t.parent_thread !== null && t.name.toLowerCase() === needle.toLowerCase()
+      );
+      if (byName) return byName;
+    }
+  }
+
+  // 4. Notice text match ("Started agent: <name>" or "Started agent <name>")
+  const noticeMatch = /^Started agent:?\s+(.+)$/i.exec(entry.text.trim());
+  if (noticeMatch) {
+    const needle = noticeMatch[1].trim().toLowerCase();
+    const byName = threads.find(
+      (t) => t.parent_thread !== null && t.name.toLowerCase() === needle
+    );
+    if (byName) return byName;
+  }
+
+  return null;
+}
+
 export function isEntryVisible(entry: Entry, isRoot: boolean): boolean {
   if (entry.tool && HIDDEN_ALL_TOOLS.has(entry.tool.name)) {
     return false;
@@ -101,7 +155,9 @@ export function isEntryVisible(entry: Entry, isRoot: boolean): boolean {
   }
   if (isRoot) {
     if (entry.kind === "coordination") {
-      return parseChildReportAlert(entry) !== null;
+      if (parseChildReportAlert(entry) !== null) return true;
+      // Hide routine completion auto-reports in root, but surface real child/peer messages
+      return !isAgentAutoReport(entry);
     }
     if (entry.tool && HIDDEN_ROOT_TOOLS.has(entry.tool.name)) return false;
   }
@@ -154,6 +210,13 @@ export function shortModelName(model: string): string {
   const stripped = provider ? model.slice(provider.length + 1) : model;
   const slash = stripped.lastIndexOf("/");
   return slash >= 0 ? stripped.slice(slash + 1) : stripped;
+}
+
+export function compactModelLabel(model: string, showProvider: boolean): string {
+  if (!model) return "auto";
+  const provider = modelProvider(model);
+  const name = shortModelName(model);
+  return showProvider && provider ? `${provider}:${name}` : name;
 }
 
 export function formatTokens(n: number): string {
@@ -273,9 +336,28 @@ export function formatToolTitle(tool: ToolSummary): HumanToolDisplay {
       return { verb: "Run task", target: truncateInline(first, 72), category: "agent" };
     }
     case "spawn_agent":
+    case "launch_agent":
       return {
         verb: "Spawn agent",
         target: truncateInline(strField(input, "name"), 60),
+        category: "agent",
+      };
+    case "send_message":
+      return {
+        verb: "Message",
+        target: truncateInline(strField(input, "to", "thread_id"), 60),
+        category: "agent",
+      };
+    case "wait_message":
+      return {
+        verb: "Wait for reply",
+        target: truncateInline(strField(input, "from"), 60),
+        category: "agent",
+      };
+    case "wait_agent":
+      return {
+        verb: "Wait for agent",
+        target: truncateInline(strField(input, "thread_id", "agent", "name"), 60),
         category: "agent",
       };
     case "read_agent":

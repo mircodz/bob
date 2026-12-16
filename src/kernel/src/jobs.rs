@@ -635,9 +635,36 @@ pub(crate) fn finish_shell(
 pub(crate) fn tools() -> Vec<ToolDescriptor> {
     use serde_json::json;
     [
-        ("job_status","Inspect kernel-owned jobs; omit id to list recent jobs.",json!({"id":{"type":"string"}})),
-        ("job_output","Read retained partial or final output. Final output replaces partial output; byte offsets are UTF-8 boundaries.",json!({"id":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":24000}})),
-    ].into_iter().map(|(name,description,properties)|ToolDescriptor {spec:bob_types::ToolSpec{name:name.into(),description:description.into(),input_schema:json!({"type":"object","properties":properties,"additionalProperties":false})},effect:EffectClass::Read}).collect()
+        (
+            "job_status",
+            "Inspect kernel-owned jobs; omit id to list recent jobs.",
+            json!({"id":{"type":"string"}}),
+            vec![],
+        ),
+        (
+            "job_output",
+            "Read retained partial or final output. Final output replaces partial output; byte offsets are UTF-8 boundaries.",
+            json!({"id":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":24000}}),
+            vec!["id"],
+        ),
+    ]
+    .into_iter()
+    .map(|(name, description, properties, required)| {
+        let mut input_schema =
+            json!({"type":"object","properties":properties,"additionalProperties":false});
+        if !required.is_empty() {
+            input_schema["required"] = json!(required);
+        }
+        ToolDescriptor {
+            spec: bob_types::ToolSpec {
+                name: name.into(),
+                description: description.into(),
+                input_schema,
+            },
+            effect: EffectClass::Read,
+        }
+    })
+    .collect()
 }
 pub(crate) fn execute(
     db: &Connection,

@@ -73,8 +73,21 @@ impl AnthropicProvider {
         let cache = opts.cache;
         let cc = json!({ "cache_control": { "type": "ephemeral" } });
 
-        // System prompt as a text block so we can attach a cache breakpoint.
+        // System prompt as text blocks so we can attach a cache breakpoint before the
+        // per-thread `# Session identity` tail (keeping prefix caches hot across subagents).
+        const IDENTITY_MARKER: &str = "\n\n# Session identity\n";
         let system = opts.system.as_ref().map(|s| {
+            if cache {
+                if let Some(pos) = s.rfind(IDENTITY_MARKER) {
+                    let (prefix, tail) = s.split_at(pos);
+                    if !prefix.is_empty() {
+                        let mut static_block = json!({ "type": "text", "text": prefix });
+                        merge_into(&mut static_block, &cc);
+                        let tail_block = json!({ "type": "text", "text": tail });
+                        return json!([static_block, tail_block]);
+                    }
+                }
+            }
             let mut block = json!({ "type": "text", "text": s });
             if cache {
                 merge_into(&mut block, &cc);
@@ -841,6 +854,19 @@ mod tests {
             assert_eq!(
                 cached["system"],
                 json!([{"type":"text","text":"Be precise","cache_control":{"type":"ephemeral"}}])
+            );
+            let mut split_options = options.clone();
+            split_options.system = Some(
+                "Static prefix\n\n# Session identity\nCurrent thread: t-1\nParent thread: root"
+                    .into(),
+            );
+            let split_cached = provider.build_body(&split_options, true);
+            assert_eq!(
+                split_cached["system"],
+                json!([
+                    {"type":"text","text":"Static prefix","cache_control":{"type":"ephemeral"}},
+                    {"type":"text","text":"\n\n# Session identity\nCurrent thread: t-1\nParent thread: root"}
+                ])
             );
             assert_eq!(
                 cached["tools"],

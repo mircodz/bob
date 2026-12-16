@@ -24,7 +24,13 @@ pub(crate) fn allowed(role: &str, name: &str) -> bool {
         || matches!(role, "task" | "explore" | "workflow")
             && matches!(
                 name,
-                "task" | "explore" | "spawn_agent" | "launch_agent" | "workflow" | "read_agent"
+                "task"
+                    | "explore"
+                    | "spawn_agent"
+                    | "launch_agent"
+                    | "workflow"
+                    | "read_agent"
+                    | "ask_user"
             )
         || role == "explore"
             && matches!(
