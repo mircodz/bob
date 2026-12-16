@@ -2,7 +2,8 @@ import path from "node:path";
 import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 
-const sharedUiRoot = path.resolve(__dirname, "../../packages/ui");
+const normalizePath = (p: string) => p.replace(/\\/g, "/");
+const sharedUiRoot = normalizePath(path.resolve(__dirname, "../../packages/ui"));
 const appEntry = path.resolve(__dirname, "src/main.tsx");
 const host = process.env.TAURI_DEV_HOST;
 
@@ -12,7 +13,7 @@ function resolveSharedUiDeps(): Plugin {
     async resolveId(source, importer, options) {
       if (
         importer &&
-        importer.startsWith(sharedUiRoot) &&
+        normalizePath(importer).startsWith(sharedUiRoot) &&
         !source.startsWith(".") &&
         !source.startsWith("/") &&
         !source.startsWith("@bob/ui")

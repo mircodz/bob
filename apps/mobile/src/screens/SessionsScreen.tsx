@@ -77,19 +77,20 @@ export const SessionsScreen: React.FC<SessionsScreenProps> = ({
     }
   }, []);
 
-  useEffect(() => {
-    if (connection.state === "connected") {
-      void loadSessions();
-    }
-  }, [connection.state, connection.machine?.endpoint_id, loadSessions]);
+  const initialLoadDone = React.useRef(false);
 
   useEffect(() => {
     if (connection.state !== "connected") return;
+    if (!initialLoadDone.current) {
+      initialLoadDone.current = true;
+      void loadSessions(search);
+      return;
+    }
     const timer = window.setTimeout(() => {
       void loadSessions(search);
     }, 220);
     return () => window.clearTimeout(timer);
-  }, [search, connection.state, loadSessions]);
+  }, [search, connection.state, connection.machine?.endpoint_id, loadSessions]);
 
   const handleCreateSession = async (e: React.FormEvent) => {
     e.preventDefault();

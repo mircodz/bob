@@ -129,38 +129,67 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
 
   const selectedThreadRef = useRef(selectedThreadId);
   selectedThreadRef.current = selectedThreadId;
+  const openedSessionRef = useRef<string | null>(
+    initialOpened?.session.id ?? null
+  );
+  const lastSeqRef = useRef<number>(initialOpened?.view.sequence ?? 0);
+  const refreshingRef = useRef(false);
+  const refreshPendingRef = useRef(false);
 
   const refreshView = useCallback(
     async (threadId?: string) => {
       const target = threadId || selectedThreadRef.current;
       if (!target) return;
+      if (refreshingRef.current) {
+        refreshPendingRef.current = true;
+        return;
+      }
+      refreshingRef.current = true;
       try {
-        const [v, meta] = await Promise.all([
-          remoteApi.getView(target, null, PAGE_LIMIT, sessionId),
-          remoteApi.getMetadata(target, sessionId).catch(() => null),
-        ]);
-        setView(v);
-        setEntries((prev) =>
-          target === selectedThreadRef.current ? mergeEntries(prev, v.entries) : v.entries
-        );
-        if (meta) {
-          setMetadata(meta);
-          setSession(meta.session);
-        }
+        do {
+          refreshPendingRef.current = false;
+          const activeTarget = threadId || selectedThreadRef.current;
+          if (!activeTarget) break;
+          const [v, meta] = await Promise.all([
+            remoteApi.getView(activeTarget, null, PAGE_LIMIT, sessionId),
+            remoteApi.getMetadata(activeTarget, sessionId).catch(() => null),
+          ]);
+          if (activeTarget !== selectedThreadRef.current) break;
+          lastSeqRef.current = Math.max(lastSeqRef.current, v.sequence);
+          setView(v);
+          setEntries((prev) => mergeEntries(prev, v.entries));
+          if (meta) {
+            setMetadata(meta);
+            setSession(meta.session);
+          }
+        } while (refreshPendingRef.current);
       } catch (err) {
         setError(String(err));
+      } finally {
+        refreshingRef.current = false;
       }
     },
     [sessionId]
   );
 
-  // Open session if not passed via initialOpened (or re-open after reconnect)
+  // Reset opened guard when P2P disconnects so reconnecting cleanly re-opens once
+  useEffect(() => {
+    if (connection.state === "disconnected") {
+      openedSessionRef.current = null;
+    }
+  }, [connection.state]);
+
+  // Open session once per sessionId / connection
   useEffect(() => {
     if (connection.state !== "connected") return;
-    if (initialOpened && initialOpened.session.id === sessionId && session) {
+    if (openedSessionRef.current === sessionId) return;
+    if (initialOpened && initialOpened.session.id === sessionId) {
+      openedSessionRef.current = sessionId;
+      lastSeqRef.current = initialOpened.view.sequence;
       return;
     }
     let cancelled = false;
+    openedSessionRef.current = sessionId;
     setLoading(true);
     setError(null);
     remoteApi
@@ -168,9 +197,11 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
       .then((opened) => {
         if (cancelled) return;
         if (!opened) {
+          openedSessionRef.current = null;
           setError("Session could not be opened.");
           return;
         }
+        lastSeqRef.current = opened.view.sequence;
         setMode(opened.mode);
         setSession(opened.session);
         setView(opened.view);
@@ -181,7 +212,10 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         setHasMoreBefore(opened.view.entries.length >= PAGE_LIMIT);
       })
       .catch((err) => {
-        if (!cancelled) setError(String(err));
+        if (!cancelled) {
+          openedSessionRef.current = null;
+          setError(String(err));
+        }
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -189,44 +223,53 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [sessionId, connection.state, initialOpened, session]);
+  }, [sessionId, connection.state, initialOpened]);
 
-  // Subscribe to pushed live snapshots & readonly ticks
+  // Subscribe once per sessionId to pushed live snapshots & readonly ticks
   useEffect(() => {
+    let disposed = false;
     let unlistenLive: (() => void) | null = null;
     let unlistenTick: (() => void) | null = null;
-    let lastSeq = view?.sequence ?? 0;
 
     remoteApi
       .onLiveSnapshot((snap) => {
-        if (snap.session_id !== sessionId) return;
+        if (disposed || snap.session_id !== sessionId) return;
         setLiveSnapshot(snap);
-        if (snap.sequence > lastSeq) {
-          lastSeq = snap.sequence;
+        if (snap.sequence > lastSeqRef.current) {
+          lastSeqRef.current = snap.sequence;
           void refreshView();
         }
       })
       .then((fn) => {
-        unlistenLive = fn;
+        if (disposed) {
+          fn();
+        } else {
+          unlistenLive = fn;
+        }
       });
 
     remoteApi
       .onReadonlyTick((tick) => {
-        if (tick.session_id !== sessionId) return;
-        if (tick.sequence > lastSeq) {
-          lastSeq = tick.sequence;
+        if (disposed || tick.session_id !== sessionId) return;
+        if (tick.sequence > lastSeqRef.current) {
+          lastSeqRef.current = tick.sequence;
           void refreshView();
         }
       })
       .then((fn) => {
-        unlistenTick = fn;
+        if (disposed) {
+          fn();
+        } else {
+          unlistenTick = fn;
+        }
       });
 
     return () => {
+      disposed = true;
       unlistenLive?.();
       unlistenTick?.();
     };
-  }, [sessionId, refreshView, view?.sequence]);
+  }, [sessionId, refreshView]);
 
   // Auto-size mobile composer textarea
   useEffect(() => {

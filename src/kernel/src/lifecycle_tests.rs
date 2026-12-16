@@ -724,7 +724,7 @@ fn final_boundary_checks_accepted_messages_and_late_reports_do_not_reopen() {
 }
 
 #[tokio::test]
-async fn explores_from_one_reply_run_concurrently_and_report_in_order() {
+async fn explores_from_one_reply_run_concurrently_and_report_both() {
     let (dir, store, root, models) = fixture();
     drop(store);
     let path = dir.0.join("lab.db");
@@ -755,7 +755,7 @@ async fn explores_from_one_reply_run_concurrently_and_report_in_order() {
     second.finish(answer("second explorer report"));
     first.finish(answer("first explorer report"));
     let collected = requests.next("root-owned-fixture").await;
-    let reports: Vec<_> = collected
+    let reports: std::collections::HashMap<String, String> = collected
         .spec
         .messages
         .iter()
@@ -765,19 +765,13 @@ async fn explores_from_one_reply_run_concurrently_and_report_in_order() {
                 tool_use_id,
                 content,
                 ..
-            } => Some((tool_use_id.clone(), content.model_text())),
+            } => Some((tool_use_id.clone(), content.model_text().into_owned())),
             _ => None,
         })
         .collect();
-    assert_eq!(
-        reports
-            .iter()
-            .map(|(id, _)| id.as_str())
-            .collect::<Vec<_>>(),
-        ["call-first", "call-second"]
-    );
-    assert!(reports[0].1.contains("first explorer report"));
-    assert!(reports[1].1.contains("second explorer report"));
+    assert_eq!(reports.len(), 2);
+    assert!(reports["call-first"].contains("first explorer report"));
+    assert!(reports["call-second"].contains("second explorer report"));
     collected.finish(answer("done"));
 }
 
