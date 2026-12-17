@@ -22,7 +22,8 @@ import { formatRelativeTime } from "../utils/format";
 
 interface RemoteModalProps {
   onStatusChange?: (status: RemoteStatusDto) => void;
-  onClose: () => void;
+  onClose?: () => void;
+  embedded?: boolean;
 }
 
 function shortId(id: string): string {
@@ -38,6 +39,7 @@ function formatCountdown(secs: number): string {
 export const RemoteModal: React.FC<RemoteModalProps> = ({
   onStatusChange,
   onClose,
+  embedded = false,
 }) => {
   const [status, setStatus] = useState<RemoteStatusDto | null>(null);
   const [loading, setLoading] = useState(true);
@@ -188,27 +190,27 @@ export const RemoteModal: React.FC<RemoteModalProps> = ({
     }
   };
 
-  return (
-    <div className="modal-backdrop" onClick={onClose}>
+  const content = (
+    <div
+      className={embedded ? "settings-panel-stack" : "modal-card"}
+      style={embedded ? undefined : { maxWidth: 540, maxHeight: "86vh", overflowY: "auto" }}
+      onClick={embedded ? undefined : (e) => e.stopPropagation()}
+    >
       <div
-        className="modal-card"
-        style={{ maxWidth: 540, maxHeight: "86vh", overflowY: "auto" }}
-        onClick={(e) => e.stopPropagation()}
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+        }}
       >
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-          }}
+        <h2
+          className="modal-title"
+          style={{ display: "flex", alignItems: "center", gap: 8 }}
         >
-          <h2
-            className="modal-title"
-            style={{ display: "flex", alignItems: "center", gap: 8 }}
-          >
-            <Smartphone size={15} color="var(--accent)" />
-            Remote Control &amp; Phone Pairing
-          </h2>
+          <Smartphone size={15} color="var(--accent)" />
+          Remote Control &amp; Phone Pairing
+        </h2>
+        {!embedded && onClose && (
           <button
             type="button"
             className="btn-ghost"
@@ -217,7 +219,8 @@ export const RemoteModal: React.FC<RemoteModalProps> = ({
           >
             <X size={15} />
           </button>
-        </div>
+        )}
+      </div>
 
         <p
           style={{
@@ -633,6 +636,12 @@ export const RemoteModal: React.FC<RemoteModalProps> = ({
           </>
         )}
       </div>
+  );
+
+  if (embedded) return content;
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      {content}
     </div>
   );
 };

@@ -111,6 +111,7 @@ async fn read_page(
             workspace,
             before,
             limit,
+            exclude_empty: true,
         })
     })
     .await

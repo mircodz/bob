@@ -507,6 +507,14 @@ async fn catalog_pages_local_and_all_without_implicit_fallback_or_writes() -> Re
     .await;
     handle.shutdown().await?;
     let newest = result?;
+    {
+        let db = rusqlite::Connection::open(&database)?;
+        db.execute(
+            "INSERT INTO entries(thread,kind,text) SELECT id,'submission','fixture prompt' FROM threads",
+            [],
+        )?;
+        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+    }
     let before = std::fs::read(&database)?;
     let filter = Some(workspace.to_string_lossy().into_owned());
     let first = read_page(database.clone(), filter.clone(), None, 200).await?;

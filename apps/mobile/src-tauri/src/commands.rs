@@ -531,6 +531,66 @@ pub async fn get_diagnose(
 }
 
 #[tauri::command]
+pub async fn steer_submission(
+    state: State<'_, MobileState>,
+    session_id: Option<String>,
+    thread_id: String,
+    submission_id: String,
+) -> Result<Value, String> {
+    state
+        .rpc(RpcRequest::SteerSubmission {
+            session_id,
+            thread_id,
+            submission_id,
+        })
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn recall_submission(
+    state: State<'_, MobileState>,
+    session_id: Option<String>,
+    thread_id: String,
+    submission_id: String,
+) -> Result<Value, String> {
+    state
+        .rpc(RpcRequest::RecallSubmission {
+            session_id,
+            thread_id,
+            submission_id,
+        })
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn get_session_trace(
+    state: State<'_, MobileState>,
+    session_id: String,
+    thread_id: Option<String>,
+) -> Result<Value, String> {
+    state
+        .rpc(RpcRequest::GetSessionTrace {
+            session_id,
+            thread_id,
+        })
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn get_trace_manifest(
+    state: State<'_, MobileState>,
+    artifact_id: String,
+) -> Result<Value, String> {
+    state
+        .rpc(RpcRequest::GetTraceManifest { artifact_id })
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
 pub async fn get_git_status(
     state: State<'_, MobileState>,
     workspace: String,

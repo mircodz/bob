@@ -2095,7 +2095,7 @@ fn jobs_and_queue_panels_filter_work_and_preserve_composer_geometry() {
         app.pane_mut().unwrap().jobs[0].state = state;
         assert!(!screen(&render(&mut app, 100, 30)).contains("Background Shell"));
     }
-    for kind in [JobKind::Task, JobKind::Workflow, JobKind::Turn] {
+    for kind in [JobKind::Task, JobKind::Turn] {
         app.pane_mut().unwrap().jobs[0] = JobSummary {
             kind,
             ..job.clone()

@@ -124,6 +124,14 @@ impl SessionCatalog {
     pub fn stats(&self, days: Option<u32>) -> anyhow::Result<Stats> {
         stats(&self.store.db, days)
     }
+    /// Per-session conversation debug trace (turns, timing waterfall, per-request latency & cache).
+    pub fn session_trace(
+        &self,
+        session: &SessionId,
+        thread: Option<&ThreadId>,
+    ) -> anyhow::Result<SessionTrace> {
+        session_trace(&self.store.db, session, thread)
+    }
 }
 
 pub(crate) fn sessions(db: &Connection, query: SessionQuery) -> anyhow::Result<SessionPage> {
@@ -137,7 +145,12 @@ pub(crate) fn sessions(db: &Connection, query: SessionQuery) -> anyhow::Result<S
     } else {
         ""
     };
-    let mut stmt = db.prepare(&format!("SELECT s.updated,s.id,t.id,s.workspace,json_extract(t.profile,'$.model'),COALESCE((SELECT e.text FROM entries e WHERE e.thread=t.id AND e.kind='submission' ORDER BY e.seq DESC LIMIT 1),''),s.updated_at,(SELECT COUNT(*) FROM entries e WHERE e.thread=t.id AND e.kind IN ('submission','assistant')) FROM sessions s JOIN threads t ON t.session=s.id AND t.parent_run IS NULL WHERE s.updated<?1 AND (?2 IS NULL OR s.workspace=?2) AND (?3 IS NULL OR instr(lower(s.workspace),lower(?3))>0 OR EXISTS(SELECT 1 FROM entries e WHERE e.thread=t.id AND instr(lower(e.text),lower(?3))>0){title_search}) ORDER BY s.updated DESC LIMIT ?4"))?;
+    let empty_filter = if query.exclude_empty {
+        " AND EXISTS(SELECT 1 FROM entries e WHERE e.thread=t.id AND e.kind IN ('submission','assistant'))"
+    } else {
+        ""
+    };
+    let mut stmt = db.prepare(&format!("SELECT s.updated,s.id,t.id,s.workspace,json_extract(t.profile,'$.model'),COALESCE((SELECT e.text FROM entries e WHERE e.thread=t.id AND e.kind='submission' ORDER BY e.seq DESC LIMIT 1),''),s.updated_at,(SELECT COUNT(*) FROM entries e WHERE e.thread=t.id AND e.kind IN ('submission','assistant')) FROM sessions s JOIN threads t ON t.session=s.id AND t.parent_run IS NULL WHERE s.updated<?1 AND (?2 IS NULL OR s.workspace=?2){empty_filter} AND (?3 IS NULL OR instr(lower(s.workspace),lower(?3))>0 OR EXISTS(SELECT 1 FROM entries e WHERE e.thread=t.id AND instr(lower(e.text),lower(?3))>0){title_search}) ORDER BY s.updated DESC LIMIT ?4"))?;
     let rows = stmt.query_map(
         params![
             query.before.unwrap_or(i64::MAX),
@@ -726,6 +739,7 @@ pub(crate) fn stats(db: &Connection, days: Option<u32>) -> anyhow::Result<Stats>
                 requests: r.get(1)?,
                 failed: 0,
                 usage: usage_at(r, 2)?,
+                ..Default::default()
             })
         })?
         .collect::<Result<_, _>>()?;
@@ -743,24 +757,134 @@ pub(crate) fn stats(db: &Connection, days: Option<u32>) -> anyhow::Result<Stats>
                 requests: 0,
                 failed,
                 usage: Default::default(),
+                ..Default::default()
             }),
         }
     }
+    // Per-model & overall timing (avg TTFT, avg duration, P95, output tok/s)
+    {
+        #[derive(Default)]
+        struct ModelTimingAcc {
+            ttft_sum: u128,
+            ttft_count: u64,
+            dur_sum: u128,
+            dur_count: u64,
+            durations: Vec<u64>,
+            stream_ms_sum: u128,
+            stream_out_sum: u128,
+        }
+        let mut by_model: std::collections::HashMap<String, ModelTimingAcc> =
+            std::collections::HashMap::new();
+        let mut all_ttft_sum: u128 = 0;
+        let mut all_ttft_count: u64 = 0;
+        let mut all_dur_sum: u128 = 0;
+        let mut all_dur_count: u64 = 0;
+        let mut stmt = db.prepare(
+            "SELECT u.model,
+                    o.first_output_at - o.started_at,
+                    o.finished_at - o.started_at,
+                    o.finished_at - o.first_output_at,
+                    u.output
+             FROM usage u
+             JOIN operations o ON o.id = u.operation
+             WHERE (?1 IS NULL OR o.created_at >= ?1)
+               AND o.state = 'done'
+               AND o.started_at IS NOT NULL
+               AND o.finished_at IS NOT NULL
+               AND o.finished_at >= o.started_at",
+        )?;
+        for row in stmt.query_map([since], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<i64>>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+                r.get::<_, u64>(4)?,
+            ))
+        })? {
+            let (model, ttft, dur, stream_ms, out_tokens) = row?;
+            let dur_u = dur.max(0) as u64;
+            let acc = by_model.entry(model).or_default();
+            acc.dur_sum += u128::from(dur_u);
+            acc.dur_count += 1;
+            acc.durations.push(dur_u);
+            all_dur_sum += u128::from(dur_u);
+            all_dur_count += 1;
+            if let Some(t) = ttft.filter(|&v| v >= 0) {
+                let tu = t as u64;
+                acc.ttft_sum += u128::from(tu);
+                acc.ttft_count += 1;
+                all_ttft_sum += u128::from(tu);
+                all_ttft_count += 1;
+            }
+            if let Some(sm) = stream_ms.filter(|&v| v > 0) {
+                if out_tokens > 0 {
+                    acc.stream_ms_sum += sm as u128;
+                    acc.stream_out_sum += u128::from(out_tokens);
+                }
+            }
+        }
+        if all_ttft_count > 0 {
+            stats.avg_first_output_ms = Some((all_ttft_sum / u128::from(all_ttft_count)) as u64);
+        }
+        if all_dur_count > 0 {
+            stats.avg_request_ms = Some((all_dur_sum / u128::from(all_dur_count)) as u64);
+        }
+        for entry in &mut stats.models {
+            if let Some(acc) = by_model.get_mut(&entry.model) {
+                if acc.ttft_count > 0 {
+                    entry.avg_first_output_ms =
+                        Some((acc.ttft_sum / u128::from(acc.ttft_count)) as u64);
+                }
+                if acc.dur_count > 0 {
+                    entry.avg_duration_ms = Some((acc.dur_sum / u128::from(acc.dur_count)) as u64);
+                    acc.durations.sort_unstable();
+                    entry.p95_duration_ms = percentile_sorted(&acc.durations, 0.95);
+                }
+                if acc.stream_ms_sum >= 100 && acc.stream_out_sum > 0 {
+                    entry.output_tokens_per_sec =
+                        Some((acc.stream_out_sum as f64) / (acc.stream_ms_sum as f64 / 1000.0));
+                }
+            }
+        }
+    }
     let mut stmt = db.prepare(
-        "SELECT name,COUNT(*),COALESCE(SUM(state IN ('failed','unknown')),0) FROM operations
+        "SELECT name,
+                COUNT(*),
+                COALESCE(SUM(state IN ('failed','unknown')),0),
+                COALESCE(SUM(CASE WHEN started_at IS NOT NULL AND finished_at IS NOT NULL AND finished_at >= started_at AND state != 'waiting' THEN finished_at - started_at ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN started_at IS NOT NULL AND finished_at IS NOT NULL AND finished_at >= started_at AND state != 'waiting' THEN 1 ELSE 0 END), 0)
+         FROM operations
          WHERE kind='tool' AND name NOT IN ('job_status','job_output') AND (?1 IS NULL OR created_at>=?1)
          GROUP BY name ORDER BY 2 DESC",
     )?;
     stats.tools = stmt
         .query_map([since], |r| {
+            let total_ms: i64 = r.get(3)?;
+            let timed: u64 = r.get(4)?;
+            let total_duration_ms = total_ms.max(0) as u64;
             Ok(ToolStats {
                 name: r.get(0)?,
                 calls: r.get(1)?,
                 failed: r.get(2)?,
+                avg_duration_ms: (timed > 0).then(|| total_duration_ms / timed),
+                total_duration_ms,
+                timed_calls: timed,
             })
         })?
         .collect::<Result<_, _>>()?;
     stats.tool_calls = stats.tools.iter().map(|tool| tool.calls).sum();
+    {
+        let total_tool_ms: u128 = stats
+            .tools
+            .iter()
+            .map(|t| u128::from(t.total_duration_ms))
+            .sum();
+        let total_tool_timed: u64 = stats.tools.iter().map(|t| t.timed_calls).sum();
+        if total_tool_timed > 0 {
+            stats.avg_tool_ms = Some((total_tool_ms / u128::from(total_tool_timed)) as u64);
+        }
+    }
     let mut stmt = db.prepare(&format!(
         "SELECT workspace,n,{} FROM (SELECT s.workspace,COUNT(*) AS n,MAX(s.updated_at) AS m FROM sessions s
          WHERE (?1 IS NULL OR s.updated_at*1000>=?1) AND {USED_SESSION} GROUP BY s.workspace)",
@@ -774,24 +898,36 @@ pub(crate) fn stats(db: &Connection, days: Option<u32>) -> anyhow::Result<Stats>
                 requests: 0,
                 tokens: 0,
                 last_active: r.get(2)?,
+                avg_request_ms: None,
             })
         })?
         .collect::<Result<_, _>>()?;
     let mut stmt = db.prepare(
-        "SELECT s.workspace,COUNT(*),COALESCE(SUM(u.input+u.cache_read+u.cache_write),0) FROM usage u
+        "SELECT s.workspace,
+                COUNT(*),
+                COALESCE(SUM(u.input+u.cache_read+u.cache_write),0),
+                AVG(CASE WHEN o.state='done' AND o.started_at IS NOT NULL AND o.finished_at IS NOT NULL AND o.finished_at >= o.started_at THEN o.finished_at - o.started_at END)
+         FROM usage u
          JOIN threads t ON t.id=u.thread JOIN sessions s ON s.id=t.session LEFT JOIN operations o ON o.id=u.operation
          WHERE ?1 IS NULL OR o.created_at>=?1 GROUP BY s.workspace",
     )?;
     for row in stmt.query_map([since], |r| {
-        Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?))
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, u64>(1)?,
+            r.get::<_, u64>(2)?,
+            r.get::<_, Option<f64>>(3)?,
+        ))
     })? {
-        let (workspace, requests, tokens) = row?;
+        let (workspace, requests, tokens, avg_ms) = row?;
         if let Some(project) = stats
             .projects
             .iter_mut()
             .find(|project| project.workspace == workspace)
         {
-            (project.requests, project.tokens) = (requests, tokens);
+            project.requests = requests;
+            project.tokens = tokens;
+            project.avg_request_ms = avg_ms.filter(|v| *v >= 0.0).map(|v| v.round() as u64);
         }
     }
     stats
@@ -842,25 +978,667 @@ pub(crate) fn stats(db: &Connection, days: Option<u32>) -> anyhow::Result<Stats>
     stats.activity = stmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<Result<_, _>>()?;
+    let mut stmt = db.prepare(&format!(
+        "SELECT {}/86400 AS day,
+                u.model,
+                COUNT(*) AS requests,
+                COALESCE(SUM(u.input + u.output + u.cache_write + u.cache_read), 0) AS tokens
+         FROM usage u
+         JOIN operations o ON o.id = u.operation
+         WHERE o.created_at IS NOT NULL
+           AND (?1 IS NULL OR o.created_at >= ?1)
+         GROUP BY day, u.model
+         ORDER BY day ASC, requests DESC",
+        local("o.created_at/1000")
+    ))?;
+    stats.model_activity = stmt
+        .query_map([since], |r| {
+            Ok(DailyModelActivity {
+                day: r.get(0)?,
+                model: r.get(1)?,
+                requests: r.get(2)?,
+                tokens: r.get(3)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
     Ok(stats)
+}
+
+fn percentile_sorted(sorted: &[u64], p: f64) -> Option<u64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    let idx = (((sorted.len() - 1) as f64) * p).round() as usize;
+    sorted.get(idx.min(sorted.len() - 1)).copied()
+}
+
+fn short_line(s: &str, max_chars: usize) -> String {
+    let first = s
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("")
+        .trim();
+    let mut out: String = first.chars().take(max_chars).collect();
+    if first.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
+pub(crate) fn session_trace(
+    db: &Connection,
+    session: &SessionId,
+    thread_override: Option<&ThreadId>,
+) -> anyhow::Result<SessionTrace> {
+    // Gather all threads belonging to this session with lightweight counts.
+    let mut stmt = db.prepare(
+        "SELECT t.id,
+                t.name,
+                t.parent_run IS NULL AS is_root,
+                COALESCE(json_extract(t.profile, '$.model'), ''),
+                (SELECT COUNT(*) FROM operations o WHERE o.thread = t.id AND o.kind = 'model' AND o.name IN ('model','compact')),
+                (SELECT COUNT(*) FROM operations o WHERE o.thread = t.id AND o.kind = 'tool' AND o.name NOT IN ('job_status','job_output'))
+         FROM threads t
+         WHERE t.session = ?1
+         ORDER BY is_root DESC, t.rowid ASC",
+    )?;
+    let threads: Vec<TraceThreadSummary> = stmt
+        .query_map([session], |r| {
+            Ok(TraceThreadSummary {
+                id: ThreadId(r.get(0)?),
+                name: r.get(1)?,
+                is_root: r.get::<_, i64>(2)? != 0,
+                model: r.get(3)?,
+                requests: r.get(4)?,
+                tool_calls: r.get(5)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    let target = thread_override
+        .and_then(|tid| threads.iter().find(|t| &t.id == tid))
+        .or_else(|| threads.iter().find(|t| t.is_root))
+        .or_else(|| threads.first())
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("session has no threads"))?;
+
+    // Map runs -> submission prompt preview.
+    let mut run_prompts: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    {
+        let mut stmt = db.prepare(
+            "SELECT COALESCE(run, owner_run), source, text
+             FROM submissions
+             WHERE thread = ?1 AND COALESCE(run, owner_run) IS NOT NULL
+             ORDER BY rowid ASC",
+        )?;
+        for row in stmt.query_map([&target.id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })? {
+            let (run_id, source, text) = row?;
+            let preview = short_line(&text, 120);
+            if preview.is_empty() {
+                continue;
+            }
+            // Prefer human/steering prompt over coordination if multiple exist for a run.
+            if !run_prompts.contains_key(&run_id) || matches!(source.as_str(), "human" | "steering")
+            {
+                run_prompts.insert(run_id, preview);
+            }
+        }
+    }
+
+    // Map operation -> recovery / tool_error text for diagnostics.
+    let mut op_errors: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut thread_retries: u64 = 0;
+    {
+        let mut stmt = db.prepare(
+            "SELECT operation, kind, text
+             FROM entries
+             WHERE thread = ?1 AND kind IN ('recovery', 'tool_error') AND operation IS NOT NULL
+             ORDER BY seq ASC",
+        )?;
+        for row in stmt.query_map([&target.id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })? {
+            let (op_id, kind, text) = row?;
+            if kind == "recovery" && text.starts_with("Model request interrupted") {
+                thread_retries += 1;
+            }
+            op_errors
+                .entry(op_id)
+                .or_insert_with(|| short_line(&text, 200));
+        }
+    }
+
+    // Load runs ordered chronologically.
+    struct RawRun {
+        id: String,
+        state: String,
+        compact_only: bool,
+        failure: Option<String>,
+    }
+    let runs: Vec<RawRun> = {
+        let mut stmt = db.prepare(
+            "SELECT id, state, compact_only, failure
+             FROM runs
+             WHERE thread = ?1
+             ORDER BY ordinal ASC
+             LIMIT 500",
+        )?;
+        let collected = stmt
+            .query_map([&target.id], |r| {
+                Ok(RawRun {
+                    id: r.get(0)?,
+                    state: r.get(1)?,
+                    compact_only: r.get::<_, i64>(2)? != 0,
+                    failure: r.get(3)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        collected
+    };
+
+    // Load all model/compact/tool operations on this thread with optional usage.
+    struct RawOp {
+        id: String,
+        run: String,
+        name: String,
+        kind: String,
+        state: String,
+        created_at: Option<i64>,
+        started_at: Option<i64>,
+        first_output_at: Option<i64>,
+        finished_at: Option<i64>,
+        input_json: String,
+        presentation_json: Option<String>,
+        usage_model: Option<String>,
+        usage_compact: bool,
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_write_tokens: u64,
+        cache_read_tokens: u64,
+    }
+    let mut ops_by_run: std::collections::HashMap<String, Vec<RawOp>> =
+        std::collections::HashMap::new();
+    {
+        let mut stmt = db.prepare(
+            "SELECT o.id, o.run, o.name, o.kind, o.state,
+                    o.created_at, o.started_at, o.first_output_at, o.finished_at,
+                    o.input, o.presentation,
+                    u.model, COALESCE(u.compact, 0),
+                    COALESCE(u.input, 0), COALESCE(u.output, 0),
+                    COALESCE(u.cache_write, 0), COALESCE(u.cache_read, 0)
+             FROM operations o
+             LEFT JOIN usage u ON u.operation = o.id
+             WHERE o.thread = ?1
+               AND NOT (o.kind = 'tool' AND o.name IN ('job_status', 'job_output'))
+               AND NOT (o.kind = 'model' AND o.name = 'context')
+             ORDER BY COALESCE(o.created_at, o.started_at, 0) ASC, o.rowid ASC",
+        )?;
+        for row in stmt.query_map([&target.id], |r| {
+            Ok(RawOp {
+                id: r.get(0)?,
+                run: r.get(1)?,
+                name: r.get(2)?,
+                kind: r.get(3)?,
+                state: r.get(4)?,
+                created_at: r.get(5)?,
+                started_at: r.get(6)?,
+                first_output_at: r.get(7)?,
+                finished_at: r.get(8)?,
+                input_json: r.get(9)?,
+                presentation_json: r.get(10)?,
+                usage_model: r.get(11)?,
+                usage_compact: r.get::<_, i64>(12)? != 0,
+                input_tokens: r.get(13)?,
+                output_tokens: r.get(14)?,
+                cache_write_tokens: r.get(15)?,
+                cache_read_tokens: r.get(16)?,
+            })
+        })? {
+            let op = row?;
+            ops_by_run.entry(op.run.clone()).or_default().push(op);
+        }
+    }
+
+    let mut trace = SessionTrace {
+        session_id: session.clone(),
+        thread_id: target.id.clone(),
+        thread_name: target.name.clone(),
+        is_root_thread: target.is_root,
+        model: target.model.clone(),
+        threads,
+        retries: thread_retries,
+        ..SessionTrace::default()
+    };
+
+    let mut ttft_samples: Vec<u64> = Vec::new();
+    let mut req_samples: Vec<u64> = Vec::new();
+    let mut req_seq: u32 = 0;
+
+    for run in runs {
+        let ops = ops_by_run.remove(&run.id).unwrap_or_default();
+        let prompt = run_prompts.remove(&run.id).unwrap_or_else(|| {
+            if run.compact_only {
+                "Compaction".to_string()
+            } else {
+                String::new()
+            }
+        });
+        if ops.is_empty() && prompt.is_empty() {
+            continue;
+        }
+        let turn_index = (trace.turns.len() + 1) as u32;
+        let turn_start = ops
+            .iter()
+            .filter_map(|o| o.created_at.or(o.started_at))
+            .min()
+            .unwrap_or(0);
+        let turn_end = ops
+            .iter()
+            .filter_map(|o| o.finished_at.or(o.started_at).or(o.created_at))
+            .max()
+            .unwrap_or(turn_start);
+        let mut turn_total_ms = (turn_end - turn_start).max(0) as u64;
+
+        let mut turn_reqs: u64 = 0;
+        let mut turn_tools: u64 = 0;
+        let mut turn_retries: u64 = 0;
+        let mut turn_errors: u64 = 0;
+        let mut turn_input_total: u64 = 0;
+        let mut turn_cache_read: u64 = 0;
+        let mut turn_tokens: u64 = 0;
+        let mut spans: Vec<TraceSpan> = Vec::with_capacity(ops.len());
+
+        for op in ops {
+            let input_val: serde_json::Value =
+                serde_json::from_str(&op.input_json).unwrap_or(serde_json::Value::Null);
+            let pres_val: serde_json::Value = op
+                .presentation_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or(serde_json::Value::Null);
+
+            let op_start = op.created_at.or(op.started_at).unwrap_or(turn_start);
+            let exec_start = op.started_at.unwrap_or(op_start);
+            let op_end = op.finished_at.unwrap_or(exec_start);
+            let offset_ms = (op_start - turn_start).max(0) as u64;
+            let wait_ms = (exec_start - op_start).max(0) as u64;
+            let exec_ms = (op_end - exec_start).max(0) as u64;
+            let duration_ms = (op_end - op_start).max(exec_ms as i64).max(0) as u64;
+            if offset_ms + duration_ms > turn_total_ms {
+                turn_total_ms = offset_ms + duration_ms;
+            }
+
+            let is_model = op.kind == "model";
+            let is_compact = is_model && (op.name == "compact" || op.usage_compact);
+            let failed = matches!(op.state.as_str(), "failed" | "interrupted" | "unknown");
+            let mut error = op_errors.get(&op.id).cloned();
+            if error.is_none() && failed {
+                error = pres_val
+                    .get("summary")
+                    .and_then(|v| v.as_str())
+                    .map(|s| short_line(s, 180))
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| run.failure.as_deref().map(|s| short_line(s, 180)));
+            }
+
+            if is_model {
+                req_seq += 1;
+                turn_reqs += 1;
+                trace.total_requests += 1;
+                if is_compact {
+                    trace.compactions += 1;
+                }
+                if failed {
+                    trace.failed_requests += 1;
+                    turn_errors += 1;
+                    if error
+                        .as_deref()
+                        .is_some_and(|e| e.starts_with("Model request interrupted"))
+                    {
+                        turn_retries += 1;
+                    }
+                }
+                let model = op
+                    .usage_model
+                    .clone()
+                    .or_else(|| {
+                        input_val
+                            .get("model")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_else(|| target.model.clone());
+                if trace.model.is_empty() && !model.is_empty() {
+                    trace.model = model.clone();
+                }
+
+                let ttft_ms = op
+                    .started_at
+                    .zip(op.first_output_at)
+                    .map(|(s, f)| (f - s).max(0) as u64);
+                let stream_ms = match (op.first_output_at, op.finished_at, op.started_at) {
+                    (Some(f), Some(e), _) => (e - f).max(0) as u64,
+                    (None, Some(e), Some(s)) => (e - s).max(0) as u64,
+                    _ => 0,
+                };
+                if !failed && op.started_at.is_some() && op.finished_at.is_some() {
+                    if let Some(t) = ttft_ms {
+                        ttft_samples.push(t);
+                        trace.ttft_ms_total += t;
+                    }
+                    trace.stream_ms_total += stream_ms;
+                    req_samples.push(exec_ms);
+                }
+                trace.wait_ms_total += wait_ms;
+
+                let total_in = op.input_tokens + op.cache_read_tokens + op.cache_write_tokens;
+                let cache_hit_pct = if total_in > 0 {
+                    Some((op.cache_read_tokens as f64 / total_in as f64) * 100.0)
+                } else {
+                    None
+                };
+                let tok_per_sec = if stream_ms >= 80 && op.output_tokens > 0 {
+                    Some(op.output_tokens as f64 / (stream_ms as f64 / 1000.0))
+                } else {
+                    None
+                };
+                trace.usage.input_tokens += op.input_tokens;
+                trace.usage.output_tokens += op.output_tokens;
+                trace.usage.cache_creation_input_tokens += op.cache_write_tokens;
+                trace.usage.cache_read_input_tokens += op.cache_read_tokens;
+
+                turn_input_total += total_in;
+                turn_cache_read += op.cache_read_tokens;
+                turn_tokens += total_in + op.output_tokens;
+
+                let est_in = input_val
+                    .get("estimated_input_tokens")
+                    .and_then(|v| v.as_u64());
+                let meas_in = input_val
+                    .get("measured_input_tokens")
+                    .and_then(|v| v.as_u64());
+                let manifest = input_val
+                    .get("manifest")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| ArtifactId(s.to_string()));
+
+                trace.requests.push(TraceRequestPoint {
+                    index: req_seq,
+                    turn_index,
+                    operation_id: OperationId(op.id.clone()),
+                    model: model.clone(),
+                    is_compact,
+                    failed,
+                    ttft_ms: ttft_ms.unwrap_or(0),
+                    stream_ms,
+                    total_ms: exec_ms.max(duration_ms),
+                    cache_hit_pct,
+                    input_tokens: op.input_tokens,
+                    cache_read_tokens: op.cache_read_tokens,
+                    cache_write_tokens: op.cache_write_tokens,
+                    output_tokens: op.output_tokens,
+                    error: error.clone(),
+                });
+
+                spans.push(TraceSpan {
+                    operation_id: OperationId(op.id),
+                    kind: if is_compact { "compact" } else { "model" }.to_string(),
+                    name: if is_compact { "compact" } else { "model" }.to_string(),
+                    detail: model.clone(),
+                    state: op.state,
+                    failed,
+                    offset_ms,
+                    duration_ms: duration_ms.max(1),
+                    ttft_ms,
+                    wait_ms,
+                    model: Some(model),
+                    input_tokens: op.input_tokens,
+                    cache_read_tokens: op.cache_read_tokens,
+                    cache_write_tokens: op.cache_write_tokens,
+                    output_tokens: op.output_tokens,
+                    cache_hit_pct,
+                    output_tokens_per_sec: tok_per_sec,
+                    estimated_input_tokens: est_in,
+                    measured_input_tokens: meas_in,
+                    exit_code: None,
+                    error,
+                    manifest_artifact: manifest,
+                });
+            } else {
+                turn_tools += 1;
+                trace.total_tool_calls += 1;
+                if failed {
+                    trace.failed_tool_calls += 1;
+                    turn_errors += 1;
+                }
+                if op.state != "waiting" {
+                    trace.tool_exec_ms_total += exec_ms;
+                }
+                trace.wait_ms_total += wait_ms;
+
+                let detail = [
+                    "description",
+                    "path",
+                    "filePath",
+                    "command",
+                    "pattern",
+                    "query",
+                    "url",
+                    "name",
+                ]
+                .iter()
+                .find_map(|k| input_val.get(*k).and_then(|v| v.as_str()))
+                .map(|s| short_line(s, 72))
+                .unwrap_or_default();
+                let exit_code = pres_val.get("exit_code").and_then(|v| v.as_i64());
+
+                spans.push(TraceSpan {
+                    operation_id: OperationId(op.id),
+                    kind: "tool".to_string(),
+                    name: op.name,
+                    detail,
+                    state: op.state,
+                    failed,
+                    offset_ms,
+                    duration_ms: duration_ms.max(1),
+                    ttft_ms: None,
+                    wait_ms,
+                    model: None,
+                    input_tokens: 0,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    output_tokens: 0,
+                    cache_hit_pct: None,
+                    output_tokens_per_sec: None,
+                    estimated_input_tokens: None,
+                    measured_input_tokens: None,
+                    exit_code,
+                    error,
+                    manifest_artifact: None,
+                });
+            }
+        }
+
+        trace.total_wall_ms += turn_total_ms;
+        let turn_cache_pct = if turn_input_total > 0 {
+            Some((turn_cache_read as f64 / turn_input_total as f64) * 100.0)
+        } else {
+            None
+        };
+
+        trace.turns.push(TraceTurn {
+            index: turn_index,
+            run_id: run.id,
+            prompt,
+            state: run.state,
+            started_at_ms: turn_start,
+            total_ms: turn_total_ms,
+            requests: turn_reqs,
+            tool_calls: turn_tools,
+            retries: turn_retries,
+            errors: turn_errors,
+            cache_hit_pct: turn_cache_pct,
+            tokens: turn_tokens,
+            spans,
+        });
+    }
+
+    ttft_samples.sort_unstable();
+    req_samples.sort_unstable();
+    trace.p50_first_output_ms = percentile_sorted(&ttft_samples, 0.50);
+    trace.p95_request_ms = percentile_sorted(&req_samples, 0.95);
+
+    Ok(trace)
 }
 
 pub(crate) fn thread_details(
     db: &Connection,
     session: &SessionId,
 ) -> anyhow::Result<Vec<ThreadDetails>> {
-    let mut stmt=db.prepare("WITH RECURSIVE family(id,depth) AS (SELECT id,0 FROM threads WHERE session=?1 AND parent_run IS NULL UNION ALL SELECT t.id,f.depth+1 FROM threads t JOIN runs r ON r.id=t.parent_run JOIN family f ON f.id=r.thread WHERE t.session=?1) SELECT t.id,t.rowid,f.depth,o.id FROM threads t JOIN family f ON f.id=t.id LEFT JOIN agents a ON a.thread=t.id LEFT JOIN operations o ON o.id=a.operation AND o.name='workflow' ORDER BY t.rowid DESC LIMIT 1000")?;
+    let mut stmt=db.prepare("WITH RECURSIVE family(id,depth) AS (SELECT id,0 FROM threads WHERE session=?1 AND parent_run IS NULL UNION ALL SELECT t.id,f.depth+1 FROM threads t JOIN runs r ON r.id=t.parent_run JOIN family f ON f.id=r.thread WHERE t.session=?1) SELECT t.id,t.rowid,f.depth FROM threads t JOIN family f ON f.id=t.id ORDER BY t.rowid DESC LIMIT 1000")?;
     let details = stmt
         .query_map([session], |r| {
             Ok(ThreadDetails {
                 thread: ThreadId(r.get(0)?),
                 launch_sequence: r.get(1)?,
                 depth: r.get(2)?,
-                workflow_operation: r.get::<_, Option<String>>(3)?.map(OperationId),
             })
         })?
         .collect::<Result<_, _>>()?;
     Ok(details)
+}
+
+fn empty_session_predicate(session_expr: &str) -> String {
+    format!(
+        "NOT EXISTS(SELECT 1 FROM entries e JOIN threads t ON t.id=e.thread WHERE t.session={session_expr} AND e.kind IN ('submission','assistant')) \
+         AND NOT EXISTS(SELECT 1 FROM submissions sub JOIN threads t ON t.id=sub.thread WHERE t.session={session_expr}) \
+         AND NOT EXISTS(SELECT 1 FROM runs r JOIN threads t ON t.id=r.thread WHERE t.session={session_expr}) \
+         AND NOT EXISTS(SELECT 1 FROM operations o JOIN threads t ON t.id=o.thread WHERE t.session={session_expr}) \
+         AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.session={session_expr}) \
+         AND NOT EXISTS(SELECT 1 FROM threads t WHERE t.session={session_expr} AND t.parent_run IS NOT NULL)"
+    )
+}
+
+fn delete_empty_session_in_store(store: &mut Store, session: &SessionId) -> anyhow::Result<bool> {
+    let tx = store
+        .db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let exists_and_empty: bool = tx.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.id=?1 AND {})",
+            empty_session_predicate("s.id")
+        ),
+        [session],
+        |r| r.get(0),
+    )?;
+    if !exists_and_empty {
+        return Ok(false);
+    }
+    tx.execute(
+        "DELETE FROM entries WHERE thread IN (SELECT id FROM threads WHERE session=?1)",
+        [session],
+    )?;
+    tx.execute(
+        "DELETE FROM working WHERE thread IN (SELECT id FROM threads WHERE session=?1)",
+        [session],
+    )?;
+    tx.execute(
+        "DELETE FROM model_context WHERE thread IN (SELECT id FROM threads WHERE session=?1)",
+        [session],
+    )?;
+    tx.execute(
+        "DELETE FROM compactions WHERE thread IN (SELECT id FROM threads WHERE session=?1)",
+        [session],
+    )?;
+    tx.execute(
+        "DELETE FROM todos WHERE thread IN (SELECT id FROM threads WHERE session=?1)",
+        [session],
+    )?;
+    tx.execute(
+        "DELETE FROM coordination WHERE source IN (SELECT id FROM threads WHERE session=?1) OR destination IN (SELECT id FROM threads WHERE session=?1)",
+        [session],
+    )?;
+    tx.execute(
+        "DELETE FROM agents WHERE thread IN (SELECT id FROM threads WHERE session=?1)",
+        [session],
+    )?;
+    tx.execute(
+        "DELETE FROM contexts WHERE thread IN (SELECT id FROM threads WHERE session=?1)",
+        [session],
+    )?;
+    tx.execute("DELETE FROM session_titles WHERE session=?1", [session])?;
+    tx.execute(
+        "DELETE FROM changes WHERE reference=?1 OR thread IN (SELECT id FROM threads WHERE session=?1)",
+        [session],
+    )?;
+    tx.execute("DELETE FROM session_owners WHERE session=?1", [session])?;
+    tx.execute("DELETE FROM session_changes WHERE session=?1", [session])?;
+    tx.execute("DELETE FROM threads WHERE session=?1", [session])?;
+    let deleted = tx.execute("DELETE FROM sessions WHERE id=?1", [session])? > 0;
+    tx.commit()?;
+    Ok(deleted)
+}
+
+/// Deletes `session` from `database` if it has no messages, runs, submissions, operations,
+/// jobs, or child threads and is not currently claimed by any live process.
+pub fn delete_if_empty(database: &Path, session: &SessionId) -> anyhow::Result<bool> {
+    if !database.is_file() {
+        return Ok(false);
+    }
+    let path = crate::ownership::canonical_database_path(database)?;
+    let Ok(claim) = crate::SessionClaim::acquire(&path, session.clone()) else {
+        return Ok(false);
+    };
+    let mut store = Store::open(&path)?;
+    let deleted = delete_empty_session_in_store(&mut store, session)?;
+    drop(store);
+    drop(claim);
+    if deleted {
+        let _ = std::fs::remove_file(crate::ownership::session_lock_path(&path, session));
+    }
+    Ok(deleted)
+}
+
+/// Deletes abandoned 0-message sessions from `database`, skipping any session in `exclude`
+/// or currently claimed by a live process.
+pub fn prune_empty_sessions(
+    database: &Path,
+    exclude: &std::collections::HashSet<String>,
+) -> anyhow::Result<usize> {
+    if !database.is_file() {
+        return Ok(0);
+    }
+    let catalog = SessionCatalog::open(database)?;
+    let candidates: Vec<SessionId> = {
+        let mut stmt = catalog.store.db.prepare(&format!(
+            "SELECT s.id FROM sessions s WHERE {}",
+            empty_session_predicate("s.id")
+        ))?;
+        let rows = stmt.query_map([], |r| Ok(SessionId(r.get(0)?)))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    drop(catalog);
+    let mut pruned = 0usize;
+    for session in candidates {
+        if exclude.contains(&session.0) {
+            continue;
+        }
+        if delete_if_empty(database, &session).unwrap_or(false) {
+            pruned += 1;
+        }
+    }
+    Ok(pruned)
 }
 
 pub(crate) fn record_usage(
@@ -987,5 +1765,170 @@ mod tests {
         assert!(seqs.iter().any(|&s| s < target_seq));
         assert!(seqs.iter().any(|&s| s > target_seq));
         assert!(seqs.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn empty_sessions_can_be_excluded_deleted_and_pruned() {
+        let (dir, mut store, s_with_msg, models) = crate::store::tests::fixture();
+        let path = dir.0.join("lab.db");
+        let empty1 = store
+            .command(
+                &Command::CreateSession {
+                    id: CommandId::new(),
+                    workspace: dir.0.to_string_lossy().into_owned(),
+                    profile: Profile {
+                        model: models[0].id.clone(),
+                        instructions: String::new(),
+                        read_only: false,
+                        max_requests: 32,
+                        reasoning: bob_types::ReasoningEffort::Off,
+                    },
+                    policy: Policy::default(),
+                },
+                &models,
+            )
+            .unwrap();
+        let empty2 = store
+            .command(
+                &Command::CreateSession {
+                    id: CommandId::new(),
+                    workspace: dir.0.to_string_lossy().into_owned(),
+                    profile: Profile {
+                        model: models[0].id.clone(),
+                        instructions: String::new(),
+                        read_only: false,
+                        max_requests: 32,
+                        reasoning: bob_types::ReasoningEffort::Off,
+                    },
+                    policy: Policy::default(),
+                },
+                &models,
+            )
+            .unwrap();
+        {
+            let tx = store.db.transaction().unwrap();
+            entry(
+                &tx,
+                &s_with_msg.thread,
+                "submission",
+                "hello world",
+                EntryData::default(),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        drop(store);
+
+        let catalog = SessionCatalog::open(&path).unwrap();
+        let all = catalog.sessions(SessionQuery::default()).unwrap();
+        assert_eq!(all.sessions.len(), 3);
+        let non_empty = catalog
+            .sessions(SessionQuery {
+                exclude_empty: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(non_empty.sessions.len(), 1);
+        assert_eq!(non_empty.sessions[0].id, s_with_msg.session);
+        drop(catalog);
+
+        // Non-empty session is never deleted.
+        assert!(!delete_if_empty(&path, &s_with_msg.session).unwrap());
+        // A claimed empty session is skipped.
+        let claim = crate::SessionClaim::acquire(&path, empty1.session.clone()).unwrap();
+        assert!(!delete_if_empty(&path, &empty1.session).unwrap());
+        // Pruning deletes only unclaimed, non-excluded empty sessions.
+        let pruned = prune_empty_sessions(&path, &std::collections::HashSet::new()).unwrap();
+        assert_eq!(pruned, 1);
+        drop(claim);
+        // Once released, empty1 can be deleted cleanly.
+        assert!(delete_if_empty(&path, &empty1.session).unwrap());
+
+        let catalog = SessionCatalog::open(&path).unwrap();
+        let remaining = catalog.sessions(SessionQuery::default()).unwrap();
+        assert_eq!(remaining.sessions.len(), 1);
+        assert_eq!(remaining.sessions[0].id, s_with_msg.session);
+        assert!(!remaining.sessions.iter().any(|s| s.id == empty2.session));
+    }
+
+    #[test]
+    fn stats_durations_model_activity_and_session_trace() {
+        let (_dir, store, snap, _models) = crate::store::tests::fixture();
+        let db = &store.db;
+        let tid = &snap.thread;
+        let sid = &snap.session;
+
+        // Insert a run, submission, model op with usage & timing, and a tool op with timing.
+        db.execute(
+            "INSERT INTO runs(ordinal,id,thread,state,requests) VALUES(1,'run-1',?1,'completed',1)",
+            [tid],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO submissions(id,thread,source,text,state,run) VALUES('sub-1',?1,'human','Inspect stats telemetry','done','run-1')",
+            [tid],
+        )
+        .unwrap();
+        let now_ms: i64 = db
+            .query_row("SELECT unixepoch()*1000", [], |r| r.get(0))
+            .unwrap();
+        db.execute(
+            "INSERT INTO operations(id,run,thread,name,kind,input,state,created_at,started_at,first_output_at,finished_at)
+             VALUES('op-m1','run-1',?1,'model','model','{\"model\":\"copilot:claude-opus-4.6\",\"estimated_input_tokens\":900,\"measured_input_tokens\":1000}','done',?2,?3,?4,?5)",
+            params![tid, now_ms - 5000, now_ms - 4900, now_ms - 3900, now_ms - 1900],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO usage(operation,thread,model,compact,input,output,cache_write,cache_read)
+             VALUES('op-m1',?1,'copilot:claude-opus-4.6',0,100,200,100,800)",
+            [tid],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO operations(id,run,thread,name,kind,input,state,created_at,started_at,finished_at)
+             VALUES('op-t1','run-1',?1,'read_file','tool','{\"path\":\"src/lib.rs\"}','done',?2,?3,?4)",
+            params![tid, now_ms - 1800, now_ms - 1750, now_ms - 1500],
+        )
+        .unwrap();
+
+        let st = stats(db, Some(30)).unwrap();
+        assert_eq!(st.avg_first_output_ms, Some(1000));
+        assert_eq!(st.avg_request_ms, Some(3000));
+        assert_eq!(st.avg_tool_ms, Some(250));
+        assert_eq!(st.model_activity.len(), 1);
+        assert_eq!(st.model_activity[0].model, "copilot:claude-opus-4.6");
+        assert_eq!(st.model_activity[0].requests, 1);
+        assert_eq!(st.model_activity[0].tokens, 1200);
+        let m = st
+            .models
+            .iter()
+            .find(|m| m.model == "copilot:claude-opus-4.6")
+            .unwrap();
+        assert_eq!(m.avg_first_output_ms, Some(1000));
+        assert_eq!(m.avg_duration_ms, Some(3000));
+        assert_eq!(m.p95_duration_ms, Some(3000));
+        assert!((m.output_tokens_per_sec.unwrap() - 100.0).abs() < 0.5);
+        let t = st.tools.iter().find(|t| t.name == "read_file").unwrap();
+        assert_eq!(t.avg_duration_ms, Some(250));
+        assert_eq!(t.timed_calls, 1);
+
+        let tr = session_trace(db, sid, None).unwrap();
+        assert_eq!(tr.total_requests, 1);
+        assert_eq!(tr.total_tool_calls, 1);
+        assert_eq!(tr.p50_first_output_ms, Some(1000));
+        assert_eq!(tr.p95_request_ms, Some(3000));
+        assert_eq!(tr.ttft_ms_total, 1000);
+        assert_eq!(tr.stream_ms_total, 2000);
+        assert_eq!(tr.tool_exec_ms_total, 250);
+        assert_eq!(tr.wait_ms_total, 150);
+        assert_eq!(tr.requests.len(), 1);
+        assert!((tr.requests[0].cache_hit_pct.unwrap() - 80.0).abs() < 0.1);
+        assert_eq!(tr.turns.len(), 1);
+        assert_eq!(tr.turns[0].prompt, "Inspect stats telemetry");
+        assert_eq!(tr.turns[0].spans.len(), 2);
+        assert_eq!(tr.turns[0].spans[0].kind, "model");
+        assert_eq!(tr.turns[0].spans[0].measured_input_tokens, Some(1000));
+        assert_eq!(tr.turns[0].spans[1].name, "read_file");
+        assert_eq!(tr.turns[0].spans[1].detail, "src/lib.rs");
     }
 }

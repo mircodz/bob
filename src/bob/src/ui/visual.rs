@@ -89,7 +89,7 @@ pub(super) async fn wait(deadline: Option<Instant>) {
 
 pub(super) fn refresh_reply(reply: &Reply) -> bool {
     match reply {
-        Reply::View { .. } | Reply::Metadata { .. } | Reply::Workflow(_) | Reply::Inline(_) => true,
+        Reply::View { .. } | Reply::Metadata { .. } | Reply::Inline(_) => true,
         Reply::Runtime { reply, .. } => refresh_reply(reply),
         _ => false,
     }
@@ -136,7 +136,6 @@ impl App {
         self.sidebar.hash(&mut hash);
         self.show_todos.hash(&mut hash);
         std::mem::discriminant(&self.focus).hash(&mut hash);
-        self.workflows.visual_revision().hash(&mut hash);
         self.stats
             .as_ref()
             .map(super::stats::StatsView::visual_revision)
@@ -192,11 +191,7 @@ impl App {
             pane.notices.len().hash(&mut hash);
             pane.receipt.as_ref().map(|(_, time)| time).hash(&mut hash);
             pane.view.is_some().hash(&mut hash);
-            if pane.before.is_none()
-                && self.focus != Focus::Inspector
-                && !self.workflows.inspecting()
-                && self.stats.is_none()
-            {
+            if pane.before.is_none() && self.focus != Focus::Inspector && self.stats.is_none() {
                 if let (Some(snapshot), Some(thread)) = (&self.live_snapshot, &self.selected) {
                     for attempt in &snapshot.attempts {
                         if &attempt.thread == thread
@@ -297,7 +292,7 @@ impl App {
         let (Some(thread), Some(pane)) = (&self.selected, self.pane()) else {
             return None;
         };
-        if pane.before.is_some() || self.focus == Focus::Inspector || self.workflows.inspecting() {
+        if pane.before.is_some() || self.focus == Focus::Inspector {
             return None;
         }
         let visible = |attempt: &&std::sync::Arc<bob_kernel::LiveAttempt>| {
@@ -350,7 +345,6 @@ impl App {
             .find(|thread| Some(&thread.id) == self.selected.as_ref());
         let has_activity = pane.before.is_none()
             && self.focus != Focus::Inspector
-            && !self.workflows.inspecting()
             && self.stats.is_none()
             && pane.permission.is_none()
             && pane.question.is_none()

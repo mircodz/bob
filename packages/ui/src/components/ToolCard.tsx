@@ -11,6 +11,7 @@ import {
   isMarkdownTool,
   isRedundantToolSummary,
 } from "../utils/format";
+import { highlightCode, highlightCodeLines, languageForPath } from "../utils/highlight";
 import { Markdown } from "./Markdown";
 
 interface ToolCardProps {
@@ -25,6 +26,84 @@ interface ToolCardProps {
 }
 
 const FILE_DIFF_TOOLS = new Set(["edit_file", "multi_edit", "write_file", "create_file"]);
+const NUMBERED_LINE_RE = /^(\s*\d+)\t(.*)$/;
+
+interface ParsedReadOutput {
+  codeLines: Array<{ num: string; text: string }>;
+  trailers: string[];
+}
+
+function parseReadOutput(body: string): ParsedReadOutput | null {
+  const rawLines = body.split("\n");
+  const codeLines: Array<{ num: string; text: string }> = [];
+  const trailers: string[] = [];
+  let inTrailers = false;
+
+  for (const line of rawLines) {
+    if (!inTrailers) {
+      const m = NUMBERED_LINE_RE.exec(line);
+      if (m) {
+        codeLines.push({ num: m[1].trim(), text: m[2] });
+        continue;
+      }
+      if (codeLines.length === 0) {
+        return null;
+      }
+      inTrailers = true;
+    }
+    if (line.trim().length > 0 || trailers.length > 0) {
+      trailers.push(line);
+    }
+  }
+
+  return codeLines.length > 0 ? { codeLines, trailers } : null;
+}
+
+function renderReadCode(
+  body: string,
+  filePath?: string | null
+): React.ReactNode | null {
+  const lang = languageForPath(filePath);
+  const parsed = parseReadOutput(body);
+  if (parsed) {
+    const highlighted = highlightCodeLines(
+      parsed.codeLines.map((l) => l.text),
+      lang
+    );
+    return (
+      <div className="read-code-box hljs">
+        {parsed.codeLines.map((line, i) => (
+          <div key={i} className="read-code-row">
+            <span className="read-line-num">{line.num}</span>
+            {highlighted && highlighted[i] !== undefined ? (
+              <span
+                className="read-line-text"
+                dangerouslySetInnerHTML={{ __html: highlighted[i] || " " }}
+              />
+            ) : (
+              <span className="read-line-text">{line.text || " "}</span>
+            )}
+          </div>
+        ))}
+        {parsed.trailers.length > 0 && (
+          <div className="read-code-trailer">{parsed.trailers.join("\n").trimEnd()}</div>
+        )}
+      </div>
+    );
+  }
+  const highlighted = highlightCode(body, lang);
+  if (highlighted) {
+    return (
+      <pre className="tool-output-pre">
+        <code
+          className="hljs"
+          dangerouslySetInnerHTML={{ __html: highlighted }}
+        />
+      </pre>
+    );
+  }
+  return null;
+}
 
 function bulletClass(state: OperationState, isErrorKind: boolean): string {
   if (isErrorKind || state === "failed" || state === "unknown") return "failed";
@@ -215,6 +294,27 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
       return formatToolBody(tool.name, rawBody, isError);
     }, [diffPreview, expanded, isError, rawBody, tool.name]);
 
+    const isBashTool = tool.name === "bash" || tool.name === "shell";
+    const bashCommand = useMemo(() => {
+      if (!isBashTool) return null;
+      const cmd = tool.input_preview?.command;
+      return typeof cmd === "string" && cmd.trim().length > 0 ? cmd : null;
+    }, [isBashTool, tool.input_preview]);
+
+    const bashCommandHtml = useMemo(() => {
+      if (!expanded || !bashCommand) return null;
+      return highlightCode(bashCommand, "bash");
+    }, [bashCommand, expanded]);
+
+    const readPreview = useMemo(() => {
+      if (!expanded || isError || tool.name !== "read_file" || !formattedBody) {
+        return null;
+      }
+      const path =
+        typeof tool.input_preview?.path === "string" ? tool.input_preview.path : null;
+      return renderReadCode(formattedBody, path);
+    }, [expanded, formattedBody, isError, tool.input_preview, tool.name]);
+
     const hasExpandable = Boolean(
       FILE_DIFF_TOOLS.has(tool.name) ||
         pres?.body_preview ||
@@ -353,27 +453,59 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
           <div className="tool-summary-line">{summaryText}</div>
         )}
 
-        {expanded && (
-          <div className="tool-body">
-            {loading ? (
-              <div style={{ color: "var(--text-3)" }}>Loading output…</div>
-            ) : diffPreview ? (
-              diffPreview
-            ) : formattedBody ? (
-              renderAsMarkdown ? (
-                <div className="tool-markdown-body">
-                  <Markdown content={formattedBody} />
-                </div>
+        {expanded &&
+          (isBashTool && bashCommand ? (
+            <div className="tool-body tool-body-bash">
+              <div className="bash-cmd-part">
+                <pre className="tool-output-pre">
+                  {bashCommandHtml ? (
+                    <code
+                      className="hljs"
+                      dangerouslySetInnerHTML={{ __html: bashCommandHtml }}
+                    />
+                  ) : (
+                    bashCommand
+                  )}
+                </pre>
+              </div>
+              <div className="bash-divider" />
+              <div className="bash-out-part">
+                {loading ? (
+                  <div style={{ color: "var(--text-3)" }}>Loading output…</div>
+                ) : formattedBody ? (
+                  <pre className="tool-output-pre">{formattedBody}</pre>
+                ) : (
+                  <div style={{ color: "var(--text-3)" }}>
+                    {tool.state === "started" || tool.state === "waiting"
+                      ? "Running…"
+                      : "(no output)"}
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="tool-body">
+              {loading ? (
+                <div style={{ color: "var(--text-3)" }}>Loading output…</div>
+              ) : diffPreview ? (
+                diffPreview
+              ) : readPreview ? (
+                readPreview
+              ) : formattedBody ? (
+                renderAsMarkdown ? (
+                  <div className="tool-markdown-body">
+                    <Markdown content={formattedBody} />
+                  </div>
+                ) : (
+                  <pre className="tool-output-pre">{formattedBody}</pre>
+                )
               ) : (
-                <pre className="tool-output-pre">{formattedBody}</pre>
-              )
-            ) : (
-              <pre className="tool-output-pre">
-                {formatToolInputFallback(tool.name, tool.input_preview, tool.state)}
-              </pre>
-            )}
-          </div>
-        )}
+                <pre className="tool-output-pre">
+                  {formatToolInputFallback(tool.name, tool.input_preview, tool.state)}
+                </pre>
+              )}
+            </div>
+          ))}
       </div>
     );
   }

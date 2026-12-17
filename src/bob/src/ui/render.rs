@@ -1229,7 +1229,6 @@ fn error_rows(error: &str, width: u16) -> Vec<Row> {
 }
 
 pub(super) fn draw(frame: &mut Frame, app: &mut App) {
-    app.sync_workflow_scope();
     app.focus_active_prompt();
     let area = frame.area();
     app.size = area;
@@ -1356,7 +1355,6 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
         .filter(|_| {
             !has_prompt
                 && app.focus != Focus::Inspector
-                && !app.workflows.inspecting()
                 && app.pane().is_some_and(|pane| pane.before.is_none())
         })
         .and_then(|thread| {
@@ -1383,8 +1381,6 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
                     && (app.picker.is_some() || !app.completion.items.is_empty())
                 {
                     "^X stop · esc close"
-                } else if app.workflows.has_back() {
-                    "^X stop · esc back"
                 } else if thread.parent_thread.is_some() {
                     "^X stop · esc main"
                 } else if app.focus == Focus::Sidebar {
@@ -1569,8 +1565,6 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
                 pane.inspector_rendered = Some(cache);
             }
         }
-    } else if app.workflows.inspecting() {
-        workflow::draw(frame, app, transcript_area, &mut hits);
     } else if let Some(pane) = app.pane_mut() {
         super::inline::handoff(pane);
         if let Some(thread) = &selected_id {
@@ -1913,27 +1907,6 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
     }
     let band = inset(composer, BAND_INSET);
     frame.render_widget(Block::default().style(text().bg(Palette::INPUT_BG())), band);
-    if app.workflows.inspecting() && composer.height > 0 {
-        let destination = app
-            .threads
-            .iter()
-            .find(|thread| Some(&thread.id) == app.selected.as_ref())
-            .map_or("conversation", |thread| {
-                if thread.parent_thread.is_none() {
-                    "main"
-                } else {
-                    thread.name.as_str()
-                }
-            });
-        frame.render_widget(
-            Paragraph::new(bob_ui::widgets::fit_text(
-                &format!("Message to {} · Tab compose · Esc back", safe(destination)),
-                band.width as usize,
-            ))
-            .style(text().fg(Palette::ACCENT()).bg(Palette::INPUT_BG())),
-            Rect::new(band.x, composer.y, band.width, 1),
-        );
-    }
     let start_row = bob_ui::widgets::keep_visible(
         app.draft_mut().scroll,
         cursor_row,
@@ -2164,14 +2137,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
             );
         }
     }
-    if side > 0
-        && !workflow::draw_sidebar(
-            frame,
-            app,
-            Rect::new(main.right(), area.y, side, area.height),
-            &mut hits,
-        )
-    {
+    if side > 0 {
         let sidebar = Rect::new(main.right(), area.y, side, area.height);
         let bg = Style::default().bg(Palette::INPUT_BG());
         frame.render_widget(ratatui::widgets::Clear, sidebar);

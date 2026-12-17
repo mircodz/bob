@@ -321,7 +321,6 @@ pub(crate) fn internal_capabilities(name: &str) -> Option<ToolCapabilities> {
             | "stop_agent"
             | "job_status"
             | "job_output"
-            | "workflow"
     )
     .then(|| ToolCapabilities {
         mutates_state: true,
@@ -628,7 +627,7 @@ mod tests {
             assert!(!capability.mutates_state);
             assert!(!capability.mutates_workspace);
             assert!(!capability.executes_process);
-            for role in ["root", "collaborator", "task", "workflow", "explore"] {
+            for role in ["root", "collaborator", "task", "explore"] {
                 assert!(crate::delegation::allowed(role, name));
             }
             for mode in [PermissionMode::Normal, PermissionMode::Plan] {

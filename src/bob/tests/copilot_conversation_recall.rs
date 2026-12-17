@@ -149,7 +149,6 @@ fn permissions(executor: &dyn Executor) -> PermissionPolicy {
             "spawn_agent",
             "task",
             "explore",
-            "workflow",
             "list_agents",
             "send_message",
             "wait_agent",

@@ -763,11 +763,13 @@ mod tests {
     mod requests {
         use super::*;
         use crate::auth::StaticKey;
-        use crate::test_support::http::{all_content_blocks, assert_workflow_tool, workflow_spec};
+        use crate::test_support::http::{
+            all_content_blocks, assert_nested_schema_tool, nested_schema_tool_spec,
+        };
 
         #[tokio::test]
-        async fn workflow_request_preserves_details_without_root_combiners() {
-            let spec = workflow_spec();
+        async fn nested_schema_request_preserves_details_without_root_combiners() {
+            let spec = nested_schema_tool_spec();
             let provider = ResponsesProvider::with_auth(
                 "gpt-5".into(),
                 "https://example.invalid".into(),
@@ -797,7 +799,7 @@ mod tests {
             let tool = &payload["tools"][0];
             assert_eq!(tool["type"], "function");
             assert_eq!(tool["strict"], false);
-            assert_workflow_tool(tool, "parameters", &spec);
+            assert_nested_schema_tool(tool, "parameters", &spec);
         }
 
         #[test]

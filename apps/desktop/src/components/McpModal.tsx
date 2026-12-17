@@ -29,7 +29,8 @@ import {
 interface McpModalProps {
   workspace?: string | null;
   sessionId?: string | null;
-  onClose: () => void;
+  onClose?: () => void;
+  embedded?: boolean;
 }
 
 interface EnvRow {
@@ -76,6 +77,7 @@ export const McpModal: React.FC<McpModalProps> = ({
   workspace,
   sessionId,
   onClose,
+  embedded = false,
 }) => {
   const [snapshot, setSnapshot] = useState<McpSnapshotDto | null>(null);
   const [loading, setLoading] = useState(true);
@@ -357,12 +359,11 @@ export const McpModal: React.FC<McpModalProps> = ({
     });
   };
 
-  return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div
-        className="modal-card mcp-modal"
-        onClick={(e) => e.stopPropagation()}
-      >
+  const content = (
+    <div
+      className={embedded ? "settings-panel-stack mcp-embedded" : "modal-card mcp-modal"}
+      onClick={embedded ? undefined : (e) => e.stopPropagation()}
+    >
         {/* Header */}
         <div className="mcp-modal-head">
           <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
@@ -430,14 +431,16 @@ export const McpModal: React.FC<McpModalProps> = ({
                 </button>
               </>
             )}
-            <button
-              type="button"
-              className="btn-ghost"
-              style={{ width: 26, height: 26, padding: 0 }}
-              onClick={onClose}
-            >
-              <X size={15} />
-            </button>
+            {!embedded && onClose && (
+              <button
+                type="button"
+                className="btn-ghost"
+                style={{ width: 26, height: 26, padding: 0 }}
+                onClick={onClose}
+              >
+                <X size={15} />
+              </button>
+            )}
           </div>
         </div>
 
@@ -1066,6 +1069,12 @@ export const McpModal: React.FC<McpModalProps> = ({
           </div>
         )}
       </div>
+  );
+
+  if (embedded) return content;
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      {content}
     </div>
   );
 };

@@ -116,8 +116,15 @@ pub async fn finish_login<F: FnMut()>(device: &DeviceCode, mut on_wait: F) -> an
 pub fn is_logged_in() -> bool {
     AuthStore::load()
         .get("openai")
-        .map(|c| !c.token.is_empty())
+        .map(|c| !c.token.is_empty() && !c.is_api_key())
         .unwrap_or(false)
+}
+
+pub fn stored_api_key() -> Option<(String, Option<String>)> {
+    AuthStore::load()
+        .get("openai")
+        .filter(|c| c.is_api_key() && !c.token.is_empty())
+        .map(|c| (c.token.clone(), c.base_url().map(str::to_string)))
 }
 
 /// Return a valid access token, refreshing via /oauth/token if expired.

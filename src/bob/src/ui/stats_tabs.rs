@@ -245,6 +245,7 @@ fn grouped_tools(raw: &[ToolStats]) -> Vec<ToolStats> {
             name,
             calls,
             failed,
+            ..Default::default()
         })
         .collect();
     list.sort_by(|a, b| {
@@ -765,12 +766,14 @@ mod tests {
                         cache_creation_input_tokens: 0,
                         cache_read_input_tokens: 1_540_000_000,
                     },
+                    ..Default::default()
                 },
                 ModelStats {
                     model: "copilot:grok-4.7".into(),
                     requests: 25,
                     failed: 0,
                     usage: Usage::default(),
+                    ..Default::default()
                 },
             ],
             tools: vec![
@@ -778,31 +781,37 @@ mod tests {
                     name: "bash".into(),
                     calls: 2_930,
                     failed: 69,
+                    ..Default::default()
                 },
                 ToolStats {
                     name: "edit_file".into(),
                     calls: 600,
                     failed: 50,
+                    ..Default::default()
                 },
                 ToolStats {
                     name: "multi_edit".into(),
                     calls: 201,
                     failed: 19,
+                    ..Default::default()
                 },
                 ToolStats {
                     name: "write_file".into(),
                     calls: 80,
                     failed: 5,
+                    ..Default::default()
                 },
                 ToolStats {
                     name: "create_file".into(),
                     calls: 28,
                     failed: 2,
+                    ..Default::default()
                 },
                 ToolStats {
                     name: "lsp".into(),
                     calls: 18,
                     failed: 11,
+                    ..Default::default()
                 },
             ],
             projects: vec![
@@ -812,6 +821,7 @@ mod tests {
                     requests: 5_322,
                     tokens: 1_410_000_000,
                     last_active: today * 86_400 + 43_320,
+                    ..Default::default()
                 },
                 ProjectStats {
                     workspace: "/work/ofbot".into(),
@@ -819,9 +829,11 @@ mod tests {
                     requests: 581,
                     tokens: 160_000_000,
                     last_active: (today - 5) * 86_400 + 83_640,
+                    ..Default::default()
                 },
             ],
             session_list: Vec::new(),
+            ..Default::default()
         }
     }
 

@@ -2,7 +2,7 @@ use crate::{
     ApprovalOptions, ArtifactId, AttachmentData, CommandId, ContextSnapshot, ControlSnapshot,
     Executor, JobId, JobSummary, MetadataSnapshot, ModelCatalogEntry, OperationId, QueueSnapshot,
     QueuedInput, SessionId, SessionPage, SessionQuery, SessionSnapshot, TextPage, ThreadDetails,
-    ThreadId, ToolDescriptor, UsageSnapshot, View, WorkflowQuery, WorkflowQueryResult,
+    ThreadId, ToolDescriptor, UsageSnapshot, View,
 };
 use anyhow::{ensure, Context};
 use rusqlite::{params, Connection, OpenFlags};
@@ -66,11 +66,6 @@ enum Input {
         oneshot::Sender<anyhow::Result<String>>,
     ),
     Attachment(ArtifactId, oneshot::Sender<anyhow::Result<AttachmentData>>),
-    WorkflowQuery(
-        SessionId,
-        WorkflowQuery,
-        oneshot::Sender<anyhow::Result<WorkflowQueryResult>>,
-    ),
     Jobs(SessionId, oneshot::Sender<anyhow::Result<Vec<JobSummary>>>),
     Queue(ThreadId, oneshot::Sender<anyhow::Result<Vec<QueuedInput>>>),
     QueueSnapshot(
@@ -189,10 +184,6 @@ impl Reader {
                     Input::Attachment(id, reply) => {
                         if reply.is_closed() { continue; }
                         let _ = reply.send(crate::attachments::load_attachment(&store.db, &id));
-                    }
-                    Input::WorkflowQuery(session, query, reply) => {
-                        if reply.is_closed() { continue; }
-                        let _ = reply.send(crate::workflow_view::query(&store.db, &session, &query));
                     }
                     Input::Jobs(session, reply) => {
                         if reply.is_closed() { continue; }
@@ -413,18 +404,6 @@ impl Reader {
     pub(crate) async fn attachment(&self, id: ArtifactId) -> anyhow::Result<AttachmentData> {
         let (tx, rx) = oneshot::channel();
         self.tx.send(Input::Attachment(id, tx)).await?;
-        rx.await?
-    }
-
-    pub(crate) async fn workflow_query(
-        &self,
-        session: SessionId,
-        query: WorkflowQuery,
-    ) -> anyhow::Result<WorkflowQueryResult> {
-        let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(Input::WorkflowQuery(session, query, tx))
-            .await?;
         rx.await?
     }
 

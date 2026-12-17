@@ -447,104 +447,97 @@ async fn near_limit_base_instructions_remain_delegatable_without_profile_inflati
 }
 
 #[tokio::test]
-async fn task_and_typed_workflow_yield_for_guidance_then_collect_one_aggregate() {
-    for workflow in [false, true] {
-        let (dir, store, root, models) = fixture();
-        drop(store);
-        let path = dir.0.join("lab.db");
-        let (handle, mut requests) = gated(models, &path).await;
-        begin(&handle, &root).await;
-        let name = if workflow { "workflow" } else { "task" };
-        let input = if workflow {
-            json!({"steps":[{"id":"first","agent":{"prompt":"group-first-fixture","schema":{"type":"object","properties":{"ready":{"type":"boolean"}},"required":["ready"]}}},{"id":"second","agent":{"prompt":"group-second-fixture {$first}"}}]})
-        } else {
-            json!({"tasks":[{"description":"group-worker","prompt":"group-first-fixture"}]})
-        };
-        requests
-            .next("root-owned-fixture")
-            .await
-            .finish(tool_call(name, input));
-        let child_request = requests.next("group-first-fixture").await;
-        let view = handle
-            .view(Some(root.thread.clone()), None, 100)
-            .await
-            .unwrap();
-        let child = view
-            .threads
+async fn task_yields_for_guidance_then_collects_one_aggregate() {
+    let (dir, store, root, models) = fixture();
+    drop(store);
+    let path = dir.0.join("lab.db");
+    let (handle, mut requests) = gated(models, &path).await;
+    begin(&handle, &root).await;
+    let input = json!({"tasks":[{"description":"group-worker","prompt":"group-first-fixture"}]});
+    requests
+        .next("root-owned-fixture")
+        .await
+        .finish(tool_call("task", input));
+    let child_request = requests.next("group-first-fixture").await;
+    let view = handle
+        .view(Some(root.thread.clone()), None, 100)
+        .await
+        .unwrap();
+    let child = view
+        .threads
+        .iter()
+        .find(|thread| thread.id != root.thread)
+        .unwrap()
+        .id
+        .clone();
+    assert!(
+        view.threads
             .iter()
-            .find(|thread| thread.id != root.thread)
+            .find(|thread| thread.id == root.thread)
             .unwrap()
-            .id
-            .clone();
-        assert!(
-            view.threads
-                .iter()
-                .find(|thread| thread.id == root.thread)
-                .unwrap()
-                .state
-                == ThreadState::Active
-        );
-        child_request.finish(tool_call(
-            "send_message",
-            json!({"to":root.thread,"message":"group-guidance-needed"}),
-        ));
-        let root_request = requests.next("root-owned-fixture").await;
-        assert!(root_request.contains("group-guidance-needed"));
-        assert!(root_request.contains("Collection yielded"));
-        root_request.finish(tool_call(
-            "send_message",
-            json!({"to":child,"message":"group-guidance-answer"}),
-        ));
-        requests
-            .next("root-owned-fixture")
-            .await
-            .finish(answer("waiting for aggregate"));
-        requests
-            .next("group-first-fixture")
-            .await
-            .finish(tool_call("list_agents", json!({})));
-        let child_request = requests.next("group-first-fixture").await;
-        assert!(child_request.contains("group-guidance-answer"));
-        child_request.finish(answer(r#"{"ready":true}"#));
-        if workflow {
-            let second = requests.next("group-second-fixture").await;
-            second.finish(answer("dependent node finished"));
-        }
-        let root_request = requests.next("root-owned-fixture").await;
-        assert!(root_request.contains(if workflow {
-            "dependent node finished"
-        } else {
-            "ready"
-        }));
-        root_request.finish(answer("aggregate collected"));
-        wait_view(&handle, &root.thread, |view| {
-            view.threads
-                .iter()
-                .all(|thread| thread.state == ThreadState::Completed)
-        })
-        .await;
-        handle.shutdown().await.unwrap();
-        let db = readonly_db(&path);
-        assert_eq!(
-            db.query_row(
-                "SELECT COUNT(*) FROM coordination WHERE kind='completion'",
-                [],
-                |r| r.get::<_, usize>(0)
-            )
-            .unwrap(),
-            1
-        );
-        assert_eq!(db.query_row("SELECT COUNT(*) FROM entries e JOIN operations o ON o.id=e.operation WHERE o.name=?1 AND e.kind IN ('tool_result','tool_error')", [name], |r| r.get::<_,usize>(0)).unwrap(), 1);
-        assert_eq!(
-            db.query_row(
-                "SELECT COUNT(*) FROM jobs WHERE kind=?1 AND state='completed'",
-                [name],
-                |r| r.get::<_, usize>(0)
-            )
-            .unwrap(),
-            1
-        );
-    }
+            .state
+            == ThreadState::Active
+    );
+    child_request.finish(tool_call(
+        "send_message",
+        json!({"to":root.thread,"message":"group-guidance-needed"}),
+    ));
+    let root_request = requests.next("root-owned-fixture").await;
+    assert!(root_request.contains("group-guidance-needed"));
+    assert!(root_request.contains("Collection yielded"));
+    root_request.finish(tool_call(
+        "send_message",
+        json!({"to":child,"message":"group-guidance-answer"}),
+    ));
+    requests
+        .next("root-owned-fixture")
+        .await
+        .finish(answer("waiting for aggregate"));
+    requests
+        .next("group-first-fixture")
+        .await
+        .finish(tool_call("list_agents", json!({})));
+    let child_request = requests.next("group-first-fixture").await;
+    assert!(child_request.contains("group-guidance-answer"));
+    child_request.finish(answer(r#"{"ready":true}"#));
+    let root_request = requests.next("root-owned-fixture").await;
+    assert!(root_request.contains("ready"));
+    root_request.finish(answer("aggregate collected"));
+    wait_view(&handle, &root.thread, |view| {
+        view.threads
+            .iter()
+            .all(|thread| thread.state == ThreadState::Completed)
+    })
+    .await;
+    handle.shutdown().await.unwrap();
+    let db = readonly_db(&path);
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM coordination WHERE kind='completion'",
+            [],
+            |r| r.get::<_, usize>(0)
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM entries e JOIN operations o ON o.id=e.operation WHERE o.name='task' AND e.kind IN ('tool_result','tool_error')",
+            [],
+            |r| r.get::<_, usize>(0)
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM jobs WHERE kind='task' AND state='completed'",
+            [],
+            |r| r.get::<_, usize>(0)
+        )
+        .unwrap(),
+        1
+    );
 }
 
 fn seed_child(store: &mut Store, root: &Receipt, models: &[ModelInfo]) -> (RunId, ThreadId) {

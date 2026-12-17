@@ -122,8 +122,7 @@ async fn readonly_child_waits_for_parent_reply_without_new_run_or_budget() {
             .iter()
             .find(|tool| tool.name == "wait_message")
             .expect("read-only children can wait for coordination");
-        let schema =
-            crate::workflow::schema::CompiledSchema::compile(&descriptor.input_schema).unwrap();
+        let schema = bob_types::CompiledSchema::compile(&descriptor.input_schema).unwrap();
         schema.validate(&json!({"from":root.thread})).unwrap();
         for invalid in [json!({}), json!({"from":1}), json!({"from":""})] {
             assert!(schema.validate(&invalid).is_err());
@@ -596,4 +595,66 @@ async fn wait_rejects_role_policy_and_invalid_targets_without_side_effects() {
         drop(duplicates);
         handle.shutdown().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn steer_submission_cancels_inflight_model_and_delivers_immediately() {
+    let (dir, store, root, models) = fixture();
+    drop(store);
+    let path = dir.0.join("lab.db");
+    let (handle, mut requests) = gated(models, &path).await;
+    let db = readonly_db(&path);
+    begin(&handle, &root).await;
+    let first_request = requests.next("root-owned-fixture").await;
+
+    let queued_id = CommandId::new();
+    handle
+        .command(Command::Submit {
+            id: queued_id.clone(),
+            thread: root.thread.clone(),
+            text: "pivot-immediately-fixture".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(handle.queue(root.thread.clone()).await.unwrap().len(), 1);
+
+    handle
+        .command(Command::SteerSubmission {
+            id: CommandId::new(),
+            submission: queued_id.clone(),
+        })
+        .await
+        .unwrap();
+
+    // The in-flight request is cancelled and replaced immediately by a fresh request
+    // carrying the promoted steering message.
+    let steered_request = requests.next("root-owned-fixture").await;
+    assert!(steered_request.contains("pivot-immediately-fixture"));
+    drop(first_request);
+
+    // Promoting an already-delivered submission is idempotent.
+    handle
+        .command(Command::SteerSubmission {
+            id: CommandId::new(),
+            submission: queued_id,
+        })
+        .await
+        .unwrap();
+
+    steered_request.finish(answer("pivoted cleanly"));
+    wait_view(&handle, &root.thread, |view| {
+        view.threads
+            .iter()
+            .all(|t| t.state == ThreadState::Completed)
+    })
+    .await;
+    let recovery_count: usize = db
+        .query_row(
+            "SELECT COUNT(*) FROM entries WHERE thread=?1 AND kind='recovery'",
+            [&root.thread],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(recovery_count, 0);
+    handle.shutdown().await.unwrap();
 }

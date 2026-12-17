@@ -190,7 +190,6 @@ pub(super) fn notice(jobs: &[JobSummary]) -> String {
         let kind = match job.kind {
             JobKind::Shell => "bash",
             JobKind::Task => "task",
-            JobKind::Workflow => "workflow",
             JobKind::Turn => "turn",
         };
         let state = match job.state {
@@ -316,7 +315,7 @@ mod tests {
             job("running", JobKind::Shell, JobState::Running),
             job("stopping", JobKind::Shell, JobState::Stopping),
         ];
-        for kind in [JobKind::Task, JobKind::Workflow, JobKind::Turn] {
+        for kind in [JobKind::Task, JobKind::Turn] {
             jobs.push(job("hidden-agent", kind, JobState::Running));
         }
         for state in [
@@ -387,7 +386,6 @@ mod tests {
         let jobs = [
             job("job_1", JobKind::Shell, JobState::Running),
             job("task_1", JobKind::Task, JobState::Completed),
-            job("workflow_1", JobKind::Workflow, JobState::Failed),
             job("turn_1", JobKind::Turn, JobState::Cancelled),
             job("job_2", JobKind::Shell, JobState::Queued),
             job("job_3", JobKind::Shell, JobState::Stopping),
@@ -396,7 +394,7 @@ mod tests {
         assert_eq!(notice(&[]), "(no background jobs)");
         assert_eq!(
             notice(&jobs),
-            "background jobs\n  job_1 [running] bash: cargo check\n  task_1 [done] task: cargo check\n  workflow_1 [failed] workflow: cargo check\n  turn_1 [cancelled] turn: cargo check\n  job_2 [queued] bash: cargo check\n  job_3 [stopping] bash: cargo check\n  job_4 [unknown] bash: cargo check\nUse /jobs <job-id> to inspect output · /jobs stop <job-id> to stop"
+            "background jobs\n  job_1 [running] bash: cargo check\n  task_1 [done] task: cargo check\n  turn_1 [cancelled] turn: cargo check\n  job_2 [queued] bash: cargo check\n  job_3 [stopping] bash: cargo check\n  job_4 [unknown] bash: cargo check\nUse /jobs <job-id> to inspect output · /jobs stop <job-id> to stop"
         );
     }
 }

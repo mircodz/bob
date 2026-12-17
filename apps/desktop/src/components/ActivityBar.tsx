@@ -5,39 +5,30 @@ import {
   Brain,
   GitBranch,
   MessageSquare,
-  Mic,
-  Moon,
-  Plug,
   Plus,
-  Smartphone,
-  Sun,
+  Settings,
   Terminal,
 } from "lucide-react";
 
 interface ActivityBarProps {
-  nav: "sessions" | "stats" | "memories";
+  nav: "sessions" | "stats" | "memories" | "diagnostics";
   sidebarOpen: boolean;
   hasWaitingTabs: boolean;
   gitDirtyCount: number;
   hasWorkspace: boolean;
   runningJobsCount: number;
   hasSession: boolean;
-  isLive: boolean;
   voiceListening: boolean;
-  voiceSupported: boolean;
   remoteRunning: boolean;
-  theme: "light" | "dark";
+  settingsOpen: boolean;
   onClickSessions: () => void;
   onNewSession: () => void;
   onOpenGit: () => void;
   onOpenJobs: () => void;
+  onClickDiagnostics: () => void;
   onClickStats: () => void;
   onClickMemories: () => void;
-  onOpenVoice: () => void;
-  onOpenMcp: () => void;
-  onOpenRemote: () => void;
-  onOpenDiagnose: () => void;
-  onToggleTheme: () => void;
+  onOpenSettings: () => void;
 }
 
 export const ActivityBar: React.FC<ActivityBarProps> = ({
@@ -48,26 +39,22 @@ export const ActivityBar: React.FC<ActivityBarProps> = ({
   hasWorkspace,
   runningJobsCount,
   hasSession,
-  isLive,
   voiceListening,
-  voiceSupported,
   remoteRunning,
-  theme,
+  settingsOpen,
   onClickSessions,
   onNewSession,
   onOpenGit,
   onOpenJobs,
+  onClickDiagnostics,
   onClickStats,
   onClickMemories,
-  onOpenVoice,
-  onOpenMcp,
-  onOpenRemote,
-  onOpenDiagnose,
-  onToggleTheme,
+  onOpenSettings,
 }) => {
   const isMac = navigator.platform.toLowerCase().includes("mac");
   const modKey = isMac ? "⌘" : "Ctrl+";
   const sessionsActive = nav === "sessions" && sidebarOpen;
+  const diagnosticsActive = nav === "diagnostics";
   const statsActive = nav === "stats";
   const memoriesActive = nav === "memories";
 
@@ -102,10 +89,10 @@ export const ActivityBar: React.FC<ActivityBarProps> = ({
           onClick={onOpenGit}
           title={
             gitDirtyCount > 0
-              ? `Workspace Changes (${gitDirtyCount} changed) · /diff`
-              : "Workspace Changes · /diff"
+              ? `Workspace Files & Changes (${gitDirtyCount} changed) · /diff`
+              : "Workspace Files & Changes · /diff"
           }
-          aria-label="Workspace Changes"
+          aria-label="Workspace Files & Changes"
         >
           <GitBranch size={18} strokeWidth={1.75} />
           {gitDirtyCount > 0 && (
@@ -133,6 +120,17 @@ export const ActivityBar: React.FC<ActivityBarProps> = ({
 
         <button
           type="button"
+          className={`activity-btn ${diagnosticsActive ? "active" : ""}`}
+          disabled={!hasSession}
+          onClick={onClickDiagnostics}
+          title="Session Diagnostics · /diagnose"
+          aria-label="Session Diagnostics"
+        >
+          <Activity size={18} strokeWidth={1.75} />
+        </button>
+
+        <button
+          type="button"
           className={`activity-btn ${statsActive ? "active" : ""}`}
           onClick={onClickStats}
           title="Usage & Telemetry · /stats"
@@ -153,67 +151,21 @@ export const ActivityBar: React.FC<ActivityBarProps> = ({
       </div>
 
       <div className="activity-group">
-        {voiceSupported && (
-          <button
-            type="button"
-            className={`activity-btn ${voiceListening ? "listening" : ""}`}
-            onClick={onOpenVoice}
-            title="Local Whisper Voice Setup · /voice (Ctrl+R to dictate)"
-            aria-label="Voice Dictation Setup"
-          >
-            <Mic size={17} strokeWidth={1.75} />
-            {voiceListening && <span className="activity-dot danger" />}
-          </button>
-        )}
-
         <button
           type="button"
-          className="activity-btn"
-          onClick={onOpenMcp}
-          title="MCP Servers & Config · /mcp"
-          aria-label="MCP Servers and Configuration"
+          className={`activity-btn ${settingsOpen ? "active" : ""} ${
+            voiceListening ? "listening" : ""
+          }`}
+          onClick={onOpenSettings}
+          title={`Settings (${modKey},)`}
+          aria-label="Settings"
         >
-          <Plug size={17} strokeWidth={1.75} />
-        </button>
-
-        <button
-          type="button"
-          className="activity-btn"
-          onClick={onOpenRemote}
-          title={
-            remoteRunning
-              ? "Remote Control & Phone Pairing (Online) · /pair"
-              : "Remote Control & Phone Pairing · /pair"
-          }
-          aria-label="Remote Control and Phone Pairing"
-        >
-          <Smartphone size={17} strokeWidth={1.75} />
-          {remoteRunning && <span className="activity-dot live" />}
-        </button>
-
-        <button
-          type="button"
-          className="activity-btn"
-          disabled={!isLive}
-          onClick={onOpenDiagnose}
-          title="Session Diagnostics · /diagnose"
-          aria-label="Session Diagnostics"
-        >
-          <Activity size={17} strokeWidth={1.75} />
-        </button>
-
-        <button
-          type="button"
-          className="activity-btn"
-          onClick={onToggleTheme}
-          title={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
-          aria-label="Toggle theme"
-        >
-          {theme === "dark" ? (
-            <Sun size={17} strokeWidth={1.75} />
-          ) : (
-            <Moon size={17} strokeWidth={1.75} />
-          )}
+          <Settings size={17} strokeWidth={1.75} />
+          {voiceListening ? (
+            <span className="activity-dot danger" />
+          ) : remoteRunning ? (
+            <span className="activity-dot live" />
+          ) : null}
         </button>
       </div>
     </nav>

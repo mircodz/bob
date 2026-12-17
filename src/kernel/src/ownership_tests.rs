@@ -141,3 +141,116 @@ fn old_database_wide_execution_lock_excludes_modern_owners_and_vice_versa() {
     old.unlock().unwrap();
     assert!(Store::open(&path).is_ok());
 }
+
+#[test]
+fn v13_to_v14_migration_drops_workflow_tables_and_jobs() {
+    let (dir, store, root, _) = fixture();
+    let path = dir.0.join("lab.db");
+    // Simulate a pre-v14 database that still has workflow tables, indexes, and a workflow job.
+    store
+        .db
+        .execute_batch(
+            "CREATE TABLE workflows(operation TEXT PRIMARY KEY REFERENCES operations(id), job TEXT NOT NULL REFERENCES jobs(id), state TEXT NOT NULL, executions INTEGER NOT NULL DEFAULT 0, result TEXT REFERENCES artifacts(id));
+             CREATE TABLE workflow_nodes(operation TEXT NOT NULL REFERENCES workflows(operation), path TEXT NOT NULL, state TEXT NOT NULL, specification TEXT NOT NULL, iteration INTEGER NOT NULL DEFAULT 0, child TEXT REFERENCES threads(id), result TEXT REFERENCES artifacts(id), error TEXT, PRIMARY KEY(operation,path));
+             CREATE TABLE workflow_dependencies(operation TEXT NOT NULL REFERENCES workflows(operation), node TEXT NOT NULL, dependency TEXT NOT NULL, PRIMARY KEY(operation,node,dependency));
+             CREATE TABLE workflow_iterations(operation TEXT NOT NULL REFERENCES workflows(operation), node TEXT NOT NULL, iteration INTEGER NOT NULL, result TEXT NOT NULL REFERENCES artifacts(id), PRIMARY KEY(operation,node,iteration));
+             CREATE INDEX thread_workflows ON operations(thread,name) WHERE kind='tool' AND name='workflow';
+             CREATE INDEX workflow_node_children ON workflow_nodes(operation,child) WHERE child IS NOT NULL;
+             CREATE INDEX unsettled_workflows ON workflows(operation) WHERE result IS NULL;",
+        )
+        .unwrap();
+    let run_id = crate::RunId::new();
+    let op_id = crate::OperationId::new();
+    let wf_job_id = crate::JobId::new();
+    let shell_job_id = crate::JobId::new();
+    store
+        .db
+        .execute(
+            "INSERT INTO runs(id,thread,state) VALUES(?1,?2,'completed')",
+            rusqlite::params![run_id, root.thread],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO operations(id,run,thread,name,kind,call_id,input,state) VALUES(?1,?2,?3,'workflow','tool','call','{}','done')",
+            rusqlite::params![op_id, run_id, root.thread],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO jobs(id,session,thread,operation,run,kind,state,title,background,epoch) VALUES(?1,?2,?3,?4,?5,'workflow','completed','wf',1,0)",
+            rusqlite::params![wf_job_id, root.session, root.thread, op_id, run_id],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO job_spool(job,ordinal,text) VALUES(?1,0,'wf output')",
+            [&wf_job_id],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO workflows(operation,job,state) VALUES(?1,?2,'completed')",
+            rusqlite::params![op_id, wf_job_id],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO jobs(id,session,thread,run,kind,state,title,background,epoch) VALUES(?1,?2,?3,?4,'shell','completed','sh',1,0)",
+            rusqlite::params![shell_job_id, root.session, root.thread, run_id],
+        )
+        .unwrap();
+    store.db.pragma_update(None, "user_version", 13).unwrap();
+    drop(store);
+
+    let upgraded = Store::open(&path).unwrap();
+    let version: i64 = upgraded
+        .db
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 14);
+    for table in [
+        "workflows",
+        "workflow_nodes",
+        "workflow_dependencies",
+        "workflow_iterations",
+    ] {
+        let present: bool = upgraded
+            .db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                [table],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!present, "table {table} should be dropped in v14");
+    }
+    let wf_jobs: i64 = upgraded
+        .db
+        .query_row("SELECT COUNT(*) FROM jobs WHERE kind='workflow'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(wf_jobs, 0);
+    let shell_jobs: i64 = upgraded
+        .db
+        .query_row(
+            "SELECT COUNT(*) FROM jobs WHERE id=?1",
+            [&shell_job_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(shell_jobs, 1);
+    assert_eq!(
+        upgraded
+            .db
+            .query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
+            .unwrap(),
+        "ok"
+    );
+}

@@ -34,9 +34,8 @@ pub const TURBO: Model = Model {
 const MODELS: [&Model; 2] = [&TURBO, &BASE];
 
 pub fn models_dir() -> Result<PathBuf> {
-    Ok(std::env::home_dir()
+    Ok(bob_core::bob_home_dir()
         .context("no home directory")?
-        .join(".bob")
         .join("models"))
 }
 

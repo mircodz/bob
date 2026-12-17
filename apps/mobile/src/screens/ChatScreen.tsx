@@ -1,12 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Activity,
   ArrowLeft,
   ArrowUp,
+  ChevronDown,
+  ChevronRight,
   GitBranch,
   ImagePlus,
   Loader2,
   Moon,
   MoreVertical,
+  Pencil,
   Play,
   RotateCcw,
   Shrink,
@@ -16,6 +20,7 @@ import {
   Trash2,
   Users,
   X,
+  Zap,
 } from "lucide-react";
 import {
   AgentsSidebar,
@@ -36,12 +41,16 @@ import type {
   PermissionMode,
   ReasoningEffort,
   SessionSnapshot,
+  SessionTrace,
   View,
 } from "@bob/ui/types/bob";
 import {
   compactModelLabel,
   extractTodosFromEntries,
+  formatDuration,
+  formatTokens,
   modelProvider,
+  shortModelName,
   workspaceName,
 } from "@bob/ui/utils/format";
 import { remoteApi, type ConnectionStateEvent } from "../api/remote";
@@ -116,6 +125,14 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
 
   const [agentsOpen, setAgentsOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [steeringId, setSteeringId] = useState<string | null>(null);
+  const [recallingId, setRecallingId] = useState<string | null>(null);
+  const [diagSheet, setDiagSheet] = useState<{
+    trace: SessionTrace | null;
+    loading: boolean;
+    error: string | null;
+    expanded: Set<number>;
+  } | null>(null);
   const [gitSheet, setGitSheet] = useState<{
     status: GitStatusDto | null;
     diff: string;
@@ -401,15 +418,59 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   const isStopping =
     currentThread?.state === "stopping" || Boolean(activeAttempt?.stopping);
 
-  const waitingAgentsCount = useMemo(
+  const waitingAgents = useMemo(
     () =>
       (view?.threads ?? []).filter(
         (t) =>
           t.id !== rootThreadId &&
           (t.needs_approval || t.state === "held" || t.state === "interrupted")
+      ),
+    [view?.threads, rootThreadId]
+  );
+  const waitingAgentsCount = waitingAgents.length;
+  const activeAgentsCount = useMemo(
+    () =>
+      (view?.threads ?? []).filter(
+        (t) =>
+          t.id !== rootThreadId &&
+          (t.state === "active" || t.state === "stopping")
       ).length,
     [view?.threads, rootThreadId]
   );
+
+  const queuedMessages = useMemo(() => {
+    const latestById = new Map<
+      string,
+      { state: string; sequence: number; text: string }
+    >();
+    for (const e of entries) {
+      if (!e.submission || e.thread !== selectedThreadId) continue;
+      const prev = latestById.get(e.submission.id);
+      if (!prev || e.submission.sequence >= prev.sequence) {
+        latestById.set(e.submission.id, {
+          state: e.submission.state,
+          sequence: e.submission.sequence,
+          text: e.text,
+        });
+      }
+    }
+    const pendingFromMeta = (metadata?.queue?.pending ?? []).filter(
+      (p) => p.thread === selectedThreadId
+    );
+    const out: Array<{ id: string; text: string; steering: boolean }> = [];
+    const seen = new Set<string>();
+    for (const p of pendingFromMeta) {
+      seen.add(p.id);
+      out.push({ id: p.id, text: p.text, steering: steeringId === p.id });
+    }
+    for (const [id, info] of latestById.entries()) {
+      if (info.state === "pending" && !seen.has(id)) {
+        seen.add(id);
+        out.push({ id, text: info.text, steering: steeringId === id });
+      }
+    }
+    return out;
+  }, [entries, metadata?.queue?.pending, selectedThreadId, steeringId]);
 
   const fallbackTodos = useMemo(() => extractTodosFromEntries(entries), [entries]);
   const todos =
@@ -436,13 +497,13 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   const displayModelLabel = (id: string) =>
     compactModelLabel(id, !singleProvider);
 
-  const handleSend = async () => {
+  const handleSend = async (forceSteer = false) => {
     const text = draft.trim();
     if (!text && pendingImages.length === 0) return;
     if (!selectedThreadId || mode !== "live") return;
     setSending(true);
     setError(null);
-    const steer = isBusy;
+    const steer = isBusy && forceSteer;
     const attachments: ImageAttachmentInput[] = pendingImages.map((img) => ({
       media_type: img.media_type,
       filename: img.filename,
@@ -463,6 +524,53 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
       setError(String(err));
     } finally {
       setSending(false);
+    }
+  };
+
+  const handleSteerQueued = async (submissionId: string) => {
+    if (!selectedThreadId || mode !== "live") return;
+    setSteeringId(submissionId);
+    setError(null);
+    try {
+      await remoteApi.steerSubmission(selectedThreadId, submissionId, sessionId);
+      await refreshView();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setSteeringId(null);
+    }
+  };
+
+  const handleRecallQueued = async (
+    submissionId: string,
+    text: string,
+    restoreToDraft: boolean
+  ) => {
+    if (!selectedThreadId || mode !== "live") return;
+    setRecallingId(submissionId);
+    setError(null);
+    try {
+      await remoteApi.recallSubmission(selectedThreadId, submissionId, sessionId);
+      if (restoreToDraft) {
+        setDraft((prev) => (prev.trim() ? `${text}\n${prev}` : text));
+        window.setTimeout(() => textareaRef.current?.focus(), 30);
+      }
+      await refreshView();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setRecallingId(null);
+    }
+  };
+
+  const handleOpenDiagnostics = async () => {
+    setMenuOpen(false);
+    setDiagSheet({ trace: null, loading: true, error: null, expanded: new Set() });
+    try {
+      const trace = await remoteApi.getSessionTrace(sessionId, selectedThreadId || null);
+      setDiagSheet({ trace, loading: false, error: null, expanded: new Set() });
+    } catch (err) {
+      setDiagSheet({ trace: null, loading: false, error: String(err), expanded: new Set() });
     }
   };
 
@@ -634,9 +742,11 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
             title="Agents"
           >
             <Users size={18} />
-            {waitingAgentsCount > 0 && (
+            {waitingAgentsCount > 0 ? (
               <span className="mobile-badge">{waitingAgentsCount}</span>
-            )}
+            ) : activeAgentsCount > 0 ? (
+              <span className="mobile-badge active">{activeAgentsCount}</span>
+            ) : null}
           </button>
         )}
 
@@ -705,6 +815,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
               hasMoreBefore={hasMoreBefore}
               loadingMore={loadingMore}
               onLoadMore={handleLoadMore}
+              hidePendingSubmissions={true}
               showTimeline={false}
               overscanPx={800}
               onInspect={handleInspect}
@@ -712,6 +823,29 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
             />
           )}
         </div>
+
+        {/* Waiting subagent attention strip */}
+        {isRootThread && waitingAgents.length > 0 && (
+          <div className="mobile-waiting-strip">
+            <span className="mobile-waiting-copy">
+              {waitingAgents.length === 1
+                ? `${waitingAgents[0].name || "Agent"} needs attention`
+                : `${waitingAgents.length} subagents need attention`}
+            </span>
+            <button
+              type="button"
+              className="mobile-btn subtle"
+              style={{ height: 28, padding: "0 10px", fontSize: 12 }}
+              onClick={() =>
+                waitingAgents.length === 1
+                  ? handleSelectThread(waitingAgents[0].id)
+                  : setAgentsOpen(true)
+              }
+            >
+              Inspect
+            </button>
+          </div>
+        )}
 
         {/* Approvals, questions, plan reviews */}
         <PromptDeck
@@ -750,6 +884,53 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
           <div className="mobile-composer-shell">
             {todos.length > 0 && <TodoShelf todos={todos} embedded={true} />}
 
+            {queuedMessages.length > 0 && mode === "live" && (
+              <div className="queue-shelf top mobile-queue-shelf">
+                <div className="queue-shelf-head">
+                  <span>Queued ({queuedMessages.length})</span>
+                </div>
+                <div className="queue-shelf-list">
+                  {queuedMessages.map((item) => {
+                    const busyItem = steeringId === item.id || recallingId === item.id;
+                    return (
+                      <div key={item.id} className="queue-shelf-row">
+                        <span className="queue-shelf-text">{item.text}</span>
+                        <div className="queue-shelf-actions">
+                          <button
+                            type="button"
+                            className="queue-shelf-btn steer"
+                            disabled={busyItem}
+                            onClick={() => void handleSteerQueued(item.id)}
+                          >
+                            <Zap size={11} />
+                            {item.steering ? "Steering…" : "Steer"}
+                          </button>
+                          <button
+                            type="button"
+                            className="queue-shelf-btn icon-only"
+                            disabled={busyItem}
+                            title="Edit"
+                            onClick={() => void handleRecallQueued(item.id, item.text, true)}
+                          >
+                            <Pencil size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            className="queue-shelf-btn icon-only"
+                            disabled={busyItem}
+                            title="Remove"
+                            onClick={() => void handleRecallQueued(item.id, item.text, false)}
+                          >
+                            <X size={12} />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             {pendingImages.length > 0 && (
               <div className="mobile-composer-attachments">
                 {pendingImages.map((img) => (
@@ -780,7 +961,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                   mode === "read_only"
                     ? "Read-only session (active in CLI)"
                     : isBusy
-                      ? "Steer bob while working…"
+                      ? "Queue follow-up or tap bolt to steer…"
                       : "Message bob…"
                 }
                 disabled={mode !== "live" || connection.state !== "connected"}
@@ -789,7 +970,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !e.shiftKey && !e.metaKey && !e.ctrlKey) {
                     e.preventDefault();
-                    void handleSend();
+                    void handleSend(false);
                   }
                 }}
               />
@@ -805,24 +986,37 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                   <Square size={15} fill="currentColor" />
                 </button>
               ) : (
-                <button
-                  type="button"
-                  className="mobile-send-btn"
-                  onClick={handleSend}
-                  disabled={
-                    sending ||
-                    mode !== "live" ||
-                    connection.state !== "connected" ||
-                    (!draft.trim() && pendingImages.length === 0)
-                  }
-                  title={isBusy ? "Steer" : "Send"}
-                >
-                  {sending ? (
-                    <Loader2 size={16} className="spin" />
-                  ) : (
-                    <ArrowUp size={17} />
+                <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                  {isBusy && (draft.trim() || pendingImages.length > 0) && (
+                    <button
+                      type="button"
+                      className="mobile-send-btn steer"
+                      onClick={() => void handleSend(true)}
+                      disabled={sending || mode !== "live" || connection.state !== "connected"}
+                      title="Steer immediately"
+                    >
+                      <Zap size={15} />
+                    </button>
                   )}
-                </button>
+                  <button
+                    type="button"
+                    className="mobile-send-btn"
+                    onClick={() => void handleSend(false)}
+                    disabled={
+                      sending ||
+                      mode !== "live" ||
+                      connection.state !== "connected" ||
+                      (!draft.trim() && pendingImages.length === 0)
+                    }
+                    title={isBusy ? "Queue" : "Send"}
+                  >
+                    {sending ? (
+                      <Loader2 size={16} className="spin" />
+                    ) : (
+                      <ArrowUp size={17} />
+                    )}
+                  </button>
+                </div>
               )}
             </div>
 
@@ -963,6 +1157,14 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                 <GitBranch size={17} />
                 Git status & diff
               </button>
+              <button
+                type="button"
+                className="mobile-menu-item"
+                onClick={() => void handleOpenDiagnostics()}
+              >
+                <Activity size={17} />
+                Session diagnostics
+              </button>
               {mode === "live" && (
                 <>
                   <button
@@ -1028,6 +1230,210 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                 {theme === "dark" ? <Sun size={17} /> : <Moon size={17} />}
                 Switch to {theme === "dark" ? "light" : "dark"} theme
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Session diagnostics sheet */}
+      {diagSheet && (
+        <div
+          className="mobile-sheet-backdrop"
+          onClick={() => setDiagSheet(null)}
+        >
+          <div className="mobile-sheet" onClick={(e) => e.stopPropagation()}>
+            <div className="mobile-sheet-head">
+              <Activity size={16} color="var(--accent)" />
+              <span className="mobile-sheet-title">Session Diagnostics</span>
+              <button
+                type="button"
+                className="mobile-icon-btn"
+                onClick={() => setDiagSheet(null)}
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <div className="mobile-sheet-body">
+              {diagSheet.loading ? (
+                <div className="mobile-empty">
+                  <Loader2 size={20} className="spin" />
+                </div>
+              ) : diagSheet.error ? (
+                <div className="mobile-banner error">{diagSheet.error}</div>
+              ) : diagSheet.trace ? (
+                (() => {
+                  const t = diagSheet.trace;
+                  const totalIn =
+                    t.usage.input_tokens +
+                    t.usage.cache_read_input_tokens +
+                    t.usage.cache_creation_input_tokens;
+                  const cachePct =
+                    totalIn > 0
+                      ? `${((t.usage.cache_read_input_tokens / totalIn) * 100).toFixed(1)}%`
+                      : "—";
+                  const splitTotal = Math.max(
+                    1,
+                    t.ttft_ms_total +
+                      t.stream_ms_total +
+                      t.tool_exec_ms_total +
+                      t.wait_ms_total
+                  );
+                  return (
+                    <div className="mobile-diag-stack">
+                      <div className="diag-pills-row mono">
+                        <span className="stat-pill green">{cachePct} cached</span>
+                        <span className="stat-pill">
+                          P50 TTFT{" "}
+                          {t.p50_first_output_ms !== null
+                            ? formatDuration(t.p50_first_output_ms)
+                            : "—"}
+                        </span>
+                        <span className="stat-pill">
+                          P95{" "}
+                          {t.p95_request_ms !== null
+                            ? formatDuration(t.p95_request_ms)
+                            : "—"}
+                        </span>
+                        <span className="stat-pill">
+                          {t.total_requests} req · {t.total_tool_calls} tools
+                        </span>
+                        {t.retries > 0 && (
+                          <span className="stat-pill amber">{t.retries} retries</span>
+                        )}
+                      </div>
+
+                      <div className="mobile-diag-card">
+                        <div className="mobile-section-label">Where Time Went</div>
+                        <div className="stat-split-bar" style={{ height: 10 }}>
+                          {t.ttft_ms_total > 0 && (
+                            <div
+                              className="stat-split-seg"
+                              style={{
+                                width: `${(t.ttft_ms_total / splitTotal) * 100}%`,
+                                background: "var(--amber)",
+                              }}
+                            />
+                          )}
+                          {t.stream_ms_total > 0 && (
+                            <div
+                              className="stat-split-seg"
+                              style={{
+                                width: `${(t.stream_ms_total / splitTotal) * 100}%`,
+                                background: "var(--accent)",
+                              }}
+                            />
+                          )}
+                          {t.tool_exec_ms_total > 0 && (
+                            <div
+                              className="stat-split-seg"
+                              style={{
+                                width: `${(t.tool_exec_ms_total / splitTotal) * 100}%`,
+                                background: "var(--green)",
+                              }}
+                            />
+                          )}
+                          {t.wait_ms_total > 0 && (
+                            <div
+                              className="stat-split-seg"
+                              style={{
+                                width: `${(t.wait_ms_total / splitTotal) * 100}%`,
+                                background: "var(--text-3)",
+                              }}
+                            />
+                          )}
+                        </div>
+                        <div className="diag-split-legend">
+                          <div className="diag-split-item">
+                            <span className="stat-dot" style={{ background: "var(--amber)" }} />
+                            TTFT <strong className="mono">{formatDuration(t.ttft_ms_total)}</strong>
+                          </div>
+                          <div className="diag-split-item">
+                            <span className="stat-dot" style={{ background: "var(--accent)" }} />
+                            Stream <strong className="mono">{formatDuration(t.stream_ms_total)}</strong>
+                          </div>
+                          <div className="diag-split-item">
+                            <span className="stat-dot" style={{ background: "var(--green)" }} />
+                            Tools <strong className="mono">{formatDuration(t.tool_exec_ms_total)}</strong>
+                          </div>
+                          <div className="diag-split-item">
+                            <span className="stat-dot" style={{ background: "var(--text-3)" }} />
+                            Wait <strong className="mono">{formatDuration(t.wait_ms_total)}</strong>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="wf-turn-list">
+                        {t.turns.map((turn) => {
+                          const open = diagSheet.expanded.has(turn.index);
+                          return (
+                            <div key={turn.run_id} className="wf-turn-card">
+                              <button
+                                type="button"
+                                className="wf-turn-head"
+                                onClick={() =>
+                                  setDiagSheet((prev) => {
+                                    if (!prev) return prev;
+                                    const next = new Set(prev.expanded);
+                                    if (next.has(turn.index)) next.delete(turn.index);
+                                    else next.add(turn.index);
+                                    return { ...prev, expanded: next };
+                                  })
+                                }
+                              >
+                                <span className="wf-turn-chevron">
+                                  {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                                </span>
+                                <span className="wf-turn-idx mono">T{turn.index}</span>
+                                <span className="wf-turn-prompt">
+                                  {turn.prompt || "(no prompt)"}
+                                </span>
+                                <strong className="mono" style={{ fontSize: 11.5 }}>
+                                  {formatDuration(turn.total_ms)}
+                                </strong>
+                              </button>
+                              {open && (
+                                <div className="wf-body">
+                                  {turn.spans.map((sp) => (
+                                    <div key={sp.operation_id} className="mobile-wf-row mono">
+                                      <span
+                                        className="stat-dot"
+                                        style={{
+                                          background: sp.failed
+                                            ? "var(--red)"
+                                            : sp.kind === "tool"
+                                              ? "var(--green)"
+                                              : "var(--accent)",
+                                        }}
+                                      />
+                                      <span className="mobile-wf-name">
+                                        {sp.kind === "tool"
+                                          ? `${sp.name}${sp.detail ? ` · ${sp.detail}` : ""}`
+                                          : `${sp.name} · ${shortModelName(sp.model ?? sp.detail)}`}
+                                      </span>
+                                      <span style={{ color: "var(--text-3)" }}>
+                                        {sp.kind !== "tool" && sp.cache_hit_pct !== null
+                                          ? `${formatTokens(sp.input_tokens + sp.cache_read_tokens + sp.cache_write_tokens)} · ${Math.round(sp.cache_hit_pct)}%`
+                                          : sp.state}
+                                      </span>
+                                      <strong
+                                        style={{
+                                          color: sp.failed ? "var(--red-text)" : "var(--text)",
+                                        }}
+                                      >
+                                        {formatDuration(sp.duration_ms)}
+                                      </strong>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })()
+              ) : null}
             </div>
           </div>
         </div>

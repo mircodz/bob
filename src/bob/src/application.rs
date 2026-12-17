@@ -63,6 +63,7 @@ fn selected_session(options: &LaunchOptions) -> Result<Option<SessionSnapshot>> 
             let latest = catalog.sessions(SessionQuery {
                 workspace: Some(options.workspace.to_string_lossy().into_owned()),
                 limit: 1,
+                exclude_empty: true,
                 ..Default::default()
             })?;
             latest

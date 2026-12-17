@@ -11,7 +11,6 @@ use tokio::sync::{mpsc, oneshot};
 pub enum JobKind {
     Shell,
     Task,
-    Workflow,
     Turn,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,7 +87,7 @@ CREATE TABLE job_spool(job TEXT NOT NULL REFERENCES jobs(id), ordinal INTEGER NO
 ";
 
 pub(crate) fn list(db: &Connection, session: &SessionId) -> anyhow::Result<Vec<JobSummary>> {
-    let mut stmt = db.prepare("SELECT id,thread,operation,run,kind,state,title,result,started_at,background FROM jobs WHERE session=?1 AND (kind!='shell' OR background=1) ORDER BY rowid DESC LIMIT 256")?;
+    let mut stmt = db.prepare("SELECT id,thread,operation,run,kind,state,title,result,started_at,background FROM jobs WHERE session=?1 AND kind!='workflow' AND (kind!='shell' OR background=1) ORDER BY rowid DESC LIMIT 256")?;
     let rows = stmt.query_map([session], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -211,7 +210,7 @@ pub(crate) fn command(
     match command {
         Command::RecallSubmission { submission, .. } => {
             let thread = ThreadId(tx.query_row(
-                "SELECT thread FROM submissions WHERE id=?1 AND state='queued' AND source='human'",
+                "SELECT thread FROM submissions WHERE id=?1 AND state='queued' AND source IN ('human','steering')",
                 [submission],
                 |r| r.get(0),
             )?);
@@ -224,6 +223,28 @@ pub(crate) fn command(
                 thread,
                 "queued input recalled".into(),
             ))
+        }
+        Command::SteerSubmission { submission, .. } => {
+            let (thread, state): (String, String) = tx.query_row(
+                "SELECT thread,state FROM submissions WHERE id=?1 AND source IN ('human','steering')",
+                [submission],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let thread = ThreadId(thread);
+            let session = thread_session(tx, &thread)?;
+            if matches!(state.as_str(), "in_use" | "settled") {
+                return Ok((session, thread, "input already delivered".into()));
+            }
+            ensure!(state == "queued", "queued input is no longer pending");
+            tx.execute(
+                "UPDATE submissions SET source='steering',owner_run=NULL WHERE id=?1 AND state='queued'",
+                [submission],
+            )?;
+            crate::lifecycle::continue_for_input(tx, &thread)?;
+            let detail = steer_active_run(tx, &thread)?
+                .unwrap_or_else(|| "steering model immediately".into());
+            change(tx, Some(&thread), "steering_queued", &submission.0)?;
+            Ok((session, thread, detail))
         }
         Command::Background { thread, .. } => {
             let session = thread_session(tx, thread)?;
@@ -395,7 +416,7 @@ pub(crate) fn recover(tx: &Transaction<'_>, session: &SessionId) -> anyhow::Resu
     for operation in background {
         hold_background_unknown(tx, &OperationId(operation))?;
     }
-    // Task and workflow groups are kernel bookkeeping over agents that resume
+    // Task groups are kernel bookkeeping over agents that resume
     // with their thread; only a shell's effects can be unknown.
     let jobs: Vec<(String, String)> = {
         let mut stmt = tx
@@ -467,6 +488,28 @@ pub(crate) fn clear_foreground(
         [operation],
     )?;
     Ok(())
+}
+
+pub(crate) fn steer_active_run(
+    tx: &Transaction<'_>,
+    thread: &ThreadId,
+) -> anyhow::Result<Option<String>> {
+    let promoted = promote_for_input(tx, thread)?;
+    let active_run: Option<String> = tx
+        .query_row(
+            "SELECT id FROM runs WHERE thread=?1 AND state='active' ORDER BY ordinal DESC LIMIT 1",
+            [thread],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(run) = active_run {
+        tx.execute(
+            "UPDATE runs SET retry_at=0 WHERE id=?1 AND retry_at>0",
+            [&run],
+        )?;
+        crate::lifecycle::skip_unstarted(tx, &RunId(run), thread)?;
+    }
+    Ok(promoted)
 }
 
 pub(crate) fn promote_for_input(

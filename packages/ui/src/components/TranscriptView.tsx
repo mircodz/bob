@@ -138,6 +138,7 @@ interface TranscriptViewProps {
   onInspectImage?: (title: string, imageUrl: string, meta?: string) => void;
   showTimeline?: boolean;
   overscanPx?: number;
+  hidePendingSubmissions?: boolean;
 }
 
 type DisplayItem =
@@ -378,7 +379,7 @@ const AgentAlertRow: React.FC<{
   onOpenChange?: (open: boolean) => void;
   onInspect: (title: string, text: string, markdown?: boolean) => void;
 }> = React.memo(({ alert, initialOpen, onOpenChange, onInspect }) => {
-  const defaultOpen = initialOpen ?? alert.state !== "cancelled";
+  const defaultOpen = initialOpen ?? false;
   const [open, setOpen] = useState(defaultOpen);
   const verb =
     alert.state === "failed"
@@ -1153,6 +1154,7 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
   onInspectImage,
   showTimeline = true,
   overscanPx = 2400,
+  hidePendingSubmissions = false,
 }) => {
   const transport = useBobTransport();
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -1221,7 +1223,11 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
       if (!isEntryVisible(e, isRootThread)) return false;
       if (e.submission) {
         if (latestSubmissionSeq.get(e.submission.id) !== e.sequence) return false;
-        if (e.submission.state === "recalled" || e.submission.state === "cancelled") {
+        if (
+          e.submission.state === "recalled" ||
+          e.submission.state === "cancelled" ||
+          (hidePendingSubmissions && e.submission.state === "pending")
+        ) {
           return false;
         }
       }
@@ -1328,7 +1334,7 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
       flushTurnDiff(`tail-${tailSeq}`, tailSeq);
     }
     return out;
-  }, [entries, hasLiveAttempt, hasMoreAfter, isRootThread]);
+  }, [entries, hasLiveAttempt, hasMoreAfter, hidePendingSubmissions, isRootThread]);
 
   const {
     startIndex,

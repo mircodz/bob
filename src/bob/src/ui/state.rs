@@ -356,7 +356,6 @@ pub(super) enum Focus {
     Composer,
     Sidebar,
     Inspector,
-    Workflow,
     Permission,
     PermissionInvalidated,
     Question,
@@ -806,8 +805,6 @@ pub(super) enum HitAction {
     Tool(OperationId),
     Thinking(i64),
     LiveThinking(OperationId),
-    WorkflowRow(usize, workflow::Action),
-    WorkflowSidebar(workflow::Action),
     Thread(ThreadId),
     Permission,
     Live,
@@ -826,7 +823,6 @@ pub(super) struct Hit {
 }
 pub(super) struct App {
     pub titles: title::SessionTitles,
-    pub workflows: workflow::WorkflowUi,
     pub handle: Option<Handle>,
     pub live_receiver:
         Option<tokio::sync::watch::Receiver<std::sync::Arc<bob_kernel::LiveSnapshot>>>,
@@ -1006,7 +1002,6 @@ impl App {
     pub fn new(page_size: usize) -> Self {
         Self {
             titles: title::SessionTitles::default(),
-            workflows: workflow::WorkflowUi::default(),
             handle: None,
             live_receiver: None,
             live_snapshot: None,
@@ -1248,7 +1243,6 @@ impl App {
         pane.touched = self.clock;
         pane.inline.cache = self.inline_cache.clone();
         self.selected = Some(id.clone());
-        self.workflow_conversation_selected(id);
         if let Some(permission) = self.pane_mut().and_then(|p| p.permission.as_mut()) {
             permission.choice = None;
         }
@@ -1610,7 +1604,6 @@ impl App {
     }
     pub fn refresh(&mut self, jobs: &mut JoinSet<Reply>) {
         self.refresh_inline(jobs);
-        self.refresh_workflows(jobs);
         self.refresh_expanded_outputs(jobs);
         self.refresh_approval_options(jobs);
         self.invalidate_control_focus();
@@ -2446,12 +2439,6 @@ impl App {
             }
             return false;
         }
-        let composer_popup_key = self.focus == Focus::Composer
-            && matches!(key.code, KeyCode::Tab | KeyCode::Esc)
-            && (self.picker.is_some() || (!control && !self.completion.items.is_empty()));
-        if !composer_popup_key && self.workflow_key(key, jobs) {
-            return false;
-        }
         if key.code == KeyCode::BackTab && self.focus == Focus::Composer {
             self.application_shortcut(commands::Request::CycleMode, jobs);
             return false;
@@ -2708,7 +2695,7 @@ impl App {
             return false;
         }
         match self.focus {
-            Focus::PermissionInvalidated | Focus::ControlInvalidated | Focus::Workflow => {}
+            Focus::PermissionInvalidated | Focus::ControlInvalidated => {}
             Focus::Question => {
                 let mut confirm = false;
                 if let Some(prompt) = self
@@ -2877,11 +2864,7 @@ impl App {
                             .or_else(|| p.view.as_ref()?.entries.last().map(|e| e.sequence))
                     });
                     if let Some(sequence) = sequence {
-                        if let Some(operation) = self.workflow_for_entry(sequence) {
-                            self.open_workflow(operation, jobs);
-                        } else {
-                            self.inspect(sequence, 0, jobs);
-                        }
+                        self.inspect(sequence, 0, jobs);
                     }
                 }
                 KeyCode::F(3) => {
@@ -2956,14 +2939,7 @@ impl App {
             self.focus,
             Focus::Question | Focus::Plan | Focus::ControlInvalidated
         ) && matches!(mouse.kind, MouseEventKind::Down(_))
-            && matches!(
-                action,
-                Some(
-                    HitAction::WorkflowRow(..)
-                        | HitAction::WorkflowSidebar(..)
-                        | HitAction::Tool(_)
-                )
-            )
+            && matches!(action, Some(HitAction::Tool(_)))
         {
             return;
         }
@@ -3013,22 +2989,8 @@ impl App {
                 {
                     self.focus = Focus::Composer
                 }
-                Some(HitAction::WorkflowRow(index, action)) => {
-                    self.workflows.selected = index;
-                    self.focus = Focus::Workflow;
-                    self.workflow_action(action, jobs);
-                }
-                Some(HitAction::WorkflowSidebar(action)) => {
-                    self.focus = Focus::Sidebar;
-                    self.workflows.sidebar_selected = Some(action.clone());
-                    self.workflow_action(action, jobs);
-                }
                 Some(HitAction::Tool(id)) if self.focus != Focus::Inspector => {
-                    if self.is_workflow_tool(&id) {
-                        self.open_workflow(id, jobs);
-                    } else {
-                        self.toggle_tool(id, jobs);
-                    }
+                    self.toggle_tool(id, jobs);
                 }
                 Some(HitAction::Thinking(sequence)) if self.focus != Focus::Inspector => {
                     if let Some(pane) = self.pane_mut() {
@@ -3076,14 +3038,10 @@ impl App {
                     if let Some(plan) = self.pane_mut().and_then(|p| p.plan.as_mut()) {
                         plan.scroll = plan.scroll.saturating_add_signed(delta);
                     }
-                } else if matches!(action, Some(HitAction::WorkflowSidebar(_))) {
-                    self.workflow_sidebar_scroll(delta as isize);
                 } else if self.focus == Focus::Inspector {
                     if let Some(i) = self.pane_mut().and_then(|p| p.inspector.as_mut()) {
                         i.scroll = i.scroll.saturating_add_signed(delta);
                     }
-                } else if self.workflows.inspecting() {
-                    self.workflow_scroll(delta as isize);
                 } else if let Some(p) = self.pane_mut() {
                     p.scroll(delta as isize);
                 }
@@ -3094,7 +3052,6 @@ impl App {
     pub fn reply(&mut self, reply: Reply) {
         match reply {
             Reply::Inline(reply) => self.accept_inline(reply),
-            Reply::Workflow(reply) => self.accept_workflow(reply),
             Reply::ClipboardRead { focus, result } => {
                 if self.stats.is_some() || self.pane().is_some_and(|pane| pane.permission.is_some())
                 {
@@ -3241,9 +3198,6 @@ impl App {
                     },
                     Ok(_) => unreachable!("shortcut must return receipt or clipboard content"),
                     Err(error) => {
-                        if self.workflows.inspecting() && self.selected.as_ref() == Some(&thread) {
-                            self.workflows.notify(format!("Shortcut failed: {error}"));
-                        }
                         pane.notify_current(format!("Shortcut failed: {error}"));
                     }
                 }
@@ -4060,7 +4014,6 @@ pub(super) struct Metadata {
 #[allow(clippy::large_enum_variant)]
 pub(super) enum Reply {
     Inline(super::inline::PageReply),
-    Workflow(workflow::QueryReply),
     ClipboardRead {
         focus: Focus,
         result: std::result::Result<bob_ui::clipboard::ClipboardContent, String>,

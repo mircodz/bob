@@ -131,30 +131,9 @@ fn child_working_hint_matches_escape_return_without_losing_drafts() {
 }
 
 #[test]
-fn workflow_back_and_completion_hints_do_not_advertise_cancellation() {
+fn completion_hints_do_not_advertise_cancellation() {
     let mut app = app(vec![]);
     let mut jobs = JoinSet::new();
-    app.open_workflow(OperationId("workflow".into()), &mut jobs);
-    assert!(!render(&mut app, 100, 30).contains("esc to interrupt"));
-    app.workflow_action(
-        workflow::Action::Open(workflow::Route::Conversation(ThreadId("root".into()))),
-        &mut jobs,
-    );
-    assert!(render(&mut app, 100, 30).contains("^X stop · esc back"));
-    app.paste("/the");
-    assert!(!app.completion.items.is_empty());
-    assert!(render(&mut app, 100, 30).contains("^X stop · esc close"));
-    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut jobs);
-    assert!(app.completion.items.is_empty());
-    assert!(!app.workflows.inspecting());
-    assert!(app.workflows.has_back());
-    assert!(render(&mut app, 100, 30).contains("^X stop · esc back"));
-    app.draft_mut().clear();
-    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut jobs);
-    assert!(app.workflows.inspecting());
-    assert!(jobs.is_empty());
-    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut jobs);
-    assert!(!app.workflows.inspecting());
     app.paste("/the");
     assert!(!app.completion.items.is_empty());
     assert!(render(&mut app, 100, 30).contains("^X stop · esc close"));

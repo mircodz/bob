@@ -275,6 +275,10 @@ pub enum Command {
         id: CommandId,
         submission: CommandId,
     },
+    SteerSubmission {
+        id: CommandId,
+        submission: CommandId,
+    },
     Background {
         id: CommandId,
         thread: ThreadId,
@@ -400,6 +404,7 @@ impl Command {
     pub fn id(&self) -> &CommandId {
         match self {
             Self::RecallSubmission { id, .. }
+            | Self::SteerSubmission { id, .. }
             | Self::Background { id, .. }
             | Self::StopJob { id, .. }
             | Self::CreateSession { id, .. }
@@ -501,7 +506,7 @@ pub struct Entry {
 
 impl Entry {
     /// Parses a coordination alert that should surface in the main transcript:
-    /// a failed/cancelled/unknown child report, a failed background task/workflow
+    /// a failed/cancelled/unknown child report, a failed background task
     /// summary, or an interrupted background shell job notice.
     pub fn child_report_alert(&self) -> Option<(&str, &str)> {
         if self.kind != EntryKind::Coordination {
@@ -523,13 +528,11 @@ impl Entry {
         if self.text.starts_with("Job ") && self.text.contains(" interrupted; outcome unknown") {
             return Some(("unknown", &self.text));
         }
-        for prefix in ["Task job ", "Workflow job "] {
-            if let Some(rest) = self.text.strip_prefix(prefix) {
-                if let Some((_job_id, after_id)) = rest.split_once(' ') {
-                    if let Some((state, body)) = after_id.split_once(": ") {
-                        if matches!(state, "failed" | "unknown") {
-                            return Some((state, body));
-                        }
+        if let Some(rest) = self.text.strip_prefix("Task job ") {
+            if let Some((_job_id, after_id)) = rest.split_once(' ') {
+                if let Some((state, body)) = after_id.split_once(": ") {
+                    if matches!(state, "failed" | "unknown") {
+                        return Some((state, body));
                     }
                 }
             }

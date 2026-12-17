@@ -458,8 +458,8 @@ fn merge(mut base: BobConfig, over: PartialConfig) -> BobConfig {
 
 pub fn load_config(cwd: &Path) -> anyhow::Result<BobConfig> {
     let mut cfg = BobConfig::default();
-    if let Some(home) = std::env::home_dir() {
-        if let Some(user) = read_partial(&home.join(".bob").join("config.toml"))? {
+    if let Some(dir) = crate::bob_home_dir() {
+        if let Some(user) = read_partial(&dir.join("config.toml"))? {
             cfg = merge(cfg, user);
         }
     }
@@ -498,8 +498,8 @@ pub fn load_project_config(mut cfg: BobConfig, cwd: &Path) -> anyhow::Result<Bob
 }
 
 pub fn global_config_path() -> anyhow::Result<std::path::PathBuf> {
-    let home = std::env::home_dir().ok_or_else(|| anyhow::anyhow!("no home directory"))?;
-    Ok(home.join(".bob").join("config.toml"))
+    let dir = crate::bob_home_dir().ok_or_else(|| anyhow::anyhow!("no home directory"))?;
+    Ok(dir.join("config.toml"))
 }
 
 pub fn default_config_toml() -> String {

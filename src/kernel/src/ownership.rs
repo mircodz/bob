@@ -151,7 +151,7 @@ impl SessionClaim {
     }
 }
 
-fn session_lock_path(database: &Path, session: &SessionId) -> PathBuf {
+pub(crate) fn session_lock_path(database: &Path, session: &SessionId) -> PathBuf {
     let identity = format!("{:x}", Sha256::digest(session.0.as_bytes()));
     sidecar(database, &format!("session-{identity}.lock"))
 }
@@ -168,7 +168,6 @@ CREATE TABLE IF NOT EXISTS session_owners(session TEXT PRIMARY KEY REFERENCES se
 CREATE TABLE IF NOT EXISTS session_changes(session TEXT PRIMARY KEY REFERENCES sessions(id), sequence INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS queued_submission_threads ON submissions(thread) WHERE state='queued';
 CREATE INDEX IF NOT EXISTS running_task_groups ON task_groups(operation) WHERE state='running';
-CREATE INDEX IF NOT EXISTS unsettled_workflows ON workflows(operation) WHERE result IS NULL;
 CREATE TRIGGER IF NOT EXISTS session_change_watermark AFTER INSERT ON changes BEGIN
     INSERT INTO session_changes(session,sequence)
     SELECT id,NEW.seq FROM sessions WHERE id=COALESCE((SELECT session FROM threads WHERE id=NEW.thread),(SELECT session FROM jobs WHERE id=NEW.reference),CASE WHEN NEW.kind IN ('session_created','session_metadata','policy_updated','permissions_updated') THEN NEW.reference END)

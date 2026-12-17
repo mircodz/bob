@@ -296,7 +296,8 @@ pub(crate) fn apply(
             );
             let session = thread_session(tx, thread)?;
             submit(tx, id, thread, "steering", None, text)?;
-            let detail = crate::jobs::promote_for_input(tx, thread)?
+            crate::lifecycle::continue_for_input(tx, thread)?;
+            let detail = crate::jobs::steer_active_run(tx, thread)?
                 .unwrap_or_else(|| "steering queued for the next model boundary".into());
             Ok((session, thread.clone(), detail))
         }
@@ -312,7 +313,8 @@ pub(crate) fn apply(
             );
             let session = thread_session(tx, thread)?;
             submit_with_attachments(tx, id, thread, "steering", None, text, attachments)?;
-            let detail = crate::jobs::promote_for_input(tx, thread)?
+            crate::lifecycle::continue_for_input(tx, thread)?;
+            let detail = crate::jobs::steer_active_run(tx, thread)?
                 .unwrap_or_else(|| "steering queued for the next model boundary".into());
             Ok((session, thread.clone(), detail))
         }

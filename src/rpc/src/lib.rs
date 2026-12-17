@@ -148,6 +148,18 @@ pub enum RpcRequest {
         #[serde(default)]
         attachments: Option<Vec<ImageAttachmentInput>>,
     },
+    SteerSubmission {
+        #[serde(default)]
+        session_id: Option<String>,
+        thread_id: String,
+        submission_id: String,
+    },
+    RecallSubmission {
+        #[serde(default)]
+        session_id: Option<String>,
+        thread_id: String,
+        submission_id: String,
+    },
     StopThread {
         #[serde(default)]
         session_id: Option<String>,
@@ -233,6 +245,14 @@ pub enum RpcRequest {
     GetDiagnose {
         #[serde(default)]
         session_id: Option<String>,
+    },
+    GetSessionTrace {
+        session_id: String,
+        #[serde(default)]
+        thread_id: Option<String>,
+    },
+    GetTraceManifest {
+        artifact_id: String,
     },
     GetGitStatus {
         workspace: String,

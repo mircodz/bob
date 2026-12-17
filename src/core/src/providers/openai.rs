@@ -43,6 +43,18 @@ pub(crate) async fn create_with_options(
             .with_reasoning_summary(true)
             .with_stream_timeouts(timeouts),
         ))
+    } else if let Some((key, stored_base_url)) = crate::auth::openai::stored_api_key() {
+        let base_url = stored_base_url
+            .or_else(|| std::env::var("OPENAI_BASE_URL").ok())
+            .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
+        Ok(Arc::new(
+            OpenAiProvider::with_auth(
+                model.unwrap_or_else(|| "gpt-4o".to_string()),
+                base_url.trim_end_matches('/').to_string(),
+                Arc::new(crate::auth::StaticKey(key)),
+            )
+            .with_stream_timeouts(timeouts),
+        ))
     } else {
         Ok(Arc::new(
             OpenAiProvider::new(model, None).with_stream_timeouts(timeouts),
@@ -743,13 +755,15 @@ mod tests {
 
     mod requests {
         use super::*;
-        use crate::test_support::http::{all_content_blocks, assert_workflow_tool, workflow_spec};
+        use crate::test_support::http::{
+            all_content_blocks, assert_nested_schema_tool, nested_schema_tool_spec,
+        };
 
         #[tokio::test]
-        async fn workflow_request_preserves_details_without_root_combiners() {
+        async fn nested_schema_request_preserves_details_without_root_combiners() {
             use crate::auth::StaticKey;
 
-            let spec = workflow_spec();
+            let spec = nested_schema_tool_spec();
             let provider = OpenAiProvider::with_auth(
                 "gpt-4o".into(),
                 "https://example.invalid".into(),
@@ -782,7 +796,7 @@ mod tests {
                     serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
                 assert_eq!(payload["tools"][0]["type"], "function");
                 let tool = &payload["tools"][0]["function"];
-                assert_workflow_tool(tool, "parameters", &spec);
+                assert_nested_schema_tool(tool, "parameters", &spec);
             }
         }
 

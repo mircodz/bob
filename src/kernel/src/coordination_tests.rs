@@ -141,7 +141,7 @@ fn parent_sibling_cousin_and_root_can_receive_without_recipient_role_restriction
     let sibling_run = run(&store.db, &sibling, "active");
     let source = child(&store.db, &parent, &parent_run, "source", "collaborator");
     let source_run = run(&store.db, &source, "active");
-    for role in ["collaborator", "task", "workflow", "explore"] {
+    for role in ["collaborator", "task", "explore"] {
         let target = child(&store.db, &sibling, &sibling_run, role, role);
         assert_eq!(item(&store.db, &source, &target)["can_message"], true);
         assert!(send(&mut store, &source, &source_run, &target).is_ok());
@@ -689,7 +689,7 @@ fn unicode_names_and_messages_obey_the_advertised_character_limits() {
         .into_iter()
         .find(|tool| tool.spec.name == "send_message")
         .unwrap();
-    crate::workflow::schema::CompiledSchema::compile(&descriptor.spec.input_schema)
+    bob_types::CompiledSchema::compile(&descriptor.spec.input_schema)
         .unwrap()
         .validate(&input)
         .unwrap();
@@ -712,8 +712,7 @@ fn schemas_require_recipient_and_text_and_execution_rejects_conflicting_aliases(
         .into_iter()
         .find(|tool| tool.spec.name == "send_message")
         .unwrap();
-    let schema =
-        crate::workflow::schema::CompiledSchema::compile(&descriptor.spec.input_schema).unwrap();
+    let schema = bob_types::CompiledSchema::compile(&descriptor.spec.input_schema).unwrap();
     for invalid in [
         json!({}),
         json!({"to":"agent"}),
@@ -765,7 +764,7 @@ fn pagination_exposes_more_than_one_thousand_agents_with_bounded_topology_metada
     {
         let tx = store.db.transaction().unwrap();
         for index in 0..1105 {
-            let role = ["collaborator", "explore", "task", "workflow"][index % 4];
+            let role = ["collaborator", "explore", "task"][index % 3];
             let target = child(
                 &tx,
                 &root,

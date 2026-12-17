@@ -1,5 +1,6 @@
 export * from "./types/bob";
 export * from "./utils/format";
+export * from "./utils/highlight";
 export { BobTransportProvider, useBobTransport, type BobTransport } from "./transport";
 export { Markdown } from "./components/Markdown";
 export { ToolCard } from "./components/ToolCard";

@@ -84,7 +84,6 @@ mod visual;
 mod visual_tests;
 #[cfg(all(windows, test))]
 mod windows_tests;
-mod workflow;
 use render::draw;
 use state::*;
 
@@ -422,7 +421,14 @@ pub(crate) async fn run(options: Options, terminal_titles: bool) -> Result<()> {
         anyhow::bail!("{error}");
     }
     if let Some(session) = app.threads.first().map(|thread| &thread.session) {
-        println!("Resume this session with: bob --resume {session}");
+        let deleted = app
+            .database
+            .as_deref()
+            .and_then(|db| bob_kernel::delete_if_empty(db, session).ok())
+            .unwrap_or(false);
+        if !deleted {
+            println!("Resume this session with: bob --resume {session}");
+        }
     }
     Ok(())
 }

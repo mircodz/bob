@@ -144,106 +144,116 @@ export const NewSessionModal: React.FC<{
 
 export const DiagnoseModal: React.FC<{
   diagnosis: Diagnosis;
-  onClose: () => void;
-}> = ({ diagnosis, onClose }) => {
+  onClose?: () => void;
+  embedded?: boolean;
+}> = ({ diagnosis, onClose, embedded = false }) => {
   const p50First = percentile(diagnosis.first_output_ms, 0.5);
   const p95Req = percentile(diagnosis.request_ms, 0.95);
 
-  return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div
-        className="modal-card"
-        style={{ maxWidth: 620 }}
-        onClick={(e) => e.stopPropagation()}
-      >
+  const content = (
+    <div
+      className={embedded ? "settings-panel-stack" : "modal-card"}
+      style={embedded ? undefined : { maxWidth: 620 }}
+      onClick={embedded ? undefined : (e) => e.stopPropagation()}
+    >
+      {!embedded && (
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
           <h2 className="modal-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <Activity size={15} color="var(--text-2)" />
             Session Diagnostics
           </h2>
-          <button
-            type="button"
-            className="btn-ghost"
-            style={{ width: 26, height: 26, padding: 0 }}
-            onClick={onClose}
-          >
-            <X size={15} />
-          </button>
+          {onClose && (
+            <button
+              type="button"
+              className="btn-ghost"
+              style={{ width: 26, height: 26, padding: 0 }}
+              onClick={onClose}
+            >
+              <X size={15} />
+            </button>
+          )}
         </div>
+      )}
 
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: "repeat(3, 1fr)",
-            gap: 10,
-          }}
-        >
-          <div className="kpi-card" style={{ padding: 12 }}>
-            <div className="kpi-label">Threads</div>
-            <div className="kpi-value" style={{ fontSize: 18 }}>
-              {diagnosis.threads}
-            </div>
-            <div className="kpi-meta">{diagnosis.held_threads} held</div>
+      <div
+        style={{
+          display: "grid",
+          gridTemplateColumns: "repeat(3, 1fr)",
+          gap: 10,
+        }}
+      >
+        <div className="kpi-card" style={{ padding: 12 }}>
+          <div className="kpi-label">Threads</div>
+          <div className="kpi-value" style={{ fontSize: 18 }}>
+            {diagnosis.threads}
           </div>
-          <div className="kpi-card" style={{ padding: 12 }}>
-            <div className="kpi-label">Requests</div>
-            <div className="kpi-value" style={{ fontSize: 18 }}>
-              {diagnosis.model_requests}
-            </div>
-            <div className="kpi-meta">
-              {diagnosis.failed_model_requests} failed · {diagnosis.retries} retries
-            </div>
+          <div className="kpi-meta">{diagnosis.held_threads} held</div>
+        </div>
+        <div className="kpi-card" style={{ padding: 12 }}>
+          <div className="kpi-label">Requests</div>
+          <div className="kpi-value" style={{ fontSize: 18 }}>
+            {diagnosis.model_requests}
           </div>
-          <div className="kpi-card" style={{ padding: 12 }}>
-            <div className="kpi-label">Latency</div>
-            <div className="kpi-value" style={{ fontSize: 18 }}>
-              {p50First !== null ? formatDuration(p50First) : "—"}
-            </div>
-            <div className="kpi-meta">
-              p95 req {p95Req !== null ? formatDuration(p95Req) : "—"}
-            </div>
+          <div className="kpi-meta">
+            {diagnosis.failed_model_requests} failed · {diagnosis.retries} retries
           </div>
         </div>
-
-        <div className="mono" style={{ fontSize: 12, color: "var(--text-2)" }}>
-          Database: {diagnosis.database || "local"} ({formatBytes(diagnosis.database_bytes)}) ·{" "}
-          {diagnosis.tool_calls} tool calls · {diagnosis.pending_approvals} pending approvals
+        <div className="kpi-card" style={{ padding: 12 }}>
+          <div className="kpi-label">Latency</div>
+          <div className="kpi-value" style={{ fontSize: 18 }}>
+            {p50First !== null ? formatDuration(p50First) : "—"}
+          </div>
+          <div className="kpi-meta">
+            p95 req {p95Req !== null ? formatDuration(p95Req) : "—"}
+          </div>
         </div>
-
-        {diagnosis.slow_tools.length > 0 && (
-          <div>
-            <div className="field-label">Slowest tool calls</div>
-            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              {diagnosis.slow_tools.slice(0, 5).map(([name, detail, ms], i) => (
-                <div
-                  key={i}
-                  className="mono"
-                  style={{
-                    display: "flex",
-                    justifyContent: "space-between",
-                    fontSize: 12,
-                    padding: "4px 8px",
-                    background: "var(--bg-subtle)",
-                    borderRadius: 5,
-                  }}
-                >
-                  <span>
-                    {name}{" "}
-                    {detail && <span style={{ color: "var(--text-3)" }}>{detail}</span>}
-                  </span>
-                  <span style={{ color: "var(--amber-text)" }}>{formatDuration(ms)}</span>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {diagnosis.last_problem && (
-          <div style={{ fontSize: 12, color: "var(--red-text)" }}>
-            Last problem: {diagnosis.last_problem}
-          </div>
-        )}
       </div>
+
+      <div className="mono" style={{ fontSize: 12, color: "var(--text-2)" }}>
+        Database: {diagnosis.database || "local"} ({formatBytes(diagnosis.database_bytes)}) ·{" "}
+        {diagnosis.tool_calls} tool calls · {diagnosis.pending_approvals} pending approvals
+      </div>
+
+      {diagnosis.slow_tools.length > 0 && (
+        <div>
+          <div className="field-label">Slowest tool calls</div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            {diagnosis.slow_tools.slice(0, 5).map(([name, detail, ms], i) => (
+              <div
+                key={i}
+                className="mono"
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  fontSize: 12,
+                  padding: "4px 8px",
+                  background: "var(--bg-subtle)",
+                  borderRadius: 5,
+                }}
+              >
+                <span>
+                  {name}{" "}
+                  {detail && <span style={{ color: "var(--text-3)" }}>{detail}</span>}
+                </span>
+                <span style={{ color: "var(--amber-text)" }}>{formatDuration(ms)}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {diagnosis.last_problem && (
+        <div style={{ fontSize: 12, color: "var(--red-text)" }}>
+          Last problem: {diagnosis.last_problem}
+        </div>
+      )}
+    </div>
+  );
+
+  if (embedded) return content;
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      {content}
     </div>
   );
 };

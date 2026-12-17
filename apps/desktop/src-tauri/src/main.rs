@@ -5,13 +5,14 @@ mod dto;
 
 use bob_kernel::{
     ApprovalOptions, AttachmentData, ContentSearchPage, Diagnosis, MetadataSnapshot,
-    PermissionGrant, PermissionMode, Receipt, Stats, ThreadTurn, View,
+    PermissionGrant, PermissionMode, Receipt, SessionTrace, Stats, ThreadTurn, View,
 };
 use bridge::DesktopState;
 use dto::{
     BootstrapDto, ClipboardImageDto, ClipboardReadDto, ConfigFileDto, ConfigFileWriteResultDto,
     GitStatusDto, ImageAttachmentInput, McpSnapshotDto, MemorySnapshotDto, OpenedSessionDto,
-    PreviewSessionDto, SaveMcpServerInput, SessionListDto, VoiceStatusDto,
+    PreviewSessionDto, ProviderAuthStatusDto, ProviderLoginStartDto, SaveMcpServerInput,
+    SessionListDto, TraceManifestDto, VoiceStatusDto, WorkspaceDirEntryDto, WorkspaceFileDto,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -206,6 +207,30 @@ async fn submit_message(
 }
 
 #[tauri::command]
+async fn steer_submission(
+    state: State<'_, Arc<DesktopState>>,
+    session_id: Option<String>,
+    submission_id: String,
+) -> CmdResult<Receipt> {
+    state
+        .steer_submission(session_id, submission_id)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn recall_submission(
+    state: State<'_, Arc<DesktopState>>,
+    session_id: Option<String>,
+    submission_id: String,
+) -> CmdResult<Receipt> {
+    state
+        .recall_submission(session_id, submission_id)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
 async fn stop_thread(
     state: State<'_, Arc<DesktopState>>,
     session_id: Option<String>,
@@ -370,6 +395,26 @@ async fn get_diagnose(
 }
 
 #[tauri::command]
+async fn get_session_trace(
+    state: State<'_, Arc<DesktopState>>,
+    session_id: String,
+    thread_id: Option<String>,
+) -> CmdResult<SessionTrace> {
+    state
+        .get_session_trace(session_id, thread_id)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn get_trace_manifest(
+    state: State<'_, Arc<DesktopState>>,
+    artifact_id: String,
+) -> CmdResult<TraceManifestDto> {
+    state.get_trace_manifest(artifact_id).await.map_err(err)
+}
+
+#[tauri::command]
 async fn voice_status(
     state: State<'_, Arc<DesktopState>>,
     workspace: Option<String>,
@@ -473,6 +518,64 @@ async fn remote_set_service(
 }
 
 #[tauri::command]
+async fn provider_auth_status(
+    state: State<'_, Arc<DesktopState>>,
+) -> CmdResult<ProviderAuthStatusDto> {
+    Ok(state.provider_auth_status())
+}
+
+#[tauri::command]
+async fn provider_start_login(
+    app: AppHandle,
+    state: State<'_, Arc<DesktopState>>,
+    provider: String,
+) -> CmdResult<ProviderLoginStartDto> {
+    state
+        .provider_start_login(&app, provider)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn provider_cancel_login(state: State<'_, Arc<DesktopState>>) -> CmdResult<()> {
+    state.provider_cancel_login().await.map_err(err)
+}
+
+#[tauri::command]
+async fn provider_set_api_key(
+    state: State<'_, Arc<DesktopState>>,
+    provider: String,
+    api_key: String,
+    base_url: Option<String>,
+) -> CmdResult<ProviderAuthStatusDto> {
+    state
+        .provider_set_api_key(provider, api_key, base_url)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn provider_logout(
+    state: State<'_, Arc<DesktopState>>,
+    provider: String,
+) -> CmdResult<ProviderAuthStatusDto> {
+    state.provider_logout(provider).await.map_err(err)
+}
+
+#[tauri::command]
+async fn provider_set_default(
+    state: State<'_, Arc<DesktopState>>,
+    provider: String,
+) -> CmdResult<ProviderAuthStatusDto> {
+    state.provider_set_default(provider).await.map_err(err)
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> CmdResult<()> {
+    bridge::open_external_url(&url).map_err(err)
+}
+
+#[tauri::command]
 async fn send_notification(
     window: WebviewWindow,
     title: String,
@@ -562,6 +665,30 @@ async fn list_workspace_files(
 ) -> CmdResult<Vec<String>> {
     state
         .list_workspace_files(workspace, query)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn list_workspace_dir(
+    state: State<'_, Arc<DesktopState>>,
+    workspace: String,
+    rel_path: Option<String>,
+) -> CmdResult<Vec<WorkspaceDirEntryDto>> {
+    state
+        .list_workspace_dir(workspace, rel_path)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn read_workspace_file(
+    state: State<'_, Arc<DesktopState>>,
+    workspace: String,
+    rel_path: String,
+) -> CmdResult<WorkspaceFileDto> {
+    state
+        .read_workspace_file(workspace, rel_path)
         .await
         .map_err(err)
 }
@@ -902,6 +1029,8 @@ fn main() {
             get_attachment,
             get_approval_options,
             submit_message,
+            steer_submission,
+            recall_submission,
             stop_thread,
             resume_thread,
             compact_thread,
@@ -917,9 +1046,13 @@ fn main() {
             set_model,
             get_stats,
             get_diagnose,
+            get_session_trace,
+            get_trace_manifest,
             get_git_status,
             get_git_diff,
             list_workspace_files,
+            list_workspace_dir,
+            read_workspace_file,
             list_memories,
             create_memory,
             update_memory,
@@ -941,6 +1074,13 @@ fn main() {
             remote_cancel_pair,
             remote_revoke_device,
             remote_set_service,
+            provider_auth_status,
+            provider_start_login,
+            provider_cancel_login,
+            provider_set_api_key,
+            provider_logout,
+            provider_set_default,
+            open_external_url,
             list_mcp_servers,
             save_mcp_server,
             remove_mcp_server,

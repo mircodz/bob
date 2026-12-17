@@ -34,7 +34,7 @@ pub struct LoginHandle {
 pub fn begin_login() -> LoginHandle {
     let cfg = config();
     let pkce = pkce();
-    let state = super::base64_url(&std::process::id().to_le_bytes());
+    let state = pkce.verifier.chars().take(24).collect::<String>();
     let url = authorize_url(&cfg, &pkce, &state);
     LoginHandle { url, pkce, state }
 }
@@ -50,8 +50,15 @@ pub async fn finish_login(handle: LoginHandle) -> anyhow::Result<()> {
 pub fn is_logged_in() -> bool {
     AuthStore::load()
         .get("anthropic")
-        .map(|c| !c.token.is_empty())
+        .map(|c| !c.token.is_empty() && !c.is_api_key())
         .unwrap_or(false)
+}
+
+pub fn stored_api_key() -> Option<String> {
+    AuthStore::load()
+        .get("anthropic")
+        .filter(|c| c.is_api_key() && !c.token.is_empty())
+        .map(|c| c.token.clone())
 }
 
 /// Refresh expired tokens; error if not logged in.

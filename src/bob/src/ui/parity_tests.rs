@@ -713,13 +713,11 @@ fn sidebar_cells_match_production_roster_padding_and_agent_names() {
                 thread: child.id.clone(),
                 depth: 1,
                 launch_sequence: 1,
-                workflow_operation: None,
             },
             bob_kernel::ThreadDetails {
                 thread: finished.id.clone(),
                 depth: 2,
                 launch_sequence: 2,
-                workflow_operation: None,
             },
         ];
         app.threads.extend([child, finished]);
@@ -797,7 +795,6 @@ fn sidebar_retains_the_production_scroll_window_when_selection_moves_up() {
             thread: child.id.clone(),
             depth: 1,
             launch_sequence: index,
-            workflow_operation: None,
         });
         app.threads.push(child);
     }

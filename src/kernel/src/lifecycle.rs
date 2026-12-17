@@ -7,11 +7,11 @@ pub(crate) fn owner_open(db: &Connection, run: &RunId) -> anyhow::Result<bool> {
 }
 
 pub(crate) fn pending(db: &Connection, run: &RunId) -> anyhow::Result<bool> {
-    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM threads t LEFT JOIN agents a ON a.thread=t.id WHERE t.parent_run=?1 AND (a.state IN ('queued','running') OR EXISTS(SELECT 1 FROM runs r WHERE r.thread=t.id AND r.state IN ('active','interrupted','stopping')))) OR EXISTS(SELECT 1 FROM jobs WHERE run=?1 AND kind IN ('task','workflow') AND state IN ('queued','running','stopping'))", [run], |r| r.get(0))?)
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM threads t LEFT JOIN agents a ON a.thread=t.id WHERE t.parent_run=?1 AND (a.state IN ('queued','running') OR EXISTS(SELECT 1 FROM runs r WHERE r.thread=t.id AND r.state IN ('active','interrupted','stopping')))) OR EXISTS(SELECT 1 FROM jobs WHERE run=?1 AND kind='task' AND state IN ('queued','running','stopping'))", [run], |r| r.get(0))?)
 }
 
 pub(crate) fn blocked(db: &Connection, run: &RunId) -> anyhow::Result<bool> {
-    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM threads t JOIN agents a ON a.thread=t.id WHERE t.parent_run=?1 AND NOT EXISTS(SELECT 1 FROM runs stopping WHERE stopping.thread=t.id AND stopping.state='stopping') AND ((a.state='unknown' AND a.reported=0) OR (t.held=1 AND (a.state IN ('queued','running') OR EXISTS(SELECT 1 FROM runs r WHERE r.thread=t.id AND r.state='interrupted'))))) OR EXISTS(SELECT 1 FROM jobs WHERE run=?1 AND kind IN ('task','workflow') AND state='unknown' AND delivered=0)", [run], |r| r.get(0))?)
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM threads t JOIN agents a ON a.thread=t.id WHERE t.parent_run=?1 AND NOT EXISTS(SELECT 1 FROM runs stopping WHERE stopping.thread=t.id AND stopping.state='stopping') AND ((a.state='unknown' AND a.reported=0) OR (t.held=1 AND (a.state IN ('queued','running') OR EXISTS(SELECT 1 FROM runs r WHERE r.thread=t.id AND r.state='interrupted'))))) OR EXISTS(SELECT 1 FROM jobs WHERE run=?1 AND kind='task' AND state='unknown' AND delivered=0)", [run], |r| r.get(0))?)
 }
 
 pub(crate) fn hold_join(
@@ -161,13 +161,12 @@ pub(crate) fn stopped_by_user(db: &Connection, thread: &ThreadId) -> anyhow::Res
 }
 
 /// Whether a waiting call will collect this agent's report as its result:
-/// the task, explore or workflow call that launched it, or a `read_agent` or
+/// the task or explore call that launched it, or a `read_agent` or
 /// `wait_agent` of its owner.
 fn collected_by_call(db: &Connection, thread: &ThreadId, role: &str) -> anyhow::Result<bool> {
     let waited: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM operations o JOIN threads t ON t.parent_run=o.run WHERE t.id=?1 AND o.kind='tool' AND o.state IN ('pending','ready','approval','waiting') AND ((o.name='wait_agent' AND json_extract(o.input,'$.thread_id')=?1) OR (o.name='read_agent' AND (json_extract(o.input,'$.agent') IN (t.id,t.name) OR EXISTS(SELECT 1 FROM json_each(o.input,'$.agents') e WHERE e.value IN (t.id,t.name))))))", [thread], |r| r.get(0))?;
     let launcher = match role {
         "task" | "explore" => "SELECT EXISTS(SELECT 1 FROM agents a JOIN operations o ON o.id=a.operation WHERE a.thread=?1 AND (o.state IN ('pending','ready','approval','preparing','started','waiting') OR EXISTS(SELECT 1 FROM task_groups g WHERE g.operation=o.id AND g.state='running' AND g.job IS NOT NULL)))",
-        "workflow" => "SELECT EXISTS(SELECT 1 FROM agents a JOIN workflows w ON w.operation=a.operation WHERE a.thread=?1 AND w.result IS NULL)",
         _ => return Ok(waited),
     };
     Ok(waited || db.query_row(launcher, [thread], |r| r.get(0))?)
@@ -376,7 +375,7 @@ pub(crate) fn resume_tree(tx: &Transaction<'_>, root: &ThreadId) -> anyhow::Resu
             [&thread],
         )?;
         tx.execute("UPDATE agents SET state='running' WHERE thread=?1 AND state='unknown' AND reported=0 AND EXISTS(SELECT 1 FROM runs WHERE thread=?1 AND state='active')", [&thread])?;
-        tx.execute("UPDATE jobs SET state='running' WHERE thread=?1 AND kind IN ('task','workflow') AND state='unknown' AND delivered=0", [&thread])?;
+        tx.execute("UPDATE jobs SET state='running' WHERE thread=?1 AND kind='task' AND state='unknown' AND delivered=0", [&thread])?;
         tx.execute("UPDATE threads SET held=0 WHERE id=?1", [&thread])?;
         change(tx, Some(&thread), "thread_resumed", &thread.0)?;
     }

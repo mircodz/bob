@@ -21,7 +21,8 @@ impl Actor {
             | Command::Steer { thread, .. }
             | Command::SteerWithAttachments { thread, .. }
             | Command::Background { thread, .. } => thread.clone(),
-            Command::RecallSubmission { submission, .. } => ThreadId(db.query_row(
+            Command::RecallSubmission { submission, .. }
+            | Command::SteerSubmission { submission, .. } => ThreadId(db.query_row(
                 "SELECT thread FROM submissions WHERE id=?1",
                 [submission],
                 |r| r.get(0),

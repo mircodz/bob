@@ -199,9 +199,9 @@ pub(crate) async fn response(
     (response, release)
 }
 
-pub(crate) fn workflow_spec() -> ToolSpec {
+pub(crate) fn nested_schema_tool_spec() -> ToolSpec {
     ToolSpec {
-        name: "workflow".into(),
+        name: "nested_pipeline".into(),
         description: "Run a structured pipeline.\nExamples:\n[{\"steps\":[{\"agent\":{\"prompt\":\"日本語\"}}]}]".into(),
         input_schema: json!({
             "type": "object",
@@ -222,8 +222,8 @@ pub(crate) fn workflow_spec() -> ToolSpec {
 }
 
 /// Nested `$ref`/`oneOf` schemas must reach the wire unchanged, with no root combiners.
-pub(crate) fn assert_workflow_tool(tool: &Value, schema_key: &str, spec: &ToolSpec) {
-    assert_eq!(tool["name"], "workflow");
+pub(crate) fn assert_nested_schema_tool(tool: &Value, schema_key: &str, spec: &ToolSpec) {
+    assert_eq!(tool["name"], "nested_pipeline");
     assert_eq!(tool["description"], spec.description);
     assert_eq!(tool[schema_key], spec.input_schema);
 }

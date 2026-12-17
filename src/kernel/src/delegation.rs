@@ -192,8 +192,8 @@ pub(crate) fn settle(
                 let schema: Value = decode(schema)?;
                 let value: Value =
                     serde_json::from_str(text).context("final answer is not JSON")?;
-                let validator = crate::workflow::schema::CompiledSchema::compile(&schema)
-                    .map_err(anyhow::Error::msg)?;
+                let validator =
+                    bob_types::CompiledSchema::compile(&schema).map_err(anyhow::Error::msg)?;
                 validator.validate(&value).map_err(anyhow::Error::msg)?;
                 Ok(())
             })
@@ -265,16 +265,6 @@ pub(crate) fn result_on_stop(
                 None
             }
         }
-        "workflow" => db
-            .query_row(
-                "SELECT result FROM workflows WHERE operation=?1",
-                [operation],
-                |r| r.get::<_, Option<String>>(0),
-            )
-            .optional()?
-            .flatten()
-            .map(|id| full_artifact(db, &ArtifactId(id)))
-            .transpose()?,
         "wait_agent" => input["thread_id"]
             .as_str()
             .map(|id| crate::lifecycle::report_text(db, &ThreadId(id.into())))
@@ -567,8 +557,6 @@ pub(crate) fn advance_groups(tx: &Transaction<'_>, session: &SessionId) -> anyho
     }
     Ok(())
 }
-/// Default display cap for generated workflow step labels in the agents sidebar.
-pub(crate) const TITLE_CHARS: usize = 40;
 /// Maximum stored agent name length, in characters (matches `coordination::resolve`).
 pub(crate) const MAX_NAME_CHARS: usize = 160;
 /// Lenient schema cap for `task` / `explore` descriptions so valid calls are not rejected.

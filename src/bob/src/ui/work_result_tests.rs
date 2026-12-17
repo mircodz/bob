@@ -110,85 +110,6 @@ fn partial_task_failure_is_not_green_even_when_tool_execution_succeeded() {
 }
 
 #[test]
-fn workflow_partial_map_keeps_outcomes_and_failure_details() {
-    let source = json!({
-        "status":"failed", "error":"map phase incomplete; dependent reduction skipped",
-        "output": {
-            "results":[{"summary":"Good result"}, null],
-            "outcomes":[
-                {"input":"good.rs", "status":"success", "output":{"summary":"Good result"}, "error":null},
-                {"input":"bad.rs", "status":"failed", "output":null, "error":"child failed; inspect its retained report"}
-            ]
-        },
-        "agents":[agent("map/0", "completed", json!("{\"summary\":\"Good result\"}")), agent("map/1", "failed", json!("Validation rejected output"))]
-    }).to_string();
-    let entry = entry("workflow", &source);
-    let collapsed = rows(&entry, false, 120);
-    assert!(has_color(&collapsed[..1], "•", Palette::ERROR()));
-    assert!(screen(&collapsed).contains("dependent reduction skipped"));
-    let rendered = rows(&entry, true, 120);
-    let shown = screen(&rendered);
-    assert!(shown.contains("good.rs"));
-    assert!(shown.contains("bad.rs"));
-    assert!(shown.contains("child failed; inspect its retained report"));
-    assert!(shown.contains("Validation rejected output"));
-    assert_eq!(shown.matches("Good result").count(), 1);
-    assert!(has_color(&rendered, "child failed", Palette::ERROR()));
-    assert!(!shown.contains("\"outcomes\""));
-    assert_inspectable(&rendered, "workflow");
-}
-
-#[test]
-fn successful_workflow_preserves_nested_typed_output_and_reduction() {
-    let source = json!({"status":"success", "error":null, "agents":[], "output":{
-        "review":{"branches":{"left":{"findings":["Unicode λ", "Parser is sound"]}, "right":{"verified":true, "count":2}}},
-        "reduced":{"summary":"Ready to merge"}, "rounds":3, "termination_reason":"dry"
-    }}).to_string();
-    let rendered = rows(&entry("workflow", &source), true, 100);
-    let shown = screen(&rendered);
-    for expected in [
-        "review",
-        "branches",
-        "left",
-        "right",
-        "Unicode λ",
-        "verified: true",
-        "count: 2",
-        "Ready to merge",
-        "rounds: 3",
-        "termination reason: dry",
-    ] {
-        assert!(shown.contains(expected), "missing {expected}: {shown}");
-    }
-    assert!(has_color(&rendered[..1], "•", Palette::OK()));
-    assert!(!shown.contains('{'));
-    assert_inspectable(&rendered, "workflow");
-}
-
-#[test]
-fn canned_workflow_reduction_and_loop_termination_are_readable() {
-    for output in [
-        json!({"results":["Map report"], "outcomes":[{"input":"src", "status":"success", "output":"Map report", "error":null}], "reduced":"Final synthesis"}),
-        json!({"findings":["First finding"], "rounds":2, "termination_reason":"max_rounds"}),
-        json!({"review":{"findings":["First finding"]}, "_iterations":2, "_stop_reason":"condition_met"}),
-    ] {
-        let source =
-            json!({"status":"success", "output":output, "error":null, "agents":[]}).to_string();
-        let rendered = rows(&entry("workflow", &source), true, 100);
-        let shown = screen(&rendered);
-        assert!(has_color(&rendered[..1], "•", Palette::OK()));
-        if output.get("reduced").is_some() {
-            assert!(shown.contains("Final synthesis"));
-            assert_eq!(shown.matches("Map report").count(), 1);
-        } else {
-            assert!(shown.contains("First finding"));
-            assert!(shown.contains("max_rounds") || shown.contains("condition_met"));
-        }
-        assert_inspectable(&rendered, "workflow");
-    }
-}
-
-#[test]
 fn wait_outcomes_do_not_inherit_success_from_tool_execution() {
     for status in ["completed", "failed", "cancelled"] {
         let source = format!("Agent thread-reader {status}. Its report is queued in your context.");
@@ -209,39 +130,6 @@ fn wait_outcomes_do_not_inherit_success_from_tool_execution() {
             work_style(status).fg.unwrap()
         ));
     }
-}
-
-#[test]
-fn cancelled_workflow_shows_node_states_and_retained_artifacts() {
-    let source = json!({"status":"failed", "error":"Workflow stopping; child effects are retained and are not replayed automatically.", "agents":[], "output":[
-        {"path":"root/check", "state":"completed", "result_artifact":"node-good", "error":null},
-        {"path":"root/edit", "state":"cancelled", "result_artifact":"node-partial", "error":"Stopped after partial write"},
-        {"path":"root/review", "state":"unknown", "result_artifact":null, "error":"Outcome uncertain"}
-    ]}).to_string();
-    let rendered = rows(&entry("workflow", &source), true, 120);
-    let shown = screen(&rendered);
-    assert!(has_color(
-        &rendered,
-        "root/check · completed",
-        Palette::OK()
-    ));
-    assert!(has_color(
-        &rendered,
-        "root/edit · cancelled",
-        Palette::DIM()
-    ));
-    assert!(has_color(
-        &rendered,
-        "root/review · unknown",
-        Palette::WARN()
-    ));
-    assert!(has_color(
-        &rendered,
-        "Stopped after partial write",
-        Palette::ERROR()
-    ));
-    assert!(shown.contains("Retained output: node-partial"));
-    assert_inspectable(&rendered, "workflow");
 }
 
 #[test]
@@ -410,12 +298,12 @@ fn spawn_remains_static_and_stop_wait_and_errors_remain_readable() {
 
 #[test]
 fn incomplete_preview_and_display_limits_keep_full_output_access() {
-    let mut partial = entry("workflow", "{\"status\":\"failed\",\"output\":");
+    let mut partial = entry("task", "{\"status\":\"failed\",\"agents\":");
     partial.is_preview = true;
     let rendered = rows(&partial, true, 100);
     assert!(screen(&rendered).contains("Result preview incomplete"));
     assert!(!screen(&rendered).contains("\"status\""));
-    assert_inspectable(&rendered, "workflow");
+    assert_inspectable(&rendered, "task");
     let source = json!({"status":"success", "agents":[agent("long", "completed", json!("line\n".repeat(1000)))]}).to_string();
     let entry = entry("task", &source);
     let collapsed = rows(&entry, false, 100);
@@ -429,9 +317,9 @@ fn incomplete_preview_and_display_limits_keep_full_output_access() {
 
 #[test]
 fn unicode_and_nested_ansi_are_safe_in_actual_terminal_cells() {
-    let source = json!({"status":"failed", "error":"\u{1b}[31mFailure λ\u{1b}[0m", "agents":[agent("\u{1b}]0;evil\u{7}审查", "failed", json!("\u{1b}[2JPartial 👩‍💻 é retained"))], "output":{"nested":{"summary":"\u{1b}[32m日本語\u{1b}[0m", "detail":"\u{1b}]8;;https://example.invalid\u{7}visible\u{1b}]8;;\u{7}"}}}).to_string();
+    let source = json!({"status":"failed", "error":"\u{1b}[31mFailure λ\u{1b}[0m", "agents":[agent("\u{1b}]0;evil\u{7}审查", "failed", json!("\u{1b}[2JPartial 👩‍💻 é retained\n\u{1b}[32m日本語\u{1b}[0m\n\u{1b}]8;;https://example.invalid\u{7}visible\u{1b}]8;;\u{7}"))]}).to_string();
     for width in [24, 40, 80, 120] {
-        let rendered = rows(&entry("workflow", &source), true, width);
+        let rendered = rows(&entry("task", &source), true, width);
         let shown = screen(&rendered);
         assert!(!shown.contains('\u{1b}'));
         assert!(!shown.contains("evil"));

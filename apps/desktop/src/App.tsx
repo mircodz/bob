@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
+  Activity,
   ArrowLeft,
   AtSign,
   BarChart3,
@@ -8,18 +9,20 @@ import {
   Check,
   CheckCheck,
   ChevronDown,
+  ChevronRight,
   Compass,
   CornerDownLeft,
   Eye,
-  FolderGit2,
+  Folder,
+  FolderOpen,
   GitBranch,
   ImagePlus,
   Layers,
   Loader2,
-  MessageSquareText,
   Mic,
   MicOff,
   Minimize2,
+  Pencil,
   Play,
   Plus,
   RefreshCw,
@@ -36,7 +39,6 @@ import { ActivityBar } from "./components/ActivityBar";
 import { AgentsSidebar } from "./components/AgentsSidebar";
 import {
   CommandPalette,
-  renderHighlightedText,
   type PaletteAction,
 } from "./components/CommandPalette";
 import {
@@ -46,23 +48,24 @@ import {
   type SlashArgOption,
   type SlashSuggestion,
 } from "./components/ComposerPopover";
-import { GitChangesDrawer } from "./components/GitChangesDrawer";
+import {
+  GitChangesDrawer,
+  type WorkspaceDrawerTab,
+} from "./components/GitChangesDrawer";
 import { JobsModal } from "./components/JobsModal";
 import { MemoryView } from "./components/MemoryView";
-import { DiagnoseModal, InspectorModal, NewSessionModal } from "./components/Modals";
+import { InspectorModal, NewSessionModal } from "./components/Modals";
 import { PromptDeck, TodoShelf } from "./components/PromptDeck";
-import { McpModal } from "./components/McpModal";
-import { RemoteModal } from "./components/RemoteModal";
+import { ProviderOnboarding } from "./components/ProviderOnboarding";
 import { SelectMenu } from "./components/SelectMenu";
+import { SessionDiagnosticsView } from "./components/SessionDiagnosticsView";
+import { SettingsModal, type SettingsTab } from "./components/SettingsModal";
 import { StatsView } from "./components/StatsView";
 import { TabBar, type OpenTab } from "./components/TabBar";
 import { TranscriptView } from "./components/TranscriptView";
-import { VoiceModal } from "./components/VoiceModal";
 import type {
   BootstrapDto,
   ClipboardImageDto,
-  ContentSearchMatch,
-  Diagnosis,
   Entry,
   GitStatusDto,
   ImageAttachmentInput,
@@ -72,6 +75,7 @@ import type {
   ModelInfo,
   OpenedSessionDto,
   PermissionMode,
+  ProviderAuthStatusDto,
   ReasoningEffort,
   SessionSummary,
   SessionTabStatus,
@@ -79,6 +83,7 @@ import type {
   View,
   VoiceInstallProgressDto,
   VoiceStatusDto,
+  WorkspaceGroupDto,
 } from "./types/bob";
 import {
   extractTodosFromEntries,
@@ -195,6 +200,42 @@ function readInitialSidebarOpen(): boolean {
   return true;
 }
 
+const SIDEBAR_MIN_WIDTH = 200;
+const SIDEBAR_MAX_WIDTH = 440;
+const SIDEBAR_DEFAULT_WIDTH = 276;
+
+function clampSidebarWidth(w: number): number {
+  if (!Number.isFinite(w)) return SIDEBAR_DEFAULT_WIDTH;
+  return Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_MAX_WIDTH, Math.round(w)));
+}
+
+function readInitialSidebarWidth(): number {
+  try {
+    const raw = localStorage.getItem("bob-sidebar-width");
+    if (raw) {
+      return clampSidebarWidth(Number(raw));
+    }
+  } catch {
+    // ignore
+  }
+  return SIDEBAR_DEFAULT_WIDTH;
+}
+
+function readInitialCollapsedWorkspaces(): Set<string> {
+  try {
+    const raw = localStorage.getItem("bob-collapsed-workspaces-v1");
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return new Set(parsed.filter((x): x is string => typeof x === "string"));
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return new Set();
+}
+
 function readFileAsImage(file: File): Promise<PendingImage> {
   return new Promise((resolve, reject) => {
     const rawMime = (file.type || "").toLowerCase();
@@ -257,18 +298,18 @@ interface TabState {
 export const App: React.FC = () => {
   const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(readInitialSidebarOpen);
-  const [nav, setNav] = useState<"sessions" | "stats" | "memories">("sessions");
+  const [sidebarWidth, setSidebarWidth] = useState<number>(readInitialSidebarWidth);
+  const [resizingSidebar, setResizingSidebar] = useState(false);
+  const [collapsedWorkspaces, setCollapsedWorkspaces] = useState<Set<string>>(
+    readInitialCollapsedWorkspaces
+  );
+  const [workspaceGroups, setWorkspaceGroups] = useState<Record<string, WorkspaceGroupDto>>({});
+  const [nav, setNav] = useState<"sessions" | "stats" | "memories" | "diagnostics">("sessions");
   const [bootstrap, setBootstrap] = useState<BootstrapDto | null>(null);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [activeIds, setActiveIds] = useState<Set<string>>(new Set());
   const [nextBefore, setNextBefore] = useState<number | null>(null);
   const [search, setSearch] = useState("");
-  const [searchTab, setSearchTab] = useState<"sessions" | "messages">("sessions");
-  const [contentResults, setContentResults] = useState<ContentSearchMatch[]>([]);
-  const [contentNextBefore, setContentNextBefore] = useState<number | null>(null);
-  const [contentHasMore, setContentHasMore] = useState(false);
-  const [loadingContent, setLoadingContent] = useState(false);
-  const [scope, setScope] = useState<"all" | "local">("all");
   const [loadingSessions, setLoadingSessions] = useState(true);
 
   const [openTabs, setOpenTabs] = useState<OpenTab[]>([]);
@@ -301,17 +342,17 @@ export const App: React.FC = () => {
   const [cursorPos, setCursorPos] = useState(0);
   const [sending, setSending] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
-  const [agentsOpen, setAgentsOpen] = useState(true);
+  const [agentsOpen, setAgentsOpen] = useState(false);
   const [newSessionOpen, setNewSessionOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [gitDrawerOpen, setGitDrawerOpen] = useState(false);
+  const [gitDrawerTab, setGitDrawerTab] = useState<WorkspaceDrawerTab>("changes");
   const [gitDrawerInitialPath, setGitDrawerInitialPath] = useState<string | null | undefined>(
     undefined
   );
   const [gitStatus, setGitStatus] = useState<GitStatusDto | null>(null);
   const [jobsModalOpen, setJobsModalOpen] = useState(false);
   const [jobsModalInitialId, setJobsModalInitialId] = useState<string | null>(null);
-  const [diagnosis, setDiagnosis] = useState<Diagnosis | null>(null);
   const [inspector, setInspector] = useState<InspectorState | null>(null);
 
   // Local Whisper voice dictation
@@ -320,12 +361,12 @@ export const App: React.FC = () => {
     "idle"
   );
   const [voiceLevel, setVoiceLevel] = useState(0);
-  const [voiceModalOpen, setVoiceModalOpen] = useState(false);
   const [voiceInstallProgress, setVoiceInstallProgress] =
     useState<VoiceInstallProgressDto | null>(null);
-  const [remoteModalOpen, setRemoteModalOpen] = useState(false);
   const [remoteRunning, setRemoteRunning] = useState(false);
-  const [mcpModalOpen, setMcpModalOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
+  const [authStatus, setAuthStatus] = useState<ProviderAuthStatusDto | null>(null);
+  const openTabsStorageKeyRef = useRef<string>("bob-open-tabs-v1");
 
   useEffect(() => {
     api
@@ -584,23 +625,32 @@ export const App: React.FC = () => {
   );
 
   const refreshSessionsList = useCallback(
-    async (opts?: { search?: string; scope?: "all" | "local"; appendBefore?: number }) => {
+    async (opts?: { search?: string; appendBefore?: number }) => {
       const q = opts?.search ?? search;
-      const sc = opts?.scope ?? scope;
-      const ws = sc === "local" ? bootstrap?.default_workspace : undefined;
       setLoadingSessions(true);
       try {
         const res = await api.listSessions({
           search: q,
-          workspace: ws,
           before: opts?.appendBefore,
           limit: 50,
         });
-        setActiveIds(new Set(res.active_session_ids));
+        if (res.workspace_groups) {
+          setWorkspaceGroups((prev) => ({ ...prev, ...res.workspace_groups }));
+        }
         setNextBefore(res.page.next_before);
         if (opts?.appendBefore) {
-          setSessions((prev) => [...prev, ...res.page.sessions]);
+          setActiveIds((prev) => {
+            const next = new Set(prev);
+            for (const id of res.active_session_ids) next.add(id);
+            return next;
+          });
+          setSessions((prev) => {
+            const seen = new Set(prev.map((s) => s.id));
+            const extra = res.page.sessions.filter((s) => !seen.has(s.id));
+            return extra.length > 0 ? [...prev, ...extra] : prev;
+          });
         } else {
+          setActiveIds(new Set(res.active_session_ids));
           setSessions(res.page.sessions);
         }
       } catch (e) {
@@ -609,7 +659,7 @@ export const App: React.FC = () => {
         setLoadingSessions(false);
       }
     },
-    [bootstrap?.default_workspace, scope, search]
+    [search]
   );
 
   // Instant multi-tab switch/open:
@@ -662,7 +712,17 @@ export const App: React.FC = () => {
             restoreTabState(previewState);
           }
         } catch (e) {
-          if (activeTabIdRef.current === sessionId) setBannerError(String(e));
+          const msg = String(e);
+          if (msg.includes("Query returned no rows") || msg.includes("not found")) {
+            setOpenTabs((prev) => prev.filter((t) => t.sessionId !== sessionId));
+            tabStateRef.current.delete(sessionId);
+            tabStatusRef.current.delete(sessionId);
+            if (activeTabIdRef.current === sessionId) {
+              setActiveTabId(null);
+            }
+          } else if (activeTabIdRef.current === sessionId) {
+            setBannerError(msg);
+          }
           return;
         }
       }
@@ -797,23 +857,49 @@ export const App: React.FC = () => {
 
   const tabsHydratedRef = useRef(false);
 
-  // Persist open tabs and active tab across Desktop restarts
+  // Persist open tabs and active tab across Desktop restarts (excluding empty 0-message sessions)
   useEffect(() => {
     if (!tabsHydratedRef.current) return;
     try {
+      const nonEmptySessionIds = new Set(
+        sessions.filter((s) => s.message_count > 0).map((s) => s.id)
+      );
+      const persistable = openTabs.filter((t) => {
+        if (nonEmptySessionIds.has(t.sessionId)) return true;
+        if (opened?.session.id === t.sessionId) {
+          return (
+            olderEntries.length > 0 ||
+            (view?.entries ?? []).some(
+              (e) => e.kind === "submission" || e.kind === "assistant"
+            )
+          );
+        }
+        const st = tabStateRef.current.get(t.sessionId);
+        if (!st) return true; // restored from disk and not yet inspected
+        return (
+          st.olderEntries.length > 0 ||
+          (st.view?.entries ?? []).some(
+            (e) => e.kind === "submission" || e.kind === "assistant"
+          )
+        );
+      });
+      const persistedActive =
+        activeTabId && persistable.some((t) => t.sessionId === activeTabId)
+          ? activeTabId
+          : persistable[0]?.sessionId ?? null;
       const payload = {
-        tabs: openTabs.slice(0, 20).map((t) => ({
+        tabs: persistable.slice(0, 20).map((t) => ({
           sessionId: t.sessionId,
           title: t.title,
           workspace: t.workspace,
         })),
-        activeTabId,
+        activeTabId: persistedActive,
       };
-      localStorage.setItem("bob-open-tabs-v1", JSON.stringify(payload));
+      localStorage.setItem(openTabsStorageKeyRef.current, JSON.stringify(payload));
     } catch {
       // ignore storage quota errors
     }
-  }, [activeTabId, openTabs]);
+  }, [activeTabId, olderEntries.length, openTabs, opened?.session.id, sessions, view?.entries]);
 
   // Initial bootstrap
   useEffect(() => {
@@ -823,16 +909,28 @@ export const App: React.FC = () => {
       .then((boot) => {
         if (!alive) return;
         setBootstrap(boot);
+        setAuthStatus(boot.auth ?? null);
+        openTabsStorageKeyRef.current = boot.auth?.isolated_home
+          ? `bob-open-tabs-v1:${boot.database}`
+          : "bob-open-tabs-v1";
         setSessions(boot.sessions.sessions);
+        if (boot.workspace_groups) {
+          setWorkspaceGroups(boot.workspace_groups);
+        }
         setActiveIds(new Set(boot.active_session_ids));
         setNextBefore(boot.sessions.next_before);
         setLoadingSessions(false);
+
+        if (boot.auth && !boot.auth.has_any_auth) {
+          tabsHydratedRef.current = true;
+          return;
+        }
 
         const knownById = new Map(boot.sessions.sessions.map((s) => [s.id, s]));
         let restoredTabs: OpenTab[] = [];
         let restoredActive: string | null = null;
         try {
-          const raw = localStorage.getItem("bob-open-tabs-v1");
+          const raw = localStorage.getItem(openTabsStorageKeyRef.current);
           if (raw) {
             const parsed = JSON.parse(raw) as {
               tabs?: Array<{ sessionId?: string; title?: string; workspace?: string }>;
@@ -886,52 +984,14 @@ export const App: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Debounced search/scope filter (Sessions tab & Cross-session Messages tab)
-  const refreshContentSearch = useCallback(
-    async (opts?: { query?: string; scope?: "all" | "local"; appendBefore?: number }) => {
-      const q = (opts?.query ?? search).trim();
-      const sc = opts?.scope ?? scope;
-      if (q.length < 2) {
-        setContentResults([]);
-        setContentNextBefore(null);
-        setContentHasMore(false);
-        setLoadingContent(false);
-        return;
-      }
-      setLoadingContent(true);
-      try {
-        const ws = sc === "local" ? bootstrap?.default_workspace : undefined;
-        const res = await api.searchContent({
-          query: q,
-          workspace: ws,
-          beforeSequence: opts?.appendBefore ?? null,
-          limit: 30,
-        });
-        setContentResults((prev) =>
-          opts?.appendBefore ? [...prev, ...res.matches] : res.matches
-        );
-        setContentNextBefore(res.next_before_sequence);
-        setContentHasMore(res.has_more);
-      } catch (e) {
-        setBannerError(String(e));
-      } finally {
-        setLoadingContent(false);
-      }
-    },
-    [bootstrap?.default_workspace, scope, search]
-  );
-
+  // Debounced session search filter
   useEffect(() => {
     if (!bootstrap) return;
     const timer = window.setTimeout(() => {
-      if (searchTab === "messages") {
-        void refreshContentSearch({ query: search, scope });
-      } else {
-        void refreshSessionsList({ search, scope });
-      }
+      void refreshSessionsList({ search });
     }, 180);
     return () => window.clearTimeout(timer);
-  }, [search, scope, searchTab, bootstrap, refreshSessionsList, refreshContentSearch]);
+  }, [search, bootstrap, refreshSessionsList]);
 
   // Live streaming, per-session status/notifications, read-only tick, and voice listeners
   useEffect(() => {
@@ -1523,6 +1583,64 @@ export const App: React.FC = () => {
     activeThreadSummary?.state === "interrupted" ||
     activeThreadSummary?.state === "held";
 
+  const [steeringIds, setSteeringIds] = useState<Record<string, boolean>>({});
+  const [recallingIds, setRecallingIds] = useState<Record<string, boolean>>({});
+
+  const queuedMessages = useMemo(() => {
+    const latestById = new Map<
+      string,
+      { state: string; sequence: number; text: string; attachments: number }
+    >();
+    for (const e of combinedEntries) {
+      if (!e.submission || e.thread !== selectedThreadId) continue;
+      const prev = latestById.get(e.submission.id);
+      if (!prev || e.submission.sequence >= prev.sequence) {
+        latestById.set(e.submission.id, {
+          state: e.submission.state,
+          sequence: e.submission.sequence,
+          text: e.text,
+          attachments: e.attachments?.length ?? 0,
+        });
+      }
+    }
+    const ordered: Array<{ id: string; text: string; attachments: number }> = [];
+    const seen = new Set<string>();
+    const metaQueue = metadata?.queue;
+    if (metaQueue) {
+      for (const item of metaQueue.pending) {
+        if (item.thread !== selectedThreadId) continue;
+        const known = latestById.get(item.id);
+        if (known && known.sequence >= metaQueue.sequence && known.state !== "pending") {
+          continue;
+        }
+        seen.add(item.id);
+        ordered.push({
+          id: item.id,
+          text: item.text,
+          attachments: known?.attachments ?? 0,
+        });
+      }
+    }
+    for (const e of combinedEntries) {
+      if (!e.submission || e.thread !== selectedThreadId) continue;
+      const id = e.submission.id;
+      if (seen.has(id)) continue;
+      const known = latestById.get(id);
+      if (!known || known.state !== "pending") continue;
+      if (metaQueue && metaQueue.sequence > known.sequence) {
+        const metaSub = metaQueue.submissions.find((s) => s.id === id);
+        if (metaSub && metaSub.state !== "pending") continue;
+      }
+      seen.add(id);
+      ordered.push({
+        id,
+        text: known.text,
+        attachments: known.attachments,
+      });
+    }
+    return ordered;
+  }, [combinedEntries, metadata?.queue, selectedThreadId]);
+
   const waitingAgentsCount = useMemo(
     () =>
       threads.filter(
@@ -1603,6 +1721,18 @@ export const App: React.FC = () => {
     [applyOpenedForTab, refreshSessionsList, saveActiveTabState]
   );
 
+  const handleOnboardingComplete = useCallback(
+    (status: ProviderAuthStatusDto) => {
+      setAuthStatus(status);
+      if (bootstrap?.default_workspace && !opened) {
+        void handleCreateSession(bootstrap.default_workspace).catch((e) => {
+          setBannerError(String(e));
+        });
+      }
+    },
+    [bootstrap?.default_workspace, handleCreateSession, opened]
+  );
+
   const handleClearThread = useCallback(async () => {
     if (!isLive || !selectedThreadId || !opened) return;
     try {
@@ -1638,15 +1768,13 @@ export const App: React.FC = () => {
     }
   }, [isLive, opened, refreshActiveThread, selectedThreadId]);
 
-  const handleOpenDiagnose = useCallback(async () => {
-    if (!isLive || !opened) return;
-    try {
-      const diag = await api.getDiagnose(opened.session.id);
-      setDiagnosis(diag);
-    } catch (e) {
-      setBannerError(String(e));
+  const handleOpenDiagnose = useCallback(() => {
+    if (opened?.session.id) {
+      setNav((prev) => (prev === "diagnostics" ? "sessions" : "diagnostics"));
+    } else {
+      setSettingsTab("diagnostics");
     }
-  }, [isLive, opened]);
+  }, [opened?.session.id]);
 
   const handleToggleVoice = useCallback(async () => {
     if (voiceState === "listening") {
@@ -1672,7 +1800,7 @@ export const App: React.FC = () => {
       }
     }
     if (!st.supported || !st.active_model) {
-      setVoiceModalOpen(true);
+      setSettingsTab("voice");
       return;
     }
     try {
@@ -1681,7 +1809,7 @@ export const App: React.FC = () => {
     } catch (e) {
       const msg = String(e);
       if (msg.toLowerCase().includes("no voice model")) {
-        setVoiceModalOpen(true);
+        setSettingsTab("voice");
       } else {
         setBannerError(msg);
       }
@@ -2009,6 +2137,21 @@ export const App: React.FC = () => {
           } else {
             setGitDrawerInitialPath(q.toLowerCase() === "all" ? null : undefined);
           }
+          setGitDrawerTab("changes");
+          setGitDrawerOpen(true);
+        },
+      },
+      {
+        id: "files",
+        label: "Browse Workspace Files",
+        description: "Open the workspace file explorer and code viewer",
+        category: "View",
+        disabled: !opened?.session.workspace,
+        keywords: ["files", "explorer", "tree", "browse", "code"],
+        run: () => {
+          void refreshGitStatus();
+          setGitDrawerTab("files");
+          setGitDrawerInitialPath(undefined);
           setGitDrawerOpen(true);
         },
       },
@@ -2059,7 +2202,6 @@ export const App: React.FC = () => {
         label: "Session Diagnostics",
         description: "Inspect threads, latency, retries, and database health",
         category: "View",
-        disabled: !isLive,
         keywords: ["health", "debug", "latency"],
         run: handleOpenDiagnose,
       },
@@ -2204,6 +2346,25 @@ export const App: React.FC = () => {
         run: toggleSidebar,
       },
       {
+        id: "settings",
+        slash: "/settings",
+        label: "Settings",
+        description: "Appearance, providers, MCP servers, voice, remote control, and diagnostics",
+        category: "View",
+        shortcut: `${modKey},`,
+        keywords: ["preferences", "config", "theme", "providers", "mcp", "voice", "remote", "diagnostics"],
+        run: () => setSettingsTab("general"),
+      },
+      {
+        id: "providers",
+        slash: "/providers",
+        label: "Providers & Login",
+        description: "Sign in to GitHub Copilot, Claude, OpenAI, or configure API keys",
+        category: "Model",
+        keywords: ["login", "auth", "oauth", "copilot", "anthropic", "claude", "openai", "deepseek", "api key"],
+        run: () => setSettingsTab("providers"),
+      },
+      {
         id: "voice",
         slash: "/voice",
         label: "Voice Dictation Setup",
@@ -2213,7 +2374,7 @@ export const App: React.FC = () => {
         category: "Model",
         shortcut: "Ctrl+R",
         keywords: ["mic", "whisper", "dictation", "speech", "audio"],
-        run: () => setVoiceModalOpen(true),
+        run: () => setSettingsTab("voice"),
       },
       {
         id: "mcp",
@@ -2222,7 +2383,7 @@ export const App: React.FC = () => {
         description: "Add, edit, hot-reload MCP servers and edit external config files",
         category: "View",
         keywords: ["mcp", "tools", "servers", "config", "reload", "integrations"],
-        run: () => setMcpModalOpen(true),
+        run: () => setSettingsTab("mcp"),
       },
       {
         id: "remote",
@@ -2233,7 +2394,7 @@ export const App: React.FC = () => {
           : "Pair your iPhone / Android over P2P and manage remote access",
         category: "View",
         keywords: ["phone", "iphone", "mobile", "remote", "qr", "pair", "daemon"],
-        run: () => setRemoteModalOpen(true),
+        run: () => setSettingsTab("remote"),
       },
       {
         id: "close-tab",
@@ -2644,6 +2805,7 @@ export const App: React.FC = () => {
           run: () => {
             finish();
             void refreshGitStatus();
+            setGitDrawerTab("changes");
             setGitDrawerInitialPath(null);
             setGitDrawerOpen(true);
           },
@@ -2661,6 +2823,7 @@ export const App: React.FC = () => {
             run: () => {
               finish();
               void refreshGitStatus();
+              setGitDrawerTab("changes");
               setGitDrawerInitialPath(f.path);
               setGitDrawerOpen(true);
             },
@@ -3000,7 +3163,7 @@ export const App: React.FC = () => {
       await api.submitMessage(
         selectedThreadId,
         text,
-        forceSteer || isThreadBusy,
+        forceSteer,
         opened.session.id,
         payload
       );
@@ -3012,12 +3175,72 @@ export const App: React.FC = () => {
       } else {
         await refreshActiveThread();
       }
+      if (!sessions.some((s) => s.id === opened.session.id)) {
+        void refreshSessionsList();
+      }
     } catch (e) {
       setBannerError(String(e));
     } finally {
       setSending(false);
     }
   };
+
+  const handleSteerQueued = useCallback(
+    async (submissionId: string) => {
+      if (!opened || opened.mode !== "live") return;
+      setSteeringIds((prev) => ({ ...prev, [submissionId]: true }));
+      setBannerError(null);
+      try {
+        await api.steerSubmission(submissionId, opened.session.id);
+        await refreshActiveThread();
+      } catch (e) {
+        setBannerError(String(e));
+      } finally {
+        setSteeringIds((prev) => {
+          const next = { ...prev };
+          delete next[submissionId];
+          return next;
+        });
+      }
+    },
+    [opened, refreshActiveThread]
+  );
+
+  const handleRecallQueued = useCallback(
+    async (submissionId: string, editText?: string) => {
+      if (!opened || opened.mode !== "live") return;
+      setRecallingIds((prev) => ({ ...prev, [submissionId]: true }));
+      setBannerError(null);
+      try {
+        await api.recallSubmission(submissionId, opened.session.id);
+        if (editText !== undefined) {
+          setDraft((prev) => {
+            const trimmed = prev.trim();
+            return trimmed ? `${editText}\n${prev}` : editText;
+          });
+          window.requestAnimationFrame(() => {
+            const el = textareaRef.current;
+            if (el) {
+              el.focus();
+              const end = el.value.length;
+              el.setSelectionRange(end, end);
+              setCursorPos(end);
+            }
+          });
+        }
+        await refreshActiveThread();
+      } catch (e) {
+        setBannerError(String(e));
+      } finally {
+        setRecallingIds((prev) => {
+          const next = { ...prev };
+          delete next[submissionId];
+          return next;
+        });
+      }
+    },
+    [opened, refreshActiveThread]
+  );
 
   // Global keyboard shortcuts:
   // Cmd/Ctrl+F (Find in thread), Cmd/Ctrl+K (Palette), Cmd/Ctrl+N (New Session),
@@ -3034,6 +3257,11 @@ export const App: React.FC = () => {
           setFindFocusToken((t) => t + 1);
           return;
         }
+      }
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && key === ",") {
+        e.preventDefault();
+        setSettingsTab((prev) => (prev ? null : "general"));
+        return;
       }
       if ((e.metaKey || e.ctrlKey) && !e.altKey && key === "k") {
         e.preventDefault();
@@ -3114,21 +3342,12 @@ export const App: React.FC = () => {
         } else if (findOpen) {
           e.preventDefault();
           setFindOpen(false);
-        } else if (voiceModalOpen) {
+        } else if (settingsTab) {
           e.preventDefault();
-          setVoiceModalOpen(false);
-        } else if (mcpModalOpen) {
-          e.preventDefault();
-          setMcpModalOpen(false);
-        } else if (remoteModalOpen) {
-          e.preventDefault();
-          setRemoteModalOpen(false);
+          setSettingsTab(null);
         } else if (inspector) {
           e.preventDefault();
           setInspector(null);
-        } else if (diagnosis) {
-          e.preventDefault();
-          setDiagnosis(null);
         } else if (jobsModalOpen) {
           e.preventDefault();
           setJobsModalOpen(false);
@@ -3178,7 +3397,6 @@ export const App: React.FC = () => {
     };
   }, [
     closeTab,
-    diagnosis,
     filePopoverOpen,
     findOpen,
     gitDrawerOpen,
@@ -3198,12 +3416,10 @@ export const App: React.FC = () => {
     popoverKey,
     refreshActiveThread,
     selectedThreadId,
+    settingsTab,
     slashArgPopoverOpen,
     slashPopoverOpen,
     toggleSidebar,
-    mcpModalOpen,
-    remoteModalOpen,
-    voiceModalOpen,
     voiceState,
   ]);
 
@@ -3241,6 +3457,119 @@ export const App: React.FC = () => {
     [metadata?.jobs]
   );
 
+  const toggleWorkspaceGroup = useCallback((groupKey: string) => {
+    setCollapsedWorkspaces((prev) => {
+      const next = new Set(prev);
+      if (next.has(groupKey)) next.delete(groupKey);
+      else next.add(groupKey);
+      try {
+        localStorage.setItem("bob-collapsed-workspaces-v1", JSON.stringify([...next]));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
+  const startSidebarResize = useCallback(
+    (e: React.MouseEvent) => {
+      e.preventDefault();
+      const startX = e.clientX;
+      const startWidth = sidebarWidth;
+      let latest = startWidth;
+      setResizingSidebar(true);
+      const onMove = (ev: MouseEvent) => {
+        latest = clampSidebarWidth(startWidth + (ev.clientX - startX));
+        setSidebarWidth(latest);
+      };
+      const onUp = () => {
+        setResizingSidebar(false);
+        try {
+          localStorage.setItem("bob-sidebar-width", String(latest));
+        } catch {
+          // ignore
+        }
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    },
+    [sidebarWidth]
+  );
+
+  const resetSidebarWidth = useCallback(() => {
+    setSidebarWidth(SIDEBAR_DEFAULT_WIDTH);
+    try {
+      localStorage.setItem("bob-sidebar-width", String(SIDEBAR_DEFAULT_WIDTH));
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const groupedSessions = useMemo(() => {
+    const groups: Array<{
+      key: string;
+      name: string;
+      sessions: SessionSummary[];
+      statusDot: "waiting" | "failed" | "working" | "unread" | "live" | "open" | null;
+    }> = [];
+    const byKey = new Map<string, (typeof groups)[number]>();
+    const tabById = new Map(openTabs.map((t) => [t.sessionId, t]));
+    const rank: Record<string, number> = {
+      waiting: 5,
+      failed: 4,
+      working: 3,
+      unread: 2,
+      live: 1,
+      open: 0,
+    };
+
+    for (const s of sessions) {
+      const tab = tabById.get(s.id);
+      if (s.message_count === 0 && !tab && opened?.session.id !== s.id) {
+        continue;
+      }
+      const meta = workspaceGroups[s.workspace];
+      const key = meta?.group_key || s.workspace || "__unknown__";
+      const name = meta?.group_name || workspaceName(s.workspace) || "Other";
+      let group = byKey.get(key);
+      if (!group) {
+        group = { key, name, sessions: [], statusDot: null };
+        byKey.set(key, group);
+        groups.push(group);
+      }
+      group.sessions.push(s);
+
+      let candidate: (typeof group)["statusDot"] = null;
+      if (tab) {
+        candidate =
+          tab.status === "waiting"
+            ? "waiting"
+            : tab.status === "failed"
+              ? "failed"
+              : tab.status === "working"
+                ? "working"
+                : tab.unread
+                  ? "unread"
+                  : "open";
+      } else if (activeIds.has(s.id)) {
+        candidate = "live";
+      }
+      if (
+        candidate &&
+        (!group.statusDot || (rank[candidate] ?? -1) > (rank[group.statusDot] ?? -1))
+      ) {
+        group.statusDot = candidate;
+      }
+    }
+    return groups;
+  }, [activeIds, openTabs, opened?.session.id, sessions, workspaceGroups]);
+
+  if (bootstrap && authStatus && !authStatus.has_any_auth) {
+    return <ProviderOnboarding onAuthenticated={handleOnboardingComplete} />;
+  }
+
   return (
     <div className="app-frame">
       <TabBar
@@ -3257,7 +3586,12 @@ export const App: React.FC = () => {
         onNewTab={() => setNewSessionOpen(true)}
       />
 
-      <div className={`app-shell ${!sidebarOpen ? "rail-collapsed" : ""}`}>
+      <div
+        className={`app-shell ${!sidebarOpen ? "rail-collapsed" : ""} ${
+          resizingSidebar ? "rail-resizing" : ""
+        }`}
+        style={{ "--left-rail-width": `${sidebarWidth}px` } as React.CSSProperties}
+      >
         <ActivityBar
           nav={nav}
           sidebarOpen={sidebarOpen}
@@ -3266,11 +3600,9 @@ export const App: React.FC = () => {
           hasWorkspace={Boolean(opened?.session.workspace)}
           runningJobsCount={runningJobsCount}
           hasSession={Boolean(opened)}
-          isLive={isLive}
           voiceListening={voiceState === "listening"}
-          voiceSupported={voiceStatus?.supported !== false}
           remoteRunning={remoteRunning}
-          theme={theme}
+          settingsOpen={settingsTab !== null}
           onClickSessions={() => {
             if (nav !== "sessions") {
               setNav("sessions");
@@ -3282,19 +3614,19 @@ export const App: React.FC = () => {
           onNewSession={() => setNewSessionOpen(true)}
           onOpenGit={() => {
             void refreshGitStatus();
+            setGitDrawerTab((gitStatus?.dirty ?? 0) > 0 ? "changes" : "files");
             setGitDrawerInitialPath(undefined);
             setGitDrawerOpen(true);
           }}
           onOpenJobs={() => handleOpenJobs()}
+          onClickDiagnostics={() =>
+            setNav((prev) => (prev === "diagnostics" ? "sessions" : "diagnostics"))
+          }
           onClickStats={() => setNav((prev) => (prev === "stats" ? "sessions" : "stats"))}
           onClickMemories={() =>
             setNav((prev) => (prev === "memories" ? "sessions" : "memories"))
           }
-          onOpenVoice={() => setVoiceModalOpen(true)}
-          onOpenMcp={() => setMcpModalOpen(true)}
-          onOpenRemote={() => setRemoteModalOpen(true)}
-          onOpenDiagnose={() => void handleOpenDiagnose()}
-          onToggleTheme={toggleTheme}
+          onOpenSettings={() => setSettingsTab((prev) => (prev ? null : "general"))}
         />
 
         {/* Collapsible Sessions Drawer */}
@@ -3326,13 +3658,11 @@ export const App: React.FC = () => {
 
         <div className="rail-search-wrap">
           <div className="search-box">
-            <Search size={13} />
+            <Search size={14} />
             <input
               type="text"
               className="search-input"
-              placeholder={
-                searchTab === "messages" ? "Search all messages…" : "Search sessions…"
-              }
+              placeholder="Search sessions…"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
@@ -3343,46 +3673,9 @@ export const App: React.FC = () => {
                 onClick={() => setSearch("")}
                 title="Clear search"
               >
-                <X size={11} />
+                <X size={12} />
               </button>
             )}
-          </div>
-          <div className="scope-row">
-            <div className="scope-pills">
-              <button
-                type="button"
-                className={`pill-btn ${searchTab === "sessions" ? "active" : ""}`}
-                onClick={() => setSearchTab("sessions")}
-                title="Browse and filter sessions"
-              >
-                Sessions
-              </button>
-              <button
-                type="button"
-                className={`pill-btn ${searchTab === "messages" ? "active" : ""}`}
-                onClick={() => setSearchTab("messages")}
-                title="Search across message contents in all sessions"
-              >
-                Messages
-              </button>
-            </div>
-            <div className="scope-pills">
-              <button
-                type="button"
-                className={`pill-btn ${scope === "all" ? "active" : ""}`}
-                onClick={() => setScope("all")}
-              >
-                All
-              </button>
-              <button
-                type="button"
-                className={`pill-btn ${scope === "local" ? "active" : ""}`}
-                onClick={() => setScope("local")}
-                title={bootstrap?.default_workspace || "Current repository"}
-              >
-                Local
-              </button>
-            </div>
           </div>
         </div>
 
@@ -3391,136 +3684,139 @@ export const App: React.FC = () => {
           onScroll={(e) => {
             const el = e.currentTarget;
             if (el.scrollHeight - el.scrollTop - el.clientHeight >= 140) return;
-            if (searchTab === "sessions") {
-              if (nextBefore !== null && !loadingSessions) {
-                refreshSessionsList({ appendBefore: nextBefore });
-              }
-            } else if (contentHasMore && contentNextBefore !== null && !loadingContent) {
-              void refreshContentSearch({ appendBefore: contentNextBefore });
+            if (nextBefore !== null && !loadingSessions) {
+              refreshSessionsList({ appendBefore: nextBefore });
             }
           }}
         >
-          {searchTab === "messages" ? (
-            <>
-              {search.trim().length < 2 ? (
-                <div className="rail-empty-note">
-                  Type at least 2 characters to search messages across all sessions.
-                </div>
-              ) : contentResults.length === 0 && !loadingContent ? (
-                <div className="rail-empty-note">No matching messages</div>
-              ) : (
-                contentResults.map((m, idx) => {
-                  const roleLabel =
-                    m.kind === "title"
-                      ? "Title"
-                      : m.kind === "submission"
-                        ? "You"
-                        : m.kind === "assistant"
-                          ? "Bob"
-                          : m.thread_name || m.kind;
-                  return (
-                    <button
-                      key={`${m.session_id}:${m.thread_id}:${m.sequence ?? idx}`}
-                      type="button"
-                      className={`content-match-item ${
-                        opened?.session.id === m.session_id ? "selected" : ""
-                      }`}
-                      onClick={() =>
-                        void handleJumpToSequenceInThread(
-                          m.session_id,
-                          m.thread_id,
-                          m.sequence
-                        )
-                      }
-                    >
-                      <div className="content-match-top">
-                        <span className="session-title">
-                          {m.title || "Untitled session"}
-                        </span>
-                        <span className="content-match-role">{roleLabel}</span>
-                      </div>
-                      <div className="content-match-snippet">
-                        {renderHighlightedText(m.snippet, search)}
-                      </div>
-                      <div className="session-meta">
-                        <span className="session-ws-chip" title={m.workspace}>
-                          <FolderGit2 size={10} />
-                          {workspaceName(m.workspace)}
-                        </span>
-                        {!m.is_root_thread && (
-                          <span className="content-match-thread" title={m.thread_name}>
-                            <MessageSquareText size={9} />
-                            {m.thread_name || "agent"}
-                          </span>
-                        )}
-                        <span className="mono">{formatRelativeTime(m.updated_at)}</span>
-                      </div>
-                    </button>
-                  );
-                })
-              )}
-
-              {loadingContent && (
-                <div className="infinite-loader">
-                  <Loader2 size={12} className="spin" />
-                  <span>Searching…</span>
-                </div>
-              )}
-            </>
-          ) : (
-            <>
-              {sessions.map((s) => {
-                const selected = opened?.session.id === s.id;
-                const tab = openTabs.find((t) => t.sessionId === s.id);
-                const isActiveElsewhere = activeIds.has(s.id) && !tab;
+          <>
+              {groupedSessions.map((group) => {
+                const isSearching = search.trim().length > 0;
+                const collapsed = !isSearching && collapsedWorkspaces.has(group.key);
                 return (
-                  <button
-                    key={s.id}
-                    type="button"
-                    className={`session-item ${selected ? "selected" : ""}`}
-                    onClick={() => openSession(s.id)}
-                  >
-                    <div className="session-item-top">
-                      <span className="session-title">
-                        {s.title || s.preview || "Untitled session"}
+                  <div key={group.key} className="session-group">
+                    <button
+                      type="button"
+                      className="session-group-head"
+                      onClick={() => toggleWorkspaceGroup(group.key)}
+                      title={group.key}
+                    >
+                      <span className="session-group-left">
+                        <span className="session-group-icon-slot" aria-hidden="true">
+                          {collapsed ? (
+                            <>
+                              <Folder size={14} className="session-group-folder" />
+                              <ChevronRight size={14} className="session-group-chevron" />
+                            </>
+                          ) : (
+                            <>
+                              <FolderOpen size={14} className="session-group-folder" />
+                              <ChevronDown size={14} className="session-group-chevron" />
+                            </>
+                          )}
+                        </span>
+                        <span className="session-group-name">{group.name}</span>
                       </span>
-                      {tab ? (
-                        <span
-                          className={`tab-status-dot ${
-                            tab.status === "working"
-                              ? "working"
-                              : tab.status === "waiting"
-                                ? "waiting"
-                                : tab.status === "failed"
-                                  ? "failed"
-                                  : tab.unread
-                                    ? "unread"
-                                    : "open"
-                          }`}
-                          title={`Open in tab (${tab.status})`}
-                        />
-                      ) : (
-                        isActiveElsewhere && (
-                          <span
-                            className="live-dot"
-                            title="Active in another bob process (opens in Live Inspect)"
-                          />
-                        )
-                      )}
-                    </div>
-                    <div className="session-meta">
-                      <span className="session-ws-chip" title={s.workspace}>
-                        <FolderGit2 size={10} />
-                        {workspaceName(s.workspace)}
+                      <span className="session-group-right">
+                        {collapsed &&
+                          group.statusDot &&
+                          (group.statusDot === "live" ? (
+                            <span className="live-dot" title="Active in another bob process" />
+                          ) : (
+                            <span
+                              className={`tab-status-dot ${group.statusDot}`}
+                              title={`Session ${group.statusDot}`}
+                            />
+                          ))}
+                        <span className="session-group-count mono">
+                          {group.sessions.length}
+                        </span>
                       </span>
-                      <span className="mono">{formatRelativeTime(s.updated_at)}</span>
-                    </div>
-                  </button>
+                    </button>
+
+                    {!collapsed && (
+                      <div className="session-group-items">
+                        {group.sessions.map((s) => {
+                          const selected = opened?.session.id === s.id;
+                          const tab = openTabs.find((t) => t.sessionId === s.id);
+                          const isActiveElsewhere = activeIds.has(s.id) && !tab;
+                          const meta = workspaceGroups[s.workspace];
+                          const subLabel = meta?.is_worktree
+                            ? meta.branch || meta.workspace_label
+                            : meta?.workspace_label || null;
+                          return (
+                            <button
+                              key={s.id}
+                              type="button"
+                              className={`session-item ${selected ? "selected" : ""}`}
+                              onClick={() => openSession(s.id)}
+                              title={s.workspace}
+                            >
+                              <div className="session-item-top">
+                                <span className="session-title">
+                                  {s.title || s.preview || "Untitled session"}
+                                </span>
+                                <span className="session-item-trail">
+                                  {tab ? (
+                                    <span
+                                      className={`tab-status-dot ${
+                                        tab.status === "working"
+                                          ? "working"
+                                          : tab.status === "waiting"
+                                            ? "waiting"
+                                            : tab.status === "failed"
+                                              ? "failed"
+                                              : tab.unread
+                                                ? "unread"
+                                                : "open"
+                                      }`}
+                                      title={`Open in tab (${tab.status})`}
+                                    />
+                                  ) : (
+                                    isActiveElsewhere && (
+                                      <span
+                                        className="live-dot"
+                                        title="Active in another bob process (opens in Live Inspect)"
+                                      />
+                                    )
+                                  )}
+                                  <span className="session-time mono">
+                                    {formatRelativeTime(s.updated_at)}
+                                  </span>
+                                </span>
+                              </div>
+                              {subLabel && (
+                                <div className="session-sub-row">
+                                  <span
+                                    className="session-sub-badge"
+                                    title={meta?.workspace_label || subLabel}
+                                  >
+                                    {meta?.is_worktree && <GitBranch size={9} />}
+                                    {subLabel}
+                                  </span>
+                                </div>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
                 );
               })}
 
-              {!loadingSessions && sessions.length === 0 && (
+              {!loadingSessions && groupedSessions.length === 0 && (
                 <div className="rail-empty-note">No matching sessions</div>
+              )}
+
+              {nextBefore !== null && !loadingSessions && (
+                <button
+                  type="button"
+                  className="rail-load-more"
+                  onClick={() => refreshSessionsList({ appendBefore: nextBefore })}
+                >
+                  Load more sessions
+                </button>
               )}
 
               {nextBefore !== null && loadingSessions && (
@@ -3529,15 +3825,18 @@ export const App: React.FC = () => {
                   <span>Loading…</span>
                 </div>
               )}
-            </>
-          )}
+          </>
         </div>
 
-        <div className="rail-footer" title={bootstrap?.database}>
-          {bootstrap?.database
-            ? bootstrap.database.replace(/^(?:\/Users\/[^/]+|\/home\/[^/]+|[A-Za-z]:\\Users\\[^\\]+)/, "~")
-            : "~/.bob/sessions.sqlite"}
-        </div>
+        <div
+          className={`rail-resize-handle ${resizingSidebar ? "dragging" : ""}`}
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize sessions sidebar"
+          title="Drag to resize · double-click to reset"
+          onMouseDown={startSidebarResize}
+          onDoubleClick={resetSidebarWidth}
+        />
         </aside>
       )}
 
@@ -3583,6 +3882,29 @@ export const App: React.FC = () => {
               workspace={opened?.session.workspace ?? bootstrap?.default_workspace ?? null}
             />
           </>
+        ) : nav === "diagnostics" ? (
+          <>
+            <header className="topbar">
+              <div className="topbar-left">
+                <Activity size={15} color="var(--accent)" />
+                <span className="topbar-title">Session Diagnostics</span>
+              </div>
+              <div className="topbar-right">
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => setNav("sessions")}
+                >
+                  Back to Session
+                </button>
+              </div>
+            </header>
+            <SessionDiagnosticsView
+              sessionId={opened?.session.id ?? null}
+              sessionTitle={opened?.session.title ?? null}
+              initialThreadId={selectedThreadId}
+            />
+          </>
         ) : (
           <>
             {opened && (
@@ -3593,18 +3915,27 @@ export const App: React.FC = () => {
                     <span className="topbar-title" title={opened.session.title}>
                       {opened.session.title || "Untitled session"}
                     </span>
-                    <span
-                      className="badge badge-neutral"
-                      title={opened.session.workspace}
+                    <button
+                      type="button"
+                      className="badge badge-neutral badge-btn"
+                      onClick={() => {
+                        void refreshGitStatus();
+                        setGitDrawerTab("files");
+                        setGitDrawerInitialPath(undefined);
+                        setGitDrawerOpen(true);
+                      }}
+                      title={`${opened.session.workspace} — click to browse workspace files`}
                     >
+                      <Folder size={11} />
                       {workspaceName(opened.session.workspace)}
-                    </span>
+                    </button>
                     {gitStatus?.is_repo && (
                       <button
                         type="button"
                         className={`git-chip ${gitStatus.dirty > 0 ? "dirty" : ""}`}
                         onClick={() => {
                           void refreshGitStatus();
+                          setGitDrawerTab("changes");
                           setGitDrawerInitialPath(undefined);
                           setGitDrawerOpen(true);
                         }}
@@ -3784,6 +4115,7 @@ export const App: React.FC = () => {
                   onJumpToSequence={handleJumpToActiveSequence}
                   onInspect={handleInspect}
                   onInspectImage={handleInspectImage}
+                  hidePendingSubmissions
                 />
 
                 <div className="composer-deck">
@@ -3930,8 +4262,10 @@ export const App: React.FC = () => {
                             ? metadata.controls.todos
                             : fallbackTodos
                           ).length > 0
-                            ? "has-todos"
-                            : ""
+                            ? "has-todos has-shelf"
+                            : queuedMessages.length > 0
+                              ? "has-shelf"
+                              : ""
                         } ${dragActive ? "drag-active" : ""}`}
                         onDragOver={(e) => {
                           if (opened.mode !== "live") return;
@@ -3965,6 +4299,87 @@ export const App: React.FC = () => {
                           }
                           embedded
                         />
+                        {queuedMessages.length > 0 && (
+                          <div
+                            className={`queue-shelf ${
+                              (metadata?.controls?.todos && metadata.controls.todos.length > 0
+                                ? metadata.controls.todos
+                                : fallbackTodos
+                              ).length > 0
+                                ? "stacked"
+                                : "top"
+                            }`}
+                          >
+                            <div className="queue-shelf-head">
+                              <span>
+                                Queued ({queuedMessages.length})
+                              </span>
+                            </div>
+                            <div className="queue-shelf-list">
+                              {queuedMessages.map((item) => {
+                                const isSteering = Boolean(steeringIds[item.id]);
+                                const isRecalling = Boolean(recallingIds[item.id]);
+                                const oneLine = item.text.replace(/\s+/g, " ").trim();
+                                return (
+                                  <div key={item.id} className="queue-shelf-row">
+                                    <span
+                                      className="queue-shelf-text"
+                                      title={item.text || "Queued image attachment"}
+                                    >
+                                      {item.attachments > 0 && (
+                                        <span className="queue-shelf-att">
+                                          [{item.attachments} img]
+                                        </span>
+                                      )}
+                                      {oneLine || "Image attachment"}
+                                    </span>
+                                    {opened.mode === "live" && (
+                                      <div className="queue-shelf-actions">
+                                        <button
+                                          type="button"
+                                          className="queue-steer-btn"
+                                          disabled={isSteering || isRecalling}
+                                          title="Interrupt current step and steer model with this message immediately"
+                                          onClick={() => void handleSteerQueued(item.id)}
+                                        >
+                                          {isSteering ? (
+                                            <>
+                                              <Loader2 size={10} className="spin" />
+                                              Steering…
+                                            </>
+                                          ) : (
+                                            <>
+                                              <CornerDownLeft size={10} />
+                                              Steer
+                                            </>
+                                          )}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className="queue-icon-btn"
+                                          disabled={isSteering || isRecalling}
+                                          title="Recall into composer to edit"
+                                          onClick={() => void handleRecallQueued(item.id, item.text)}
+                                        >
+                                          <Pencil size={11} />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className="queue-icon-btn"
+                                          disabled={isSteering || isRecalling}
+                                          title="Remove queued message"
+                                          onClick={() => void handleRecallQueued(item.id)}
+                                        >
+                                          <X size={12} />
+                                        </button>
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
                         <div className="composer-box">
                         <input
                           ref={fileInputRef}
@@ -4095,7 +4510,7 @@ export const App: React.FC = () => {
                               : opened.mode === "connecting"
                                 ? "Attaching live session…"
                                 : isThreadBusy
-                                  ? "Send steering message to guide this run… (Esc to stop)"
+                                  ? "Queue follow-up… (Enter to queue · ⌘↵ / ⌥↵ to steer now · Esc to stop)"
                                   : isRootThread
                                     ? "Ask bob anything… (/ commands, @ files, paste images, Ctrl+R voice)"
                                     : `Message ${activeThreadSummary?.name || "agent"}…`
@@ -4266,7 +4681,9 @@ export const App: React.FC = () => {
                             }
                             if (e.key === "Enter" && !e.shiftKey) {
                               e.preventDefault();
-                              void handleSubmit();
+                              void handleSubmit(
+                                isThreadBusy && (e.metaKey || e.ctrlKey || e.altKey)
+                              );
                             }
                           }}
                         />
@@ -4544,12 +4961,17 @@ export const App: React.FC = () => {
                               (!draft.trim() && pendingImages.length === 0) ||
                               sending
                             }
-                            onClick={() => handleSubmit()}
+                            title={
+                              isThreadBusy
+                                ? "Queue for after this turn (Enter) · Cmd/Alt+Enter to steer immediately"
+                                : "Send message (Enter)"
+                            }
+                            onClick={() => handleSubmit(false)}
                           >
                             {isThreadBusy ? (
                               <>
                                 <CornerDownLeft size={12} />
-                                Steer
+                                Queue
                               </>
                             ) : (
                               <>
@@ -4625,10 +5047,6 @@ export const App: React.FC = () => {
         />
       )}
 
-      {diagnosis && (
-        <DiagnoseModal diagnosis={diagnosis} onClose={() => setDiagnosis(null)} />
-      )}
-
       {inspector && (
         <InspectorModal
           title={inspector.title}
@@ -4640,28 +5058,28 @@ export const App: React.FC = () => {
         />
       )}
 
-      {voiceModalOpen && (
-        <VoiceModal
-          status={voiceStatus}
-          progress={voiceInstallProgress}
-          workspace={opened?.session.workspace ?? bootstrap?.default_workspace}
-          onStatusChange={setVoiceStatus}
-          onClose={() => setVoiceModalOpen(false)}
-        />
-      )}
-
-      {mcpModalOpen && (
-        <McpModal
+      {settingsTab && (
+        <SettingsModal
+          initialTab={settingsTab}
+          theme={theme}
+          onSetTheme={setThemeExplicit}
+          databasePath={bootstrap?.database}
           workspace={opened?.session.workspace ?? bootstrap?.default_workspace}
           sessionId={opened?.session.id ?? null}
-          onClose={() => setMcpModalOpen(false)}
-        />
-      )}
-
-      {remoteModalOpen && (
-        <RemoteModal
-          onStatusChange={(s) => setRemoteRunning(s.running)}
-          onClose={() => setRemoteModalOpen(false)}
+          sessionTitle={opened?.session.title ?? null}
+          threadId={selectedThreadId}
+          isLive={isLive}
+          onOpenFullDiagnostics={() => setNav("diagnostics")}
+          voiceStatus={voiceStatus}
+          voiceInstallProgress={voiceInstallProgress}
+          voiceListening={voiceState === "listening"}
+          voiceSupported={voiceStatus?.supported !== false}
+          onVoiceStatusChange={setVoiceStatus}
+          remoteRunning={remoteRunning}
+          onRemoteStatusChange={(s) => setRemoteRunning(s.running)}
+          authStatus={authStatus}
+          onAuthStatusChange={setAuthStatus}
+          onClose={() => setSettingsTab(null)}
         />
       )}
 
@@ -4683,6 +5101,7 @@ export const App: React.FC = () => {
         <GitChangesDrawer
           workspace={opened.session.workspace}
           status={gitStatus}
+          initialTab={gitDrawerTab}
           initialPath={gitDrawerInitialPath}
           onRefreshStatus={() => refreshGitStatus(opened.session.workspace)}
           onInsertMention={isLive ? insertMentionAtCaret : undefined}

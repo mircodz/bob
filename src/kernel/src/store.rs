@@ -11,7 +11,7 @@ use std::fs::{File, OpenOptions};
 use std::path::Path;
 
 pub(crate) const APPLICATION: i64 = 0x424f4232;
-pub(crate) const SCHEMA: i64 = 13;
+pub(crate) const SCHEMA: i64 = 14;
 /// Schema 12 adds targeted indexes for hot-path settlement, submission delivery,
 /// coordination lookups, root thread discovery, and last-measurement queries.
 const PERF_INDEXES_SQL: &str = "
@@ -502,7 +502,6 @@ impl Store {
                 CREATE TABLE operations(id TEXT PRIMARY KEY, run TEXT NOT NULL REFERENCES runs(id), thread TEXT NOT NULL REFERENCES threads(id), name TEXT NOT NULL, kind TEXT NOT NULL, call_id TEXT, input TEXT NOT NULL, state TEXT NOT NULL, prepared TEXT, authorizations TEXT NOT NULL DEFAULT '[]', policy_revision INTEGER NOT NULL DEFAULT 0, result TEXT REFERENCES artifacts(id), display_result TEXT REFERENCES artifacts(id), presentation TEXT, effect_write INTEGER NOT NULL DEFAULT 0, epoch INTEGER NOT NULL DEFAULT 0, profile_revision INTEGER NOT NULL DEFAULT 0);
                 CREATE INDEX runnable_operations ON operations(run,state);
                 CREATE INDEX thread_operations ON operations(thread);
-                CREATE INDEX thread_workflows ON operations(thread,name) WHERE kind='tool' AND name='workflow';
                 CREATE INDEX operation_states ON operations(state);
                 CREATE INDEX thread_approvals ON operations(thread) WHERE state='approval';
                 CREATE TABLE decisions(operation TEXT PRIMARY KEY REFERENCES operations(id), revision INTEGER NOT NULL, preview TEXT NOT NULL, state TEXT NOT NULL, options TEXT NOT NULL DEFAULT '[]');
@@ -527,9 +526,7 @@ impl Store {
                 {title_schema}
                 {jobs_schema}
                 {delegation_schema}
-                {workflow_schema}
-                CREATE INDEX workflow_node_children ON workflow_nodes(operation,child) WHERE child IS NOT NULL;
-                COMMIT;", title_schema=crate::titles::SCHEMA, jobs_schema=crate::jobs::SCHEMA, delegation_schema=crate::delegation::SCHEMA, workflow_schema=crate::workflow::SCHEMA))?;
+                COMMIT;", title_schema=crate::titles::SCHEMA, jobs_schema=crate::jobs::SCHEMA, delegation_schema=crate::delegation::SCHEMA))?;
         }
         let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version < SCHEMA {
@@ -557,6 +554,19 @@ impl Store {
             tx.execute_batch(TIMING_SQL)?;
             tx.execute_batch(PERF_INDEXES_SQL)?;
             tx.execute_batch(crate::attachments::SCHEMA_SQL)?;
+            if version < 14 {
+                tx.execute_batch(
+                    "DROP INDEX IF EXISTS workflow_node_children;
+                     DROP INDEX IF EXISTS thread_workflows;
+                     DROP INDEX IF EXISTS unsettled_workflows;
+                     DROP TABLE IF EXISTS workflow_iterations;
+                     DROP TABLE IF EXISTS workflow_dependencies;
+                     DROP TABLE IF EXISTS workflow_nodes;
+                     DROP TABLE IF EXISTS workflows;
+                     DELETE FROM job_spool WHERE job IN (SELECT id FROM jobs WHERE kind='workflow');
+                     DELETE FROM jobs WHERE kind='workflow';",
+                )?;
+            }
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
         }
@@ -726,6 +736,7 @@ impl Store {
         }
         let (session, thread, detail) = match command {
             Command::RecallSubmission { .. }
+            | Command::SteerSubmission { .. }
             | Command::Background { .. }
             | Command::StopJob { .. } => crate::jobs::command(&tx, command)?,
             Command::CreateSession {
@@ -859,7 +870,6 @@ impl Store {
                 let changed=tx.execute("UPDATE operations SET state=?1 WHERE id=?2 AND state='approval' AND run IN (SELECT id FROM runs WHERE state='active')",params![state,operation])?;
                 ensure!(changed == 1, "owning run is no longer active");
                 if !approve {
-                    crate::workflow::fail(&tx, operation, "Permission denied by user.")?;
                     finish_tool_entry(&tx, operation, "Permission denied by user.", true)?;
                 }
                 if let Command::DecideWithGrant {
@@ -1603,7 +1613,7 @@ pub(crate) fn consume(db: &Connection, id: &CommandId, run: &RunId) -> anyhow::R
             params![estimated_tokens as i64, model],
         )?;
     }
-    if source == "human" {
+    if matches!(source.as_str(), "human" | "steering") {
         // Input queued during a turn shows where it was delivered, not where it
         // was typed, so it sits directly above the reply it caused.
         db.execute(

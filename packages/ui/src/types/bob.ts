@@ -295,7 +295,6 @@ export interface ThreadDetails {
   thread: string;
   depth: number;
   launch_sequence: number;
-  workflow_operation: string | null;
 }
 
 export interface JobSummary {
@@ -304,7 +303,7 @@ export interface JobSummary {
   thread: string;
   operation: string | null;
   run: string | null;
-  kind: "shell" | "task" | "workflow" | "turn";
+  kind: "shell" | "task" | "turn";
   state:
     | "queued"
     | "running"
@@ -355,17 +354,31 @@ export interface Usage {
   cache_read_input_tokens: number;
 }
 
+export interface DailyModelActivity {
+  day: number;
+  model: string;
+  requests: number;
+  tokens: number;
+}
+
 export interface ModelStats {
   model: string;
   requests: number;
   failed: number;
   usage: Usage;
+  avg_first_output_ms?: number | null;
+  avg_duration_ms?: number | null;
+  p95_duration_ms?: number | null;
+  output_tokens_per_sec?: number | null;
 }
 
 export interface ToolStats {
   name: string;
   calls: number;
   failed: number;
+  avg_duration_ms?: number | null;
+  total_duration_ms?: number;
+  timed_calls?: number;
 }
 
 export interface ProjectStats {
@@ -374,6 +387,7 @@ export interface ProjectStats {
   requests: number;
   tokens: number;
   last_active: number;
+  avg_request_ms?: number | null;
 }
 
 export interface SessionStats {
@@ -398,10 +412,122 @@ export interface Stats {
   agents: number;
   usage: Usage;
   activity: Array<[number, number, number]>;
+  model_activity?: DailyModelActivity[];
+  avg_first_output_ms?: number | null;
+  avg_request_ms?: number | null;
+  avg_tool_ms?: number | null;
   models: ModelStats[];
   tools: ToolStats[];
   projects: ProjectStats[];
   session_list: SessionStats[];
+}
+
+export interface TraceThreadSummary {
+  id: string;
+  name: string;
+  is_root: boolean;
+  model: string;
+  requests: number;
+  tool_calls: number;
+}
+
+export interface TraceRequestPoint {
+  index: number;
+  turn_index: number;
+  operation_id: string;
+  model: string;
+  is_compact: boolean;
+  failed: boolean;
+  ttft_ms: number;
+  stream_ms: number;
+  total_ms: number;
+  cache_hit_pct: number | null;
+  input_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  output_tokens: number;
+  error: string | null;
+}
+
+export interface TraceSpan {
+  operation_id: string;
+  kind: "model" | "compact" | "tool" | string;
+  name: string;
+  detail: string;
+  state: string;
+  failed: boolean;
+  offset_ms: number;
+  duration_ms: number;
+  ttft_ms: number | null;
+  wait_ms: number;
+  model: string | null;
+  input_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  output_tokens: number;
+  cache_hit_pct: number | null;
+  output_tokens_per_sec: number | null;
+  estimated_input_tokens: number | null;
+  measured_input_tokens: number | null;
+  exit_code: number | null;
+  error: string | null;
+  manifest_artifact: string | null;
+}
+
+export interface TraceTurn {
+  index: number;
+  run_id: string;
+  prompt: string;
+  state: string;
+  started_at_ms: number;
+  total_ms: number;
+  requests: number;
+  tool_calls: number;
+  retries: number;
+  errors: number;
+  cache_hit_pct: number | null;
+  tokens: number;
+  spans: TraceSpan[];
+}
+
+export interface SessionTrace {
+  session_id: string;
+  thread_id: string;
+  thread_name: string;
+  is_root_thread: boolean;
+  model: string;
+  threads: TraceThreadSummary[];
+  database_bytes: number;
+  total_wall_ms: number;
+  ttft_ms_total: number;
+  stream_ms_total: number;
+  tool_exec_ms_total: number;
+  wait_ms_total: number;
+  p50_first_output_ms: number | null;
+  p95_request_ms: number | null;
+  total_requests: number;
+  failed_requests: number;
+  retries: number;
+  compactions: number;
+  total_tool_calls: number;
+  failed_tool_calls: number;
+  usage: Usage;
+  requests: TraceRequestPoint[];
+  turns: TraceTurn[];
+}
+
+export interface TraceManifestDto {
+  artifact_id: string;
+  model: string | null;
+  workspace: string | null;
+  reasoning: string | null;
+  max_tokens: number | null;
+  system_bytes: number;
+  messages_count: number;
+  tools_count: number;
+  tool_names: string[];
+  preview_json: string;
+  truncated: boolean;
 }
 
 export interface Diagnosis {
@@ -494,18 +620,29 @@ export interface ReadonlyTickDto {
   sequence: number;
 }
 
+export interface WorkspaceGroupDto {
+  group_key: string;
+  group_name: string;
+  workspace_label: string | null;
+  branch: string | null;
+  is_worktree: boolean;
+}
+
 export interface BootstrapDto {
   database: string;
   database_exists: boolean;
   default_workspace: string;
+  auth?: ProviderAuthStatusDto;
   sessions: SessionPage;
   active_session_ids: string[];
   workspaces: string[];
+  workspace_groups?: Record<string, WorkspaceGroupDto>;
 }
 
 export interface SessionListDto {
   page: SessionPage;
   active_session_ids: string[];
+  workspace_groups?: Record<string, WorkspaceGroupDto>;
 }
 
 export interface MemoryItemDto {
@@ -567,6 +704,23 @@ export interface GitStatusDto {
   files: GitFileDto[];
 }
 
+export interface WorkspaceDirEntryDto {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size: number;
+  ignored: boolean;
+}
+
+export interface WorkspaceFileDto {
+  path: string;
+  content: string;
+  size: number;
+  line_count: number;
+  truncated: boolean;
+  is_binary: boolean;
+}
+
 export interface ContentSearchMatch {
   session_id: string;
   thread_id: string;
@@ -598,3 +752,34 @@ export type ClipboardReadDto =
   | { kind: "empty" }
   | { kind: "images"; images: ClipboardImageDto[] }
   | { kind: "text"; text: string };
+
+export type ProviderId = "copilot" | "anthropic" | "openai" | "deepseek";
+
+export interface ProviderAuthEntryDto {
+  id: ProviderId | string;
+  label: string;
+  connected: boolean;
+  method: "oauth" | "api_key" | "env" | null;
+  supports_oauth: boolean;
+  supports_api_key: boolean;
+  base_url: string | null;
+}
+
+export interface ProviderAuthStatusDto {
+  default_provider: string | null;
+  has_any_auth: boolean;
+  isolated_home: boolean;
+  providers: ProviderAuthEntryDto[];
+}
+
+export interface ProviderLoginStartDto {
+  provider: string;
+  flow: "device_code" | "oauth_browser";
+  verification_uri: string;
+  user_code: string | null;
+  browser_opened: boolean;
+}
+
+export type ProviderAuthEventDto =
+  | { kind: "completed"; provider: string; status: ProviderAuthStatusDto }
+  | { kind: "error"; provider: string; message: string };

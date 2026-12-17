@@ -9,7 +9,8 @@ interface VoiceModalProps {
   progress: VoiceInstallProgressDto | null;
   workspace?: string | null;
   onStatusChange: (status: VoiceStatusDto) => void;
-  onClose: () => void;
+  onClose?: () => void;
+  embedded?: boolean;
 }
 
 export const VoiceModal: React.FC<VoiceModalProps> = ({
@@ -18,6 +19,7 @@ export const VoiceModal: React.FC<VoiceModalProps> = ({
   workspace,
   onStatusChange,
   onClose,
+  embedded = false,
 }) => {
   const [busyModel, setBusyModel] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -61,18 +63,14 @@ export const VoiceModal: React.FC<VoiceModalProps> = ({
       ? Math.min(100, Math.round((progress.done_bytes / progress.total_bytes) * 100))
       : 0;
 
-  return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div
-        className="modal-card"
-        style={{ maxWidth: 520 }}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-          <h2 className="modal-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <Mic size={15} color="var(--accent)" />
-            Local Voice Dictation
-          </h2>
+  const content = (
+    <div className={embedded ? "settings-panel-stack" : "modal-card"} style={embedded ? undefined : { maxWidth: 520 }} onClick={embedded ? undefined : (e) => e.stopPropagation()}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+        <h2 className="modal-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <Mic size={15} color="var(--accent)" />
+          Local Voice Dictation
+        </h2>
+        {!embedded && onClose && (
           <button
             type="button"
             className="btn-ghost"
@@ -81,7 +79,8 @@ export const VoiceModal: React.FC<VoiceModalProps> = ({
           >
             <X size={15} />
           </button>
-        </div>
+        )}
+      </div>
 
         <p style={{ margin: 0, fontSize: 12.5, color: "var(--text-2)", lineHeight: 1.5 }}>
           Speech is transcribed locally with Whisper on your device — audio never leaves your
@@ -209,12 +208,20 @@ export const VoiceModal: React.FC<VoiceModalProps> = ({
           </div>
         )}
 
-        <div style={{ display: "flex", justifyContent: "flex-end" }}>
-          <button type="button" className="btn-secondary" onClick={onClose}>
-            Done
-          </button>
-        </div>
+        {!embedded && onClose && (
+          <div style={{ display: "flex", justifyContent: "flex-end" }}>
+            <button type="button" className="btn-secondary" onClick={onClose}>
+              Done
+            </button>
+          </div>
+        )}
       </div>
+  );
+
+  if (embedded) return content;
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      {content}
     </div>
   );
 };

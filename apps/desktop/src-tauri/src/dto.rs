@@ -5,19 +5,31 @@ use bob_kernel::{
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize)]
+pub struct WorkspaceGroupDto {
+    pub group_key: String,
+    pub group_name: String,
+    pub workspace_label: Option<String>,
+    pub branch: Option<String>,
+    pub is_worktree: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct BootstrapDto {
     pub database: String,
     pub database_exists: bool,
     pub default_workspace: String,
+    pub auth: ProviderAuthStatusDto,
     pub sessions: SessionPage,
     pub active_session_ids: Vec<String>,
     pub workspaces: Vec<String>,
+    pub workspace_groups: std::collections::HashMap<String, WorkspaceGroupDto>,
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct SessionListDto {
     pub page: SessionPage,
     pub active_session_ids: Vec<String>,
+    pub workspace_groups: std::collections::HashMap<String, WorkspaceGroupDto>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -203,6 +215,25 @@ pub struct GitStatusDto {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct WorkspaceDirEntryDto {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub ignored: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct WorkspaceFileDto {
+    pub path: String,
+    pub content: String,
+    pub size: u64,
+    pub line_count: usize,
+    pub truncated: bool,
+    pub is_binary: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct ClipboardImageDto {
     pub filename: String,
     pub media_type: String,
@@ -313,4 +344,47 @@ pub struct ConfigFileDto {
 pub struct ConfigFileWriteResultDto {
     pub file: ConfigFileDto,
     pub mcp: Option<McpSnapshotDto>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ProviderAuthEntryDto {
+    pub id: String,
+    pub label: String,
+    pub connected: bool,
+    pub method: Option<String>,
+    pub supports_oauth: bool,
+    pub supports_api_key: bool,
+    pub base_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ProviderAuthStatusDto {
+    pub default_provider: Option<String>,
+    pub has_any_auth: bool,
+    pub isolated_home: bool,
+    pub providers: Vec<ProviderAuthEntryDto>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ProviderLoginStartDto {
+    pub provider: String,
+    pub flow: String,
+    pub verification_uri: String,
+    pub user_code: Option<String>,
+    pub browser_opened: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct TraceManifestDto {
+    pub artifact_id: String,
+    pub model: Option<String>,
+    pub workspace: Option<String>,
+    pub reasoning: Option<String>,
+    pub max_tokens: Option<u64>,
+    pub system_bytes: usize,
+    pub messages_count: usize,
+    pub tools_count: usize,
+    pub tool_names: Vec<String>,
+    pub preview_json: String,
+    pub truncated: bool,
 }

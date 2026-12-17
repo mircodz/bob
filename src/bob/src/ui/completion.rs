@@ -104,7 +104,6 @@ fn slash_argument_items(text: &str, jobs: &[bob_kernel::JobSummary]) -> Option<V
                 let kind = match job.kind {
                     JobKind::Shell => "bash",
                     JobKind::Task => "task",
-                    JobKind::Workflow => "workflow",
                     JobKind::Turn => "turn",
                 };
                 let title: String = job
@@ -127,7 +126,6 @@ fn slash_argument_items(text: &str, jobs: &[bob_kernel::JobSummary]) -> Option<V
                 let kind = match job.kind {
                     JobKind::Shell => "bash",
                     JobKind::Task => "task",
-                    JobKind::Workflow => "workflow",
                     JobKind::Turn => "turn",
                 };
                 let state = match job.state {

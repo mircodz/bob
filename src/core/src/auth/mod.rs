@@ -77,6 +77,10 @@ pub async fn invalidate_openai_token(failed: &str) -> bool {
     storage::invalidate_token_at(&auth_path(), "openai", failed).await
 }
 
+pub const CREDENTIAL_KIND_KEY: &str = "kind";
+pub const CREDENTIAL_KIND_API_KEY: &str = "api_key";
+pub const CREDENTIAL_BASE_URL_KEY: &str = "base_url";
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Credential {
     pub token: String,
@@ -87,6 +91,38 @@ pub struct Credential {
     pub extra: HashMap<String, String>,
 }
 
+impl Credential {
+    pub fn is_api_key(&self) -> bool {
+        self.extra.get(CREDENTIAL_KIND_KEY).map(String::as_str) == Some(CREDENTIAL_KIND_API_KEY)
+    }
+
+    pub fn api_key(key: String, base_url: Option<String>) -> Self {
+        let mut extra = HashMap::new();
+        extra.insert(
+            CREDENTIAL_KIND_KEY.to_string(),
+            CREDENTIAL_KIND_API_KEY.to_string(),
+        );
+        if let Some(url) = base_url
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+        {
+            extra.insert(CREDENTIAL_BASE_URL_KEY.to_string(), url);
+        }
+        Self {
+            token: key,
+            refresh_token: None,
+            extra,
+        }
+    }
+
+    pub fn base_url(&self) -> Option<&str> {
+        self.extra
+            .get(CREDENTIAL_BASE_URL_KEY)
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AuthStore {
     #[serde(default)]
@@ -94,8 +130,9 @@ pub struct AuthStore {
 }
 
 fn auth_path() -> PathBuf {
-    let base = std::env::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    base.join(".bob").join("auth.json")
+    crate::bob_home_dir()
+        .unwrap_or_else(|| PathBuf::from(".").join(".bob"))
+        .join("auth.json")
 }
 
 impl AuthStore {
@@ -340,7 +377,7 @@ pub async fn wait_for_callback(port: u16, expected_state: &str) -> anyhow::Resul
     let req = String::from_utf8_lossy(&buf[..n]);
     let result = callback_code(&req, expected_state);
 
-    let body = "<html><body style='font-family:sans-serif'><h2>bob is authorized ✓</h2><p>You can close this tab and return to the terminal.</p></body></html>";
+    let body = "<html><body style='font-family:sans-serif'><h2>bob is authorized ✓</h2><p>You can close this tab and return to bob.</p></body></html>";
     let resp = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
@@ -531,6 +568,29 @@ fn hex_val(b: u8) -> Option<u8> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn api_key_credentials_distinguish_from_oauth_and_preserve_base_url() {
+        let oauth = Credential {
+            token: "oauth-tok".into(),
+            refresh_token: Some("ref".into()),
+            extra: HashMap::new(),
+        };
+        assert!(!oauth.is_api_key());
+        assert_eq!(oauth.base_url(), None);
+
+        let key = Credential::api_key(
+            "sk-test".into(),
+            Some("  https://proxy.example/v1  ".into()),
+        );
+        assert!(key.is_api_key());
+        assert_eq!(key.token, "sk-test");
+        assert_eq!(key.base_url(), Some("https://proxy.example/v1"));
+
+        let blank_url = Credential::api_key("sk-test".into(), Some("   ".into()));
+        assert!(blank_url.is_api_key());
+        assert_eq!(blank_url.base_url(), None);
+    }
 
     #[test]
     fn base64url_vectors_cover_partial_groups_and_url_alphabet() {

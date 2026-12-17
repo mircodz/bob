@@ -1,4 +1,4 @@
-use crate::{ModelInfo, OperationId, Policy, Profile, SessionId, ThreadId};
+use crate::{ArtifactId, ModelInfo, OperationId, Policy, Profile, SessionId, ThreadId};
 use bob_types::Usage;
 use serde::{Deserialize, Serialize};
 
@@ -118,6 +118,8 @@ pub struct SessionQuery {
     pub workspace: Option<String>,
     pub before: Option<i64>,
     pub limit: usize,
+    #[serde(default)]
+    pub exclude_empty: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionSummary {
@@ -254,32 +256,64 @@ pub struct Stats {
     /// All-time model requests per local day and hour: (day, hour, count). Days before
     /// request times were recorded count shell jobs and session updates instead.
     pub activity: Vec<(i64, u8, u64)>,
+    /// Daily activity broken down by model for the requested range.
+    #[serde(default)]
+    pub model_activity: Vec<DailyModelActivity>,
+    #[serde(default)]
+    pub avg_first_output_ms: Option<u64>,
+    #[serde(default)]
+    pub avg_request_ms: Option<u64>,
+    #[serde(default)]
+    pub avg_tool_ms: Option<u64>,
     pub models: Vec<ModelStats>,
     pub tools: Vec<ToolStats>,
     pub projects: Vec<ProjectStats>,
     /// Sessions active in the range, most recent first, with all-time totals.
     pub session_list: Vec<SessionStats>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct DailyModelActivity {
+    pub day: i64,
+    pub model: String,
+    pub requests: u64,
+    pub tokens: u64,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ModelStats {
     pub model: String,
     pub requests: u64,
     pub failed: u64,
     pub usage: Usage,
+    #[serde(default)]
+    pub avg_first_output_ms: Option<u64>,
+    #[serde(default)]
+    pub avg_duration_ms: Option<u64>,
+    #[serde(default)]
+    pub p95_duration_ms: Option<u64>,
+    #[serde(default)]
+    pub output_tokens_per_sec: Option<f64>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ToolStats {
     pub name: String,
     pub calls: u64,
     pub failed: u64,
+    #[serde(default)]
+    pub avg_duration_ms: Option<u64>,
+    #[serde(default)]
+    pub total_duration_ms: u64,
+    #[serde(default)]
+    pub timed_calls: u64,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ProjectStats {
     pub workspace: String,
     pub sessions: u64,
     pub requests: u64,
     pub tokens: u64,
     pub last_active: i64,
+    #[serde(default)]
+    pub avg_request_ms: Option<u64>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionStats {
@@ -291,6 +325,106 @@ pub struct SessionStats {
     pub requests: u64,
     pub tokens: u64,
     pub agents: u64,
+}
+
+/// Conversation-level diagnostics & turn-by-turn timing trace for one session thread.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SessionTrace {
+    pub session_id: SessionId,
+    pub thread_id: ThreadId,
+    pub thread_name: String,
+    pub is_root_thread: bool,
+    pub model: String,
+    pub threads: Vec<TraceThreadSummary>,
+    pub database_bytes: u64,
+    pub total_wall_ms: u64,
+    pub ttft_ms_total: u64,
+    pub stream_ms_total: u64,
+    pub tool_exec_ms_total: u64,
+    pub wait_ms_total: u64,
+    pub p50_first_output_ms: Option<u64>,
+    pub p95_request_ms: Option<u64>,
+    pub total_requests: u64,
+    pub failed_requests: u64,
+    pub retries: u64,
+    pub compactions: u64,
+    pub total_tool_calls: u64,
+    pub failed_tool_calls: u64,
+    pub usage: Usage,
+    pub requests: Vec<TraceRequestPoint>,
+    pub turns: Vec<TraceTurn>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TraceThreadSummary {
+    pub id: ThreadId,
+    pub name: String,
+    pub is_root: bool,
+    pub model: String,
+    pub requests: u64,
+    pub tool_calls: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TraceRequestPoint {
+    pub index: u32,
+    pub turn_index: u32,
+    pub operation_id: OperationId,
+    pub model: String,
+    pub is_compact: bool,
+    pub failed: bool,
+    pub ttft_ms: u64,
+    pub stream_ms: u64,
+    pub total_ms: u64,
+    pub cache_hit_pct: Option<f64>,
+    pub input_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub output_tokens: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TraceTurn {
+    pub index: u32,
+    pub run_id: String,
+    pub prompt: String,
+    pub state: String,
+    pub started_at_ms: i64,
+    pub total_ms: u64,
+    pub requests: u64,
+    pub tool_calls: u64,
+    pub retries: u64,
+    pub errors: u64,
+    pub cache_hit_pct: Option<f64>,
+    pub tokens: u64,
+    pub spans: Vec<TraceSpan>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TraceSpan {
+    pub operation_id: OperationId,
+    pub kind: String,
+    pub name: String,
+    pub detail: String,
+    pub state: String,
+    pub failed: bool,
+    pub offset_ms: u64,
+    pub duration_ms: u64,
+    pub ttft_ms: Option<u64>,
+    pub wait_ms: u64,
+    pub model: Option<String>,
+    pub input_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_hit_pct: Option<f64>,
+    pub output_tokens_per_sec: Option<f64>,
+    pub estimated_input_tokens: Option<u64>,
+    pub measured_input_tokens: Option<u64>,
+    pub exit_code: Option<i64>,
+    pub error: Option<String>,
+    pub manifest_artifact: Option<ArtifactId>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HumanQuestion {
@@ -324,7 +458,6 @@ pub struct ThreadDetails {
     pub thread: ThreadId,
     pub depth: usize,
     pub launch_sequence: i64,
-    pub workflow_operation: Option<OperationId>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

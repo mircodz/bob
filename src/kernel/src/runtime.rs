@@ -3,7 +3,6 @@ use crate::jobs::{JobSummary, ProgressUpdate, QueueSnapshot, QueuedInput, ToolPr
 use crate::live::{LiveProjection, LiveSnapshot};
 use crate::model::*;
 use crate::store::*;
-use crate::workflow_contracts::{WorkflowQuery, WorkflowQueryResult};
 use anyhow::{ensure, Context};
 use bob_types::{Completion, ContentBlock, Message, Role, StopReason, ToolSpec};
 use futures::FutureExt;
@@ -50,10 +49,10 @@ pub struct RuntimeOptions {
 const WAIT_NOTICE_AFTER: Duration = Duration::from_secs(5);
 pub(super) const MAX_ACTIVE_WORKERS: usize = 512;
 
-/// Checked on every scheduler tick. The CROSS JOINs make SQLite start from the
-/// small partial indexes of running groups and unsettled workflows; joining
-/// from `threads` instead walks every operation the session ever ran.
-pub(crate) const RUNNABLE_SQL: &str = "SELECT EXISTS(SELECT 1 FROM runs r JOIN threads t ON t.id=r.thread WHERE t.session=?1 AND r.state IN ('active','stopping')) OR EXISTS(SELECT 1 FROM submissions s JOIN threads t ON t.id=s.thread WHERE t.session=?1 AND t.held=0 AND s.state='queued') OR EXISTS(SELECT 1 FROM task_groups g CROSS JOIN operations o ON o.id=g.operation CROSS JOIN threads t ON t.id=o.thread WHERE t.session=?1 AND g.state='running') OR EXISTS(SELECT 1 FROM workflows w CROSS JOIN operations o ON o.id=w.operation CROSS JOIN threads t ON t.id=o.thread WHERE t.session=?1 AND w.result IS NULL)";
+/// Checked on every scheduler tick. The CROSS JOIN makes SQLite start from the
+/// small partial index of running task groups; joining from `threads` instead
+/// walks every operation the session ever ran.
+pub(crate) const RUNNABLE_SQL: &str = "SELECT EXISTS(SELECT 1 FROM runs r JOIN threads t ON t.id=r.thread WHERE t.session=?1 AND r.state IN ('active','stopping')) OR EXISTS(SELECT 1 FROM submissions s JOIN threads t ON t.id=s.thread WHERE t.session=?1 AND t.held=0 AND s.state='queued') OR EXISTS(SELECT 1 FROM task_groups g CROSS JOIN operations o ON o.id=g.operation CROSS JOIN threads t ON t.id=o.thread WHERE t.session=?1 AND g.state='running')";
 
 pub struct Runtime;
 #[derive(Clone)]
@@ -219,13 +218,6 @@ impl Handle {
             .send(Input::Activate(session, bootstrap, tx))
             .await?;
         rx.await?
-    }
-    pub async fn workflow_query(
-        &self,
-        session: SessionId,
-        query: WorkflowQuery,
-    ) -> anyhow::Result<WorkflowQueryResult> {
-        self.reader.workflow_query(session, query).await
     }
 
     pub async fn jobs(&self, session: SessionId) -> anyhow::Result<Vec<JobSummary>> {
@@ -519,7 +511,6 @@ impl Actor {
             .chain(crate::coordination::tools())
             .chain(crate::history::tools())
             .chain(crate::conversations::tools())
-            .chain(crate::workflow::tools())
         {
             let name = tool.spec.name.clone();
             ensure!(
@@ -1131,7 +1122,7 @@ impl Actor {
                     HashMap::with_capacity(worker_ids.len());
                 {
                     let sql = format!(
-                        "SELECT o.id, r.state='active' AND o.epoch=c.epoch AND (o.profile_revision=t.profile_revision OR o.name='compact') FROM operations o JOIN runs r ON r.id=o.run JOIN contexts c ON c.thread=o.thread JOIN threads t ON t.id=o.thread WHERE o.id IN ({placeholders})"
+                        "SELECT o.id, r.state='active' AND o.epoch=c.epoch AND (o.profile_revision=t.profile_revision OR o.name='compact') AND NOT (o.kind='model' AND o.name='model' AND EXISTS(SELECT 1 FROM submissions s WHERE s.thread=o.thread AND s.state='queued' AND s.source='steering' AND (s.owner_run IS NULL OR s.owner_run=o.run))) FROM operations o JOIN runs r ON r.id=o.run JOIN contexts c ON c.thread=o.thread JOIN threads t ON t.id=o.thread WHERE o.id IN ({placeholders})"
                     );
                     let mut stmt = self.store.db.prepare(&sql)?;
                     let rows = stmt
@@ -1216,7 +1207,7 @@ impl Actor {
             return Ok(());
         }
         let needs_housekeeping: bool = self.store.db.prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM task_groups g CROSS JOIN operations o ON o.id=g.operation CROSS JOIN threads t ON t.id=o.thread WHERE g.state='running' AND t.session=?1 AND (NOT EXISTS(SELECT 1 FROM agents a WHERE a.operation=g.operation AND a.state IN ('queued','running')) OR (g.job IS NOT NULL AND EXISTS(SELECT 1 FROM jobs j WHERE j.id=g.job AND j.state='stopping')))) OR EXISTS(SELECT 1 FROM workflows w CROSS JOIN operations o ON o.id=w.operation CROSS JOIN threads t ON t.id=o.thread WHERE w.result IS NULL AND t.session=?1) OR EXISTS(SELECT 1 FROM submissions s JOIN threads t ON t.id=s.thread WHERE t.session=?1 AND t.held=0 AND s.state='queued' AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.thread=t.id AND o.state='unknown') AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.thread=t.id AND r.state IN ('active','interrupted','stopping')))"
+            "SELECT EXISTS(SELECT 1 FROM task_groups g CROSS JOIN operations o ON o.id=g.operation CROSS JOIN threads t ON t.id=o.thread WHERE g.state='running' AND t.session=?1 AND (NOT EXISTS(SELECT 1 FROM agents a WHERE a.operation=g.operation AND a.state IN ('queued','running')) OR (g.job IS NOT NULL AND EXISTS(SELECT 1 FROM jobs j WHERE j.id=g.job AND j.state='stopping')))) OR EXISTS(SELECT 1 FROM submissions s JOIN threads t ON t.id=s.thread WHERE t.session=?1 AND t.held=0 AND s.state='queued' AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.thread=t.id AND o.state='unknown') AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.thread=t.id AND r.state IN ('active','interrupted','stopping')))"
         )?.query_row([session], |r| r.get(0))?;
         if needs_housekeeping {
             let tx = self
@@ -1224,7 +1215,6 @@ impl Actor {
                 .db
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             crate::delegation::advance_groups(&tx, session)?;
-            crate::workflow::cleanup(&tx, session, &self.models)?;
             let ready: Vec<(String, String)> = {
                 let mut stmt = tx.prepare_cached("SELECT t.id,s.id FROM threads t JOIN submissions s ON s.rowid=(SELECT MIN(x.rowid) FROM submissions x WHERE x.thread=t.id AND x.state='queued') WHERE t.held=0 AND (?1 IS NOT NULL AND t.session=?1) AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.thread=t.id AND o.state='unknown') AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.thread=t.id AND r.state IN ('active','interrupted','stopping')) ORDER BY s.rowid LIMIT 256")?;
                 let rows = stmt.query_map([self.selected_session.as_ref()], |r| {
@@ -1439,7 +1429,6 @@ impl Actor {
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if tx.execute("UPDATE operations SET state='failed' WHERE id=?1 AND state IN ('pending','ready','approval','waiting')", [operation])? == 1 {
-            crate::workflow::fail(&tx, operation, &text)?;
             finish_tool_entry(&tx, operation, &text, true)?;
             change(&tx, Some(thread), "tool_failed", &operation.0)?;
         }
@@ -1515,7 +1504,6 @@ impl Actor {
                 | "spawn_agent"
                 | "list_agents"
                 | "stop_agent"
-                | "workflow"
         ) {
             if !self.authorize_control(&op, &workspace, revision, decision)? {
                 return Ok(());
@@ -1804,7 +1792,6 @@ impl Actor {
                 [&op.id],
             )?;
         }
-        crate::workflow::fail(&tx, &op.id, text)?;
         finish_tool_entry(&tx, &op.id, text, true)?;
         tx.execute("UPDATE operations SET state='failed' WHERE id=?1", [&op.id])?;
         change(&tx, Some(&op.thread), "tool_failed", &op.id.0)?;
@@ -1890,7 +1877,7 @@ impl Actor {
         let run = RunId(run);
         let thread = ThreadId(thread);
         let active: bool = self.store.db.query_row(
-            "SELECT r.state='active' AND o.epoch=c.epoch AND (o.profile_revision=t.profile_revision OR o.name='compact') FROM operations o JOIN runs r ON r.id=o.run JOIN contexts c ON c.thread=o.thread JOIN threads t ON t.id=o.thread WHERE o.id=?1",
+            "SELECT r.state='active' AND o.epoch=c.epoch AND (o.profile_revision=t.profile_revision OR o.name='compact') AND NOT (o.kind='model' AND o.name='model' AND EXISTS(SELECT 1 FROM submissions s WHERE s.thread=o.thread AND s.state='queued' AND s.source='steering' AND (s.owner_run IS NULL OR s.owner_run=o.run))) FROM operations o JOIN runs r ON r.id=o.run JOIN contexts c ON c.thread=o.thread JOIN threads t ON t.id=o.thread WHERE o.id=?1",
             [opid],
             |r| r.get(0),
         )?;
@@ -2028,10 +2015,27 @@ impl Actor {
                     ],
                 )?;
                 let (_policy, current) = policy_for(&tx, &thread)?;
+                let steered: bool = active
+                    && tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM submissions WHERE thread=?1 AND state='queued' AND source='steering' AND (owner_run IS NULL OR owner_run=?2))",
+                        params![&thread, &run],
+                        |r| r.get(0),
+                    )?;
                 if !active {
                     finish_tool_entry(&tx, opid, "Cancelled before execution.", true)?;
                     tx.execute(
                         "UPDATE operations SET state='cancelled' WHERE id=?1",
+                        [opid],
+                    )?;
+                } else if steered {
+                    finish_tool_entry(
+                        &tx,
+                        opid,
+                        "Not executed; new human input needs consideration before further tool calls.",
+                        true,
+                    )?;
+                    tx.execute(
+                        "UPDATE operations SET state='cancelled',prepared=NULL WHERE id=?1",
                         [opid],
                     )?;
                 } else if revision != current {
@@ -2398,15 +2402,6 @@ impl Actor {
         tx.execute_batch("SAVEPOINT control_effect")?;
         let result = (|| -> anyhow::Result<Option<String>> {
             match op.name.as_str() {
-                "workflow" => crate::workflow::execute(
-                    &tx,
-                    &op.id,
-                    &op.run,
-                    &op.thread,
-                    &profile,
-                    &self.models,
-                    &op.input,
-                ),
                 "task" | "explore" => crate::delegation::launch_group(
                     &tx,
                     crate::delegation::GroupRequest {
@@ -2512,19 +2507,10 @@ impl Actor {
         match result {
             Ok(Some(text)) => finish_delegation(&tx, &op.id, &op.name, &text)?,
             Ok(None)
-                if matches!(op.name.as_str(), "task" | "explore" | "workflow")
+                if matches!(op.name.as_str(), "task" | "explore")
                     && crate::lifecycle::guidance(&tx, &op.run)? =>
             {
-                let job = if op.name == "workflow" {
-                    tx.execute("UPDATE jobs SET background=1 WHERE operation=?1", [&op.id])?;
-                    JobId(tx.query_row(
-                        "SELECT job FROM workflows WHERE operation=?1",
-                        [&op.id],
-                        |r| r.get(0),
-                    )?)
-                } else {
-                    crate::delegation::yield_group(&tx, &op.id)?
-                };
+                let job = crate::delegation::yield_group(&tx, &op.id)?;
                 finish_tool_entry(&tx, &op.id, &json!({"status":"running","job_id":job,"message":"Collection yielded to accepted coordination. Respond to guidance first. This run still owns the work: each report arrives in your context on its own when it is ready, so do not poll job_status or job_output; read_agent reads or waits for one agent."}).to_string(), false)?;
                 tx.execute("UPDATE operations SET state='done' WHERE id=?1", [&op.id])?;
             }
@@ -2540,15 +2526,8 @@ impl Actor {
             }
             Err(error) => {
                 let text = format!("{error:#}");
-                if op.name == "workflow" && crate::workflow::fail(&tx, &op.id, &text)? {
-                    tx.execute(
-                        "UPDATE operations SET state='waiting' WHERE id=?1",
-                        [&op.id],
-                    )?;
-                } else {
-                    finish_tool_entry(&tx, &op.id, &text, true)?;
-                    tx.execute("UPDATE operations SET state='failed' WHERE id=?1", [&op.id])?;
-                }
+                finish_tool_entry(&tx, &op.id, &text, true)?;
+                tx.execute("UPDATE operations SET state='failed' WHERE id=?1", [&op.id])?;
             }
         }
         change(&tx, Some(&op.thread), "control_updated", &op.id.0)?;
@@ -2574,7 +2553,7 @@ fn finish_delegation(
     name: &str,
     text: &str,
 ) -> anyhow::Result<()> {
-    let failed = matches!(name, "task" | "explore" | "workflow")
+    let failed = matches!(name, "task" | "explore")
         && serde_json::from_str::<Value>(text)
             .ok()
             .is_some_and(|value| value["status"] == "failed");

@@ -716,7 +716,7 @@ fn explicit_background_unknown_preserves_acknowledgement_without_blocking_peers(
 
 #[test]
 fn non_shell_jobs_do_not_extend_finished_operation_claims() {
-    for kind in ["task", "workflow", "turn"] {
+    for kind in ["task", "turn"] {
         let (dir, mut store, root, models) = fixture();
         let other = session(&mut store, &root, &models, &dir.0);
         let active = tool(&store, &root, json!({}), true);

@@ -18,17 +18,24 @@ import type {
   PermissionGrant,
   PermissionMode,
   PreviewSessionDto,
+  ProviderAuthEventDto,
+  ProviderAuthStatusDto,
+  ProviderLoginStartDto,
   ReadonlyTickDto,
   Receipt,
   SessionListDto,
   SessionSnapshot,
   SessionStatusEventDto,
+  SessionTrace,
   Stats,
   ThreadTurn,
+  TraceManifestDto,
   View,
   VoiceEventDto,
   VoiceInstallProgressDto,
   VoiceStatusDto,
+  WorkspaceDirEntryDto,
+  WorkspaceFileDto,
 } from "../types/bob";
 
 export interface RemoteDeviceDto {
@@ -243,6 +250,18 @@ export const api = {
       attachments: attachments && attachments.length > 0 ? attachments : null,
     }),
 
+  steerSubmission: (submissionId: string, sessionId?: string | null) =>
+    invoke<Receipt>("steer_submission", {
+      sessionId: sessionId ?? null,
+      submissionId,
+    }),
+
+  recallSubmission: (submissionId: string, sessionId?: string | null) =>
+    invoke<Receipt>("recall_submission", {
+      sessionId: sessionId ?? null,
+      submissionId,
+    }),
+
   stopThread: (threadId: string, sessionId?: string | null) =>
     invoke<Receipt>("stop_thread", { sessionId: sessionId ?? null, threadId }),
 
@@ -335,6 +354,15 @@ export const api = {
   getDiagnose: (sessionId?: string | null) =>
     invoke<Diagnosis>("get_diagnose", { sessionId: sessionId ?? null }),
 
+  getSessionTrace: (sessionId: string, threadId?: string | null) =>
+    invoke<SessionTrace>("get_session_trace", {
+      sessionId,
+      threadId: threadId ?? null,
+    }),
+
+  getTraceManifest: (artifactId: string) =>
+    invoke<TraceManifestDto>("get_trace_manifest", { artifactId }),
+
   getGitStatus: (workspace: string) =>
     invoke<GitStatusDto>("get_git_status", { workspace }),
 
@@ -343,6 +371,15 @@ export const api = {
 
   listWorkspaceFiles: (workspace: string, query: string) =>
     invoke<string[]>("list_workspace_files", { workspace, query }),
+
+  listWorkspaceDir: (workspace: string, relPath?: string | null) =>
+    invoke<WorkspaceDirEntryDto[]>("list_workspace_dir", {
+      workspace,
+      relPath: relPath ?? null,
+    }),
+
+  readWorkspaceFile: (workspace: string, relPath: string) =>
+    invoke<WorkspaceFileDto>("read_workspace_file", { workspace, relPath }),
 
   listMemories: (workspace?: string | null) =>
     invoke<MemorySnapshotDto>("list_memories", { workspace: workspace ?? null }),
@@ -446,6 +483,40 @@ export const api = {
 
   remoteSetService: (enabled: boolean) =>
     invoke<RemoteStatusDto>("remote_set_service", { enabled }),
+
+  providerAuthStatus: () =>
+    invoke<ProviderAuthStatusDto>("provider_auth_status"),
+
+  providerStartLogin: (provider: string) =>
+    invoke<ProviderLoginStartDto>("provider_start_login", { provider }),
+
+  providerCancelLogin: () => invoke<void>("provider_cancel_login"),
+
+  providerSetApiKey: (
+    provider: string,
+    apiKey: string,
+    baseUrl?: string | null
+  ) =>
+    invoke<ProviderAuthStatusDto>("provider_set_api_key", {
+      provider,
+      apiKey,
+      baseUrl: baseUrl ?? null,
+    }),
+
+  providerLogout: (provider: string) =>
+    invoke<ProviderAuthStatusDto>("provider_logout", { provider }),
+
+  providerSetDefault: (provider: string) =>
+    invoke<ProviderAuthStatusDto>("provider_set_default", { provider }),
+
+  openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
+
+  onProviderAuthEvent: (
+    handler: (event: ProviderAuthEventDto) => void
+  ): Promise<UnlistenFn> =>
+    listen<ProviderAuthEventDto>("bob:provider-auth-event", (event) =>
+      handler(event.payload)
+    ),
 
   listMcpServers: (workspace?: string | null, sessionId?: string | null) =>
     invoke<McpSnapshotDto>("list_mcp_servers", {

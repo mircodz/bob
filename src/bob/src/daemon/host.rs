@@ -29,6 +29,15 @@ const MAX_GIT_DIFF_BYTES: usize = 256 * 1024;
 const IDLE_EVICT_SECS: u64 = 30 * 60;
 
 #[derive(Clone, Debug, Serialize)]
+struct WorkspaceGroupDto {
+    group_key: String,
+    group_name: String,
+    workspace_label: Option<String>,
+    branch: Option<String>,
+    is_worktree: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
 struct BootstrapDto {
     database: String,
     database_exists: bool,
@@ -36,12 +45,14 @@ struct BootstrapDto {
     sessions: SessionPage,
     active_session_ids: Vec<String>,
     workspaces: Vec<String>,
+    workspace_groups: HashMap<String, WorkspaceGroupDto>,
 }
 
 #[derive(Clone, Debug, Serialize)]
 struct SessionListDto {
     page: SessionPage,
     active_session_ids: Vec<String>,
+    workspace_groups: HashMap<String, WorkspaceGroupDto>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -451,14 +462,16 @@ impl DaemonHost {
                 },
                 active_session_ids: Vec::new(),
                 workspaces: Vec::new(),
+                workspace_groups: HashMap::new(),
             });
         }
         let db = self.database.clone();
         let owned = self.owned_session_ids().await;
-        let (sessions, active_session_ids, workspaces) = self
+        let (sessions, active_session_ids, workspaces, workspace_groups) = self
             .with_catalog(move |catalog| {
                 let page = catalog.sessions(SessionQuery {
                     limit: 60,
+                    exclude_empty: true,
                     ..Default::default()
                 })?;
                 let active_ids = external_active_ids_for(&db, &page, &owned);
@@ -469,7 +482,8 @@ impl DaemonHost {
                         workspaces.push(s.workspace.clone());
                     }
                 }
-                Ok((page, active_ids, workspaces))
+                let groups = resolve_workspace_groups(&page);
+                Ok((page, active_ids, workspaces, groups))
             })
             .await?;
         Ok(BootstrapDto {
@@ -479,6 +493,7 @@ impl DaemonHost {
             sessions,
             active_session_ids,
             workspaces,
+            workspace_groups,
         })
     }
 
@@ -496,6 +511,7 @@ impl DaemonHost {
                     next_before: None,
                 },
                 active_session_ids: Vec::new(),
+                workspace_groups: HashMap::new(),
             });
         }
         let db = self.database.clone();
@@ -507,11 +523,14 @@ impl DaemonHost {
                 workspace: workspace.filter(|s| !s.trim().is_empty()),
                 before,
                 limit,
+                exclude_empty: true,
             })?;
             let active_session_ids = external_active_ids_for(&db, &page, &owned);
+            let workspace_groups = resolve_workspace_groups(&page);
             Ok(SessionListDto {
                 page,
                 active_session_ids,
+                workspace_groups,
             })
         })
         .await
@@ -543,6 +562,11 @@ impl DaemonHost {
         self.open_gens.lock().await.insert(session_id.clone(), next);
         let removed = self.sessions.lock().await.remove(&session_id);
         shutdown_session(removed).await;
+        let db = self.database.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = bob_kernel::delete_if_empty(&db, &SessionId(session_id));
+        })
+        .await;
         Ok(())
     }
 
@@ -1243,6 +1267,34 @@ impl DaemonHost {
                 };
                 Ok(serde_json::to_value(handle.command(cmd).await?)?)
             }
+            RpcRequest::SteerSubmission {
+                session_id,
+                thread_id: _,
+                submission_id,
+            } => {
+                let handle = self.live_handle(session_id.as_deref()).await?;
+                let receipt = handle
+                    .command(Command::SteerSubmission {
+                        id: CommandId::new(),
+                        submission: CommandId(submission_id),
+                    })
+                    .await?;
+                Ok(serde_json::to_value(receipt)?)
+            }
+            RpcRequest::RecallSubmission {
+                session_id,
+                thread_id: _,
+                submission_id,
+            } => {
+                let handle = self.live_handle(session_id.as_deref()).await?;
+                let receipt = handle
+                    .command(Command::RecallSubmission {
+                        id: CommandId::new(),
+                        submission: CommandId(submission_id),
+                    })
+                    .await?;
+                Ok(serde_json::to_value(receipt)?)
+            }
             RpcRequest::StopThread {
                 session_id,
                 thread_id,
@@ -1483,6 +1535,110 @@ impl DaemonHost {
                 let (handle, sid) = self.live_session(session_id.as_deref()).await?;
                 Ok(serde_json::to_value(handle.diagnose(sid).await?)?)
             }
+            RpcRequest::GetSessionTrace {
+                session_id,
+                thread_id,
+            } => {
+                if !self.database.exists() {
+                    bail!("session database does not exist yet");
+                }
+                let sid = SessionId(session_id);
+                let tid = thread_id
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .map(ThreadId);
+                let db_path = self.database.clone();
+                let mut trace = self
+                    .with_catalog(move |c| c.session_trace(&sid, tid.as_ref()))
+                    .await?;
+                let mut bytes = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+                let mut wal = db_path.into_os_string();
+                wal.push("-wal");
+                bytes += std::fs::metadata(PathBuf::from(wal))
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                trace.database_bytes = bytes;
+                Ok(serde_json::to_value(trace)?)
+            }
+            RpcRequest::GetTraceManifest { artifact_id } => {
+                let aid = ArtifactId(artifact_id.clone());
+                let raw = self
+                    .with_catalog(move |c| c.artifact(aid, 0, 2 * 1024 * 1024))
+                    .await?;
+                let mut model = None;
+                let mut workspace = None;
+                let mut reasoning = None;
+                let mut max_tokens = None;
+                let mut system_bytes = 0usize;
+                let mut messages_count = 0usize;
+                let mut tools_count = 0usize;
+                let mut tool_names: Vec<String> = Vec::new();
+                let mut truncated = raw.len() >= 2 * 1024 * 1024;
+                let preview_json = if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                {
+                    model = val
+                        .get("model")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    workspace = val
+                        .get("workspace")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    reasoning = val
+                        .get("reasoning")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    max_tokens = val.get("max_tokens").and_then(|v| v.as_u64());
+                    system_bytes = val
+                        .get("system")
+                        .and_then(|v| v.as_str())
+                        .map(str::len)
+                        .unwrap_or(0);
+                    if let Some(msgs) = val.get("messages").and_then(|v| v.as_array()) {
+                        messages_count = msgs.len();
+                    }
+                    if let Some(tools) = val.get("tools").and_then(|v| v.as_array()) {
+                        tools_count = tools.len();
+                        tool_names = tools
+                            .iter()
+                            .filter_map(|t| {
+                                t.get("name").and_then(|n| n.as_str()).map(str::to_string)
+                            })
+                            .collect();
+                    }
+                    let summary = serde_json::json!({
+                        "model": model,
+                        "workspace": workspace,
+                        "reasoning": reasoning,
+                        "max_tokens": max_tokens,
+                        "system_bytes": system_bytes,
+                        "messages_count": messages_count,
+                        "tools_count": tools_count,
+                        "tool_names": tool_names,
+                        "system_preview": val
+                            .get("system")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.chars().take(600).collect::<String>()),
+                    });
+                    serde_json::to_string_pretty(&summary).unwrap_or_else(|_| "{}".to_string())
+                } else {
+                    truncated = true;
+                    raw.chars().take(8000).collect()
+                };
+                Ok(serde_json::json!({
+                    "artifact_id": artifact_id,
+                    "model": model,
+                    "workspace": workspace,
+                    "reasoning": reasoning,
+                    "max_tokens": max_tokens,
+                    "system_bytes": system_bytes,
+                    "messages_count": messages_count,
+                    "tools_count": tools_count,
+                    "tool_names": tool_names,
+                    "preview_json": preview_json,
+                    "truncated": truncated,
+                }))
+            }
             RpcRequest::GetGitStatus { workspace } => {
                 Ok(serde_json::to_value(git_status_for(&workspace).await)?)
             }
@@ -1523,6 +1679,27 @@ impl RpcHandler for DaemonHost {
     fn subscribe_events(&self) -> broadcast::Receiver<RpcEvent> {
         self.events_tx.subscribe()
     }
+}
+
+fn resolve_workspace_groups(page: &SessionPage) -> HashMap<String, WorkspaceGroupDto> {
+    let mut groups = HashMap::new();
+    for s in &page.sessions {
+        if s.workspace.is_empty() || groups.contains_key(&s.workspace) {
+            continue;
+        }
+        let meta = bob_core::core::memory::resolve_workspace_meta(Path::new(&s.workspace));
+        groups.insert(
+            s.workspace.clone(),
+            WorkspaceGroupDto {
+                group_key: meta.group_key,
+                group_name: meta.group_name,
+                workspace_label: meta.workspace_label,
+                branch: meta.branch,
+                is_worktree: meta.is_worktree,
+            },
+        );
+    }
+    groups
 }
 
 async fn shutdown_session(session: Option<ActiveSession>) {

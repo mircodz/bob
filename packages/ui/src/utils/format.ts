@@ -408,16 +408,24 @@ export function formatToolTitle(tool: ToolSummary): HumanToolDisplay {
       return { verb: "Enter plan mode", target: "", category: "other" };
     case "exit_plan":
       return { verb: "Submit plan", target: "", category: "other" };
-    case "read_history":
-      return { verb: "Read history", target: strField(input, "view"), category: "read" };
+    case "read_history": {
+      const view = strField(input, "view").replace(/_/g, " ");
+      const seq = typeof input.sequence === "number" ? `#${input.sequence}` : "";
+      const target = [view, seq].filter(Boolean).join(" ");
+      return { verb: "Read history", target, category: "read" };
+    }
     case "search_conversation":
       return {
         verb: "Search archive",
         target: truncateInline(strField(input, "query"), 64),
         category: "search",
       };
-    case "read_conversation":
-      return { verb: "Read archive", target: strField(input, "view"), category: "read" };
+    case "read_conversation": {
+      const view = strField(input, "view").replace(/_/g, " ");
+      const seq = typeof input.sequence === "number" ? `#${input.sequence}` : "";
+      const target = [view, seq].filter(Boolean).join(" ");
+      return { verb: "Read archive", target, category: "read" };
+    }
     default: {
       const clean = tool.name.replace(/_/g, " ");
       const verb = clean.charAt(0).toUpperCase() + clean.slice(1);
@@ -714,7 +722,7 @@ export function formatToolBody(toolName: string, raw: string, isError: boolean):
           typeof obj.total_bytes === "number" && obj.next_offset != null
             ? `[bytes ${obj.offset ?? 0}..${obj.next_offset} of ${obj.total_bytes}]\n\n`
             : "";
-        return `${header}${obj.text}`;
+        return obj.text.length > 0 ? `${header}${obj.text}` : `${header}(empty)`;
       }
       if (Array.isArray(obj.entries)) {
         const lines = obj.entries.map((e) => {
@@ -742,7 +750,7 @@ export function formatToolBody(toolName: string, raw: string, isError: boolean):
           .join("\n");
       }
     } catch {
-      return raw;
+      return "";
     }
   }
 

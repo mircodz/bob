@@ -16,7 +16,11 @@ pub(crate) async fn create_with_options(
     model: Option<String>,
     timeouts: StreamTimeouts,
 ) -> anyhow::Result<Arc<dyn Provider>> {
-    let key = api_key(std::env::var(API_KEY_VAR).ok())?;
+    let stored = crate::auth::AuthStore::load()
+        .get("deepseek")
+        .filter(|c| !c.token.is_empty())
+        .map(|c| c.token.clone());
+    let key = api_key(stored.or_else(|| std::env::var(API_KEY_VAR).ok()))?;
     Ok(Arc::new(provider(model, key, timeouts)))
 }
 

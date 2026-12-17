@@ -356,7 +356,6 @@ fn scheduler_tick_queries_start_from_live_work_not_session_history() {
     for query in [
         crate::runtime::RUNNABLE_SQL,
         crate::delegation::RUNNING_GROUPS_SQL,
-        crate::workflow::CLEANUP_SQL,
     ] {
         let mut stmt = store
             .db

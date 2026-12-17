@@ -14,6 +14,11 @@ pub struct RemotePaths {
 
 impl RemotePaths {
     pub fn default_dir() -> Result<Self> {
+        if let Some(bob_home) = std::env::var_os("BOB_HOME").filter(|v| !v.is_empty()) {
+            return Ok(Self {
+                dir: PathBuf::from(bob_home).join("remote"),
+            });
+        }
         let home = dirs::home_dir().context("locate home directory for ~/.bob/remote")?;
         Ok(Self {
             dir: home.join(".bob").join("remote"),

@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const SEEN: &str = ".seen";
 
 pub(crate) fn directory() -> Option<PathBuf> {
-    std::env::home_dir().map(|home| home.join(".bob").join("crashes"))
+    bob_core::bob_home_dir().map(|dir| dir.join("crashes"))
 }
 
 /// Records every panic. Only a panic on the UI thread tears down the

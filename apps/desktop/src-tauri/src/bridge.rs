@@ -2,7 +2,9 @@ use crate::dto::{
     BootstrapDto, ClipboardImageDto, ClipboardReadDto, ConfigFileDto, ConfigFileWriteResultDto,
     GitFileDto, GitStatusDto, ImageAttachmentInput, LiveSnapshotDto, McpServerViewDto,
     McpSnapshotDto, MemoryItemDto, MemorySnapshotDto, OpenedSessionDto, PreviewSessionDto,
-    ReadonlyTickDto, SaveMcpServerInput, SessionListDto, SessionStatusEventDto, VoiceStatusDto,
+    ProviderAuthEntryDto, ProviderAuthStatusDto, ProviderLoginStartDto, ReadonlyTickDto,
+    SaveMcpServerInput, SessionListDto, SessionStatusEventDto, TraceManifestDto, VoiceStatusDto,
+    WorkspaceDirEntryDto, WorkspaceFileDto, WorkspaceGroupDto,
 };
 #[cfg(any(target_os = "macos", windows))]
 use crate::dto::{VoiceEventDto, VoiceInstallProgressDto, VoiceModelDto};
@@ -12,7 +14,7 @@ use bob_kernel::{
     ApprovalOptions, ArtifactId, AttachmentData, Command, CommandId, ContentSearchPage,
     ContentSearchQuery, Diagnosis, ImageAttachment, JobId, MetadataSnapshot, OperationId,
     PermissionGrant, PermissionMode, Receipt, SessionCatalog, SessionId, SessionPage, SessionQuery,
-    SessionSnapshot, Stats, ThreadId, ThreadState, ThreadTurn, View,
+    SessionSnapshot, SessionTrace, Stats, ThreadId, ThreadState, ThreadTurn, View,
 };
 use bob_types::ReasoningEffort;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -41,6 +43,7 @@ pub struct DesktopState {
     voice_installing: Arc<StdMutex<Option<String>>>,
     embedded_daemon: Mutex<Option<bob::daemon::EmbeddedDaemonHandle>>,
     pair_watcher: Mutex<Option<JoinHandle<()>>>,
+    auth_watcher: Mutex<Option<JoinHandle<()>>>,
 }
 
 enum ActiveSession {
@@ -95,6 +98,7 @@ impl DesktopState {
             voice_installing: Arc::new(StdMutex::new(None)),
             embedded_daemon: Mutex::new(None),
             pair_watcher: Mutex::new(None),
+            auth_watcher: Mutex::new(None),
         })
     }
 
@@ -137,6 +141,9 @@ impl DesktopState {
         if let Some(watcher) = self.pair_watcher.lock().await.take() {
             watcher.abort();
         }
+        if let Some(watcher) = self.auth_watcher.lock().await.take() {
+            watcher.abort();
+        }
         if let Some(daemon) = self.embedded_daemon.lock().await.take() {
             daemon.stop().await;
         }
@@ -146,16 +153,25 @@ impl DesktopState {
                 *guard = None;
             }
         }
-        let all: Vec<ActiveSession> = {
+        let all: Vec<(String, ActiveSession)> = {
             let mut guard = self.sessions.lock().await;
-            guard.drain().map(|(_, s)| s).collect()
+            guard.drain().collect()
         };
+        let mut closed_ids = Vec::with_capacity(all.len());
         let mut set = tokio::task::JoinSet::new();
-        for session in all {
+        for (sid, session) in all {
+            closed_ids.push(sid);
             set.spawn(shutdown_session(Some(session)));
         }
         let _ = tokio::time::timeout(Duration::from_secs(3), async move {
             while set.join_next().await.is_some() {}
+        })
+        .await;
+        let db = self.database.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            for sid in closed_ids {
+                let _ = bob_kernel::delete_if_empty(&db, &SessionId(sid));
+            }
         })
         .await;
     }
@@ -165,30 +181,47 @@ impl DesktopState {
         self.open_gens.lock().await.insert(session_id.clone(), next);
         let removed = self.sessions.lock().await.remove(&session_id);
         shutdown_session(removed).await;
+        let db = self.database.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = bob_kernel::delete_if_empty(&db, &SessionId(session_id));
+        })
+        .await;
         Ok(())
     }
 
     pub async fn bootstrap(&self) -> Result<BootstrapDto> {
         let default_workspace = self.default_workspace.to_string_lossy().into_owned();
+        let auth = self.provider_auth_status();
         if !self.database.exists() {
             return Ok(BootstrapDto {
                 database: self.database.to_string_lossy().into_owned(),
                 database_exists: false,
                 default_workspace,
+                auth,
                 sessions: SessionPage {
                     sessions: Vec::new(),
                     next_before: None,
                 },
                 active_session_ids: Vec::new(),
                 workspaces: Vec::new(),
+                workspace_groups: HashMap::new(),
             });
         }
         let db = self.database.clone();
         let owned = self.owned_session_ids().await;
-        let (sessions, active_session_ids, workspaces) = self
+        {
+            let prune_db = db.clone();
+            let prune_owned = owned.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = bob_kernel::prune_empty_sessions(&prune_db, &prune_owned);
+            })
+            .await;
+        }
+        let (sessions, active_session_ids, workspaces, workspace_groups) = self
             .with_catalog(move |catalog| {
                 let page = catalog.sessions(SessionQuery {
                     limit: 60,
+                    exclude_empty: true,
                     ..Default::default()
                 })?;
                 let active_ids = external_active_ids_for(&db, &page, &owned);
@@ -199,16 +232,19 @@ impl DesktopState {
                         workspaces.push(s.workspace.clone());
                     }
                 }
-                Ok((page, active_ids, workspaces))
+                let groups = resolve_workspace_groups(&page);
+                Ok((page, active_ids, workspaces, groups))
             })
             .await?;
         Ok(BootstrapDto {
             database: self.database.to_string_lossy().into_owned(),
             database_exists: true,
             default_workspace,
+            auth,
             sessions,
             active_session_ids,
             workspaces,
+            workspace_groups,
         })
     }
 
@@ -226,6 +262,7 @@ impl DesktopState {
                     next_before: None,
                 },
                 active_session_ids: Vec::new(),
+                workspace_groups: HashMap::new(),
             });
         }
         let db = self.database.clone();
@@ -237,11 +274,14 @@ impl DesktopState {
                 workspace: workspace.filter(|s| !s.trim().is_empty()),
                 before,
                 limit,
+                exclude_empty: true,
             })?;
             let active_session_ids = external_active_ids_for(&db, &page, &owned);
+            let workspace_groups = resolve_workspace_groups(&page);
             Ok(SessionListDto {
                 page,
                 active_session_ids,
+                workspace_groups,
             })
         })
         .await
@@ -964,6 +1004,34 @@ impl DesktopState {
         handle.command(command).await
     }
 
+    pub async fn steer_submission(
+        &self,
+        session_id: Option<String>,
+        submission_id: String,
+    ) -> Result<Receipt> {
+        let handle = self.live_handle(session_id.as_deref()).await?;
+        handle
+            .command(Command::SteerSubmission {
+                id: CommandId::new(),
+                submission: CommandId(submission_id),
+            })
+            .await
+    }
+
+    pub async fn recall_submission(
+        &self,
+        session_id: Option<String>,
+        submission_id: String,
+    ) -> Result<Receipt> {
+        let handle = self.live_handle(session_id.as_deref()).await?;
+        handle
+            .command(Command::RecallSubmission {
+                id: CommandId::new(),
+                submission: CommandId(submission_id),
+            })
+            .await
+    }
+
     pub async fn stop_thread(
         &self,
         session_id: Option<String>,
@@ -1206,6 +1274,113 @@ impl DesktopState {
     pub async fn get_diagnose(&self, session_id: Option<String>) -> Result<Diagnosis> {
         let (handle, sid) = self.live_session(session_id.as_deref()).await?;
         handle.diagnose(sid).await
+    }
+
+    pub async fn get_session_trace(
+        &self,
+        session_id: String,
+        thread_id: Option<String>,
+    ) -> Result<SessionTrace> {
+        if !self.database.exists() {
+            anyhow::bail!("session database does not exist yet");
+        }
+        let sid = SessionId(session_id);
+        let tid = thread_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(ThreadId);
+        let db_path = self.database.clone();
+        let mut trace = self
+            .with_catalog(move |catalog| catalog.session_trace(&sid, tid.as_ref()))
+            .await?;
+        let mut bytes = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+        let mut wal = db_path.into_os_string();
+        wal.push("-wal");
+        bytes += std::fs::metadata(PathBuf::from(wal))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        trace.database_bytes = bytes;
+        Ok(trace)
+    }
+
+    pub async fn get_trace_manifest(&self, artifact_id: String) -> Result<TraceManifestDto> {
+        let aid = ArtifactId(artifact_id.clone());
+        // Read up to 2 MiB so we can parse full RequestSpec metadata cleanly.
+        let raw = self
+            .with_catalog(move |catalog| catalog.artifact(aid, 0, 2 * 1024 * 1024))
+            .await?;
+        let mut model = None;
+        let mut workspace = None;
+        let mut reasoning = None;
+        let mut max_tokens = None;
+        let mut system_bytes = 0usize;
+        let mut messages_count = 0usize;
+        let mut tools_count = 0usize;
+        let mut tool_names: Vec<String> = Vec::new();
+        let mut truncated = raw.len() >= 2 * 1024 * 1024;
+
+        let preview_json = if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            model = val
+                .get("model")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            workspace = val
+                .get("workspace")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            reasoning = val
+                .get("reasoning")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            max_tokens = val.get("max_tokens").and_then(|v| v.as_u64());
+            system_bytes = val
+                .get("system")
+                .and_then(|v| v.as_str())
+                .map(str::len)
+                .unwrap_or(0);
+            if let Some(msgs) = val.get("messages").and_then(|v| v.as_array()) {
+                messages_count = msgs.len();
+            }
+            if let Some(tools) = val.get("tools").and_then(|v| v.as_array()) {
+                tools_count = tools.len();
+                tool_names = tools
+                    .iter()
+                    .filter_map(|t| t.get("name").and_then(|n| n.as_str()).map(str::to_string))
+                    .collect();
+            }
+            let summary = serde_json::json!({
+                "model": model,
+                "workspace": workspace,
+                "reasoning": reasoning,
+                "max_tokens": max_tokens,
+                "system_bytes": system_bytes,
+                "messages_count": messages_count,
+                "tools_count": tools_count,
+                "tool_names": tool_names,
+                "system_preview": val
+                    .get("system")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.chars().take(600).collect::<String>()),
+            });
+            serde_json::to_string_pretty(&summary).unwrap_or_else(|_| "{}".to_string())
+        } else {
+            truncated = true;
+            raw.chars().take(8000).collect()
+        };
+
+        Ok(TraceManifestDto {
+            artifact_id,
+            model,
+            workspace,
+            reasoning,
+            max_tokens,
+            system_bytes,
+            messages_count,
+            tools_count,
+            tool_names,
+            preview_json,
+            truncated,
+        })
     }
 
     pub async fn voice_status(&self, workspace: Option<String>) -> Result<VoiceStatusDto> {
@@ -1530,6 +1705,30 @@ impl DesktopState {
         Ok(rank_workspace_files(files, &query, 40))
     }
 
+    pub async fn list_workspace_dir(
+        &self,
+        workspace: String,
+        rel_path: Option<String>,
+    ) -> Result<Vec<WorkspaceDirEntryDto>> {
+        tokio::task::spawn_blocking(move || {
+            read_workspace_dir_entries(Path::new(&workspace), rel_path.as_deref())
+        })
+        .await
+        .context("list workspace dir task failed")?
+    }
+
+    pub async fn read_workspace_file(
+        &self,
+        workspace: String,
+        rel_path: String,
+    ) -> Result<WorkspaceFileDto> {
+        tokio::task::spawn_blocking(move || {
+            read_workspace_file_content(Path::new(&workspace), &rel_path)
+        })
+        .await
+        .context("read workspace file task failed")?
+    }
+
     pub async fn list_memories(&self, workspace: Option<String>) -> Result<MemorySnapshotDto> {
         let database = self.database.clone();
         tokio::task::spawn_blocking(move || {
@@ -1817,8 +2016,7 @@ impl DesktopState {
                         Some(bob::services::McpState::Disconnected) => "disconnected",
                         None => "not_loaded",
                     };
-                    let mut tool_names =
-                        live_tools.get(&cfg.name).cloned().unwrap_or_default();
+                    let mut tool_names = live_tools.get(&cfg.name).cloned().unwrap_or_default();
                     tool_names.sort();
                     let has_auth = bob_core::auth::mcp::stored_token(&cfg.name).is_some();
                     McpServerViewDto {
@@ -2316,6 +2514,317 @@ impl DesktopState {
         }
         self.remote_status().await
     }
+
+    pub fn provider_auth_status(&self) -> ProviderAuthStatusDto {
+        build_provider_auth_status(&self.default_workspace)
+    }
+
+    pub async fn provider_start_login(
+        &self,
+        app: &AppHandle,
+        provider: String,
+    ) -> Result<ProviderLoginStartDto> {
+        if let Some(watcher) = self.auth_watcher.lock().await.take() {
+            watcher.abort();
+        }
+        let provider_id = provider.trim().to_ascii_lowercase();
+        let workspace = self.default_workspace.clone();
+        let app_handle = app.clone();
+
+        match provider_id.as_str() {
+            "copilot" => {
+                let device = bob_core::auth::copilot::begin_login().await?;
+                let verification_uri = device.verification_uri.clone();
+                let user_code = device.user_code.clone();
+                let browser_opened = open_external_url(&verification_uri).is_ok();
+                let watcher = tokio::spawn(async move {
+                    let result = bob_core::auth::copilot::finish_login(&device, || {}).await;
+                    emit_provider_auth_result(&app_handle, &workspace, "copilot", result);
+                });
+                *self.auth_watcher.lock().await = Some(watcher);
+                Ok(ProviderLoginStartDto {
+                    provider: "copilot".to_string(),
+                    flow: "device_code".to_string(),
+                    verification_uri,
+                    user_code: Some(user_code),
+                    browser_opened,
+                })
+            }
+            "openai" => {
+                let device = bob_core::auth::openai::begin_login().await?;
+                let verification_uri = device.verification_uri.clone();
+                let user_code = device.user_code.clone();
+                let browser_opened = open_external_url(&verification_uri).is_ok();
+                let watcher = tokio::spawn(async move {
+                    let result = bob_core::auth::openai::finish_login(&device, || {}).await;
+                    emit_provider_auth_result(&app_handle, &workspace, "openai", result);
+                });
+                *self.auth_watcher.lock().await = Some(watcher);
+                Ok(ProviderLoginStartDto {
+                    provider: "openai".to_string(),
+                    flow: "device_code".to_string(),
+                    verification_uri,
+                    user_code: Some(user_code),
+                    browser_opened,
+                })
+            }
+            "anthropic" => {
+                let handle = bob_core::auth::anthropic::begin_login();
+                let verification_uri = handle.url.clone();
+                let watcher = tokio::spawn(async move {
+                    let result = bob_core::auth::anthropic::finish_login(handle).await;
+                    emit_provider_auth_result(&app_handle, &workspace, "anthropic", result);
+                });
+                *self.auth_watcher.lock().await = Some(watcher);
+                // Give the local OAuth callback listener a moment to bind before opening the browser.
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                let browser_opened = open_external_url(&verification_uri).is_ok();
+                Ok(ProviderLoginStartDto {
+                    provider: "anthropic".to_string(),
+                    flow: "oauth_browser".to_string(),
+                    verification_uri,
+                    user_code: None,
+                    browser_opened,
+                })
+            }
+            other => anyhow::bail!(
+                "OAuth login is not supported for \"{other}\". Supported: copilot, anthropic, openai."
+            ),
+        }
+    }
+
+    pub async fn provider_cancel_login(&self) -> Result<()> {
+        if let Some(watcher) = self.auth_watcher.lock().await.take() {
+            watcher.abort();
+        }
+        Ok(())
+    }
+
+    pub async fn provider_set_api_key(
+        &self,
+        provider: String,
+        api_key: String,
+        base_url: Option<String>,
+    ) -> Result<ProviderAuthStatusDto> {
+        let provider_id = provider.trim().to_ascii_lowercase();
+        if !matches!(provider_id.as_str(), "anthropic" | "openai" | "deepseek") {
+            anyhow::bail!(
+                "API keys are supported for anthropic, openai, and deepseek (got \"{provider_id}\")."
+            );
+        }
+        let key = api_key.trim().to_string();
+        if key.is_empty() {
+            anyhow::bail!("API key cannot be empty.");
+        }
+        let base_url = base_url
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty());
+        if let Some(ref url) = base_url {
+            if !url.starts_with("https://") && !url.starts_with("http://") {
+                anyhow::bail!("Base URL must start with http:// or https://");
+            }
+        }
+        let cred = bob_core::auth::Credential::api_key(key, base_url);
+        bob_core::auth::AuthStore::set_credential(&provider_id, cred).await?;
+        let _ = bob_core::core::config::set_default_provider_if_unset(&provider_id);
+        Ok(self.provider_auth_status())
+    }
+
+    pub async fn provider_logout(&self, provider: String) -> Result<ProviderAuthStatusDto> {
+        let provider_id = provider.trim().to_ascii_lowercase();
+        if !matches!(
+            provider_id.as_str(),
+            "copilot" | "anthropic" | "openai" | "deepseek"
+        ) {
+            anyhow::bail!("Unknown provider \"{provider_id}\".");
+        }
+        bob_core::auth::AuthStore::remove_credential(&provider_id).await?;
+        let status = self.provider_auth_status();
+        // If we logged out of the currently configured default provider, switch default to another connected provider.
+        let configured = bob_core::core::config::load_config(&self.default_workspace)
+            .ok()
+            .map(|c| c.provider);
+        if configured.as_deref() == Some(provider_id.as_str()) {
+            if let Some(next) = status.providers.iter().find(|p| p.connected) {
+                let _ = bob_core::core::config::set_default_model(&next.id, "");
+                return Ok(self.provider_auth_status());
+            }
+        }
+        Ok(status)
+    }
+
+    pub async fn provider_set_default(&self, provider: String) -> Result<ProviderAuthStatusDto> {
+        let provider_id = provider.trim().to_ascii_lowercase();
+        if !matches!(
+            provider_id.as_str(),
+            "copilot" | "anthropic" | "openai" | "deepseek"
+        ) {
+            anyhow::bail!("Unknown provider \"{provider_id}\".");
+        }
+        bob_core::core::config::set_default_model(&provider_id, "")?;
+        Ok(self.provider_auth_status())
+    }
+}
+
+fn emit_provider_auth_result(
+    app: &AppHandle,
+    workspace: &Path,
+    provider: &str,
+    result: Result<()>,
+) {
+    let payload = match result {
+        Ok(()) => {
+            let _ = bob_core::core::config::set_default_provider_if_unset(provider);
+            let status = build_provider_auth_status(workspace);
+            serde_json::json!({
+                "kind": "completed",
+                "provider": provider,
+                "status": status,
+            })
+        }
+        Err(err) => serde_json::json!({
+            "kind": "error",
+            "provider": provider,
+            "message": format!("{err:#}"),
+        }),
+    };
+    let _ = app.emit("bob:provider-auth-event", payload);
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn build_provider_auth_status(default_workspace: &Path) -> ProviderAuthStatusDto {
+    let store = bob_core::auth::AuthStore::load();
+    let specs: &[(&str, &str, bool, bool, Option<&str>)] = &[
+        ("copilot", "GitHub Copilot", true, false, None),
+        (
+            "anthropic",
+            "Claude (Anthropic)",
+            true,
+            true,
+            Some("ANTHROPIC_API_KEY"),
+        ),
+        (
+            "openai",
+            "OpenAI (ChatGPT)",
+            true,
+            true,
+            Some("OPENAI_API_KEY"),
+        ),
+        (
+            "deepseek",
+            "DeepSeek",
+            false,
+            true,
+            Some("DEEPSEEK_API_KEY"),
+        ),
+    ];
+
+    let mut providers = Vec::with_capacity(specs.len());
+    for &(id, label, supports_oauth, supports_api_key, env_var) in specs {
+        let cred = store.get(id).filter(|c| !c.token.is_empty());
+        let (connected, method, base_url) = if let Some(c) = cred {
+            if c.is_api_key() {
+                (
+                    true,
+                    Some("api_key".to_string()),
+                    c.base_url().map(str::to_string),
+                )
+            } else {
+                (true, Some("oauth".to_string()), None)
+            }
+        } else if env_var.and_then(non_empty_env).is_some() {
+            let env_base = if id == "openai" {
+                non_empty_env("OPENAI_BASE_URL")
+            } else {
+                None
+            };
+            (true, Some("env".to_string()), env_base)
+        } else {
+            (false, None, None)
+        };
+        providers.push(ProviderAuthEntryDto {
+            id: id.to_string(),
+            label: label.to_string(),
+            connected,
+            method,
+            supports_oauth,
+            supports_api_key,
+            base_url,
+        });
+    }
+
+    let has_any_auth = providers.iter().any(|p| p.connected);
+    let default_provider = if has_any_auth {
+        let configured = bob_core::core::config::load_config(default_workspace)
+            .ok()
+            .map(|c| c.provider);
+        if let Some(ref prov) = configured {
+            if providers.iter().any(|p| p.id == *prov && p.connected) {
+                configured
+            } else {
+                providers.iter().find(|p| p.connected).map(|p| p.id.clone())
+            }
+        } else {
+            providers.iter().find(|p| p.connected).map(|p| p.id.clone())
+        }
+    } else {
+        None
+    };
+
+    let isolated_home = std::env::var_os("BOB_HOME").is_some_and(|v| !v.is_empty());
+    ProviderAuthStatusDto {
+        default_provider,
+        has_any_auth,
+        isolated_home,
+        providers,
+    }
+}
+
+pub fn open_external_url(url: &str) -> Result<()> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+        anyhow::bail!("Refusing to open non-HTTP URL");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(trimmed)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .context("failed to launch browser via open")?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(trimmed)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .context("failed to launch browser via xdg-open")?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", trimmed])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .context("failed to launch browser via rundll32")?;
+    }
+    Ok(())
 }
 
 fn locate_bob_cli_binary() -> Option<PathBuf> {
@@ -2349,6 +2858,27 @@ fn locate_bob_cli_binary() -> Option<PathBuf> {
         .and_then(|p| std::fs::canonicalize(&p).ok().or(Some(p)))
 }
 
+fn resolve_workspace_groups(page: &SessionPage) -> HashMap<String, WorkspaceGroupDto> {
+    let mut map = HashMap::new();
+    for s in &page.sessions {
+        if s.workspace.is_empty() || map.contains_key(&s.workspace) {
+            continue;
+        }
+        let meta = bob_core::core::memory::resolve_workspace_meta(Path::new(&s.workspace));
+        map.insert(
+            s.workspace.clone(),
+            WorkspaceGroupDto {
+                group_key: meta.group_key,
+                group_name: meta.group_name,
+                workspace_label: meta.workspace_label,
+                branch: meta.branch,
+                is_worktree: meta.is_worktree,
+            },
+        );
+    }
+    map
+}
+
 fn external_active_ids_for(db: &Path, page: &SessionPage, owned: &HashSet<String>) -> Vec<String> {
     page.sessions
         .iter()
@@ -2373,6 +2903,8 @@ async fn shutdown_session(session: Option<ActiveSession>) {
 }
 
 const MAX_GIT_DIFF_BYTES: usize = 256 * 1024;
+const MAX_WORKSPACE_FILE_BYTES: usize = 512 * 1024;
+const MAX_DIR_ENTRIES: usize = 2_000;
 const MAX_WORKSPACE_SCAN: usize = 8_000;
 const MAX_GIT_FILES: usize = 500;
 const GIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -2541,6 +3073,149 @@ fn read_untracked_diff(workspace: &Path, rel: &str) -> Option<String> {
         out.push('\n');
     }
     Some(out)
+}
+
+fn resolve_workspace_subpath(workspace: &Path, rel: Option<&str>) -> Result<(PathBuf, PathBuf)> {
+    let root = std::fs::canonicalize(workspace).context("workspace directory not found")?;
+    anyhow::ensure!(root.is_dir(), "workspace is not a directory");
+    let trimmed = rel.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() || trimmed == "." {
+        return Ok((root.clone(), root));
+    }
+    let rel_path = Path::new(trimmed);
+    anyhow::ensure!(
+        !rel_path.is_absolute()
+            && !rel_path.components().any(|c| matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )),
+        "path must stay within the workspace"
+    );
+    let target = std::fs::canonicalize(root.join(rel_path)).context("path not found")?;
+    anyhow::ensure!(target.starts_with(&root), "path escapes workspace boundary");
+    Ok((root, target))
+}
+
+fn is_dimmed_workspace_entry(name: &str) -> bool {
+    matches!(
+        name,
+        "node_modules"
+            | "target"
+            | "dist"
+            | "build"
+            | ".next"
+            | ".turbo"
+            | ".venv"
+            | "__pycache__"
+            | ".cache"
+            | ".DS_Store"
+    )
+}
+
+fn read_workspace_dir_entries(
+    workspace: &Path,
+    rel: Option<&str>,
+) -> Result<Vec<WorkspaceDirEntryDto>> {
+    let (root, dir) = resolve_workspace_subpath(workspace, rel)?;
+    anyhow::ensure!(dir.is_dir(), "path is not a directory");
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(&dir)?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == ".git" {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let (is_dir, size) = if ft.is_symlink() {
+            let Ok(resolved) = std::fs::canonicalize(&path) else {
+                continue;
+            };
+            if !resolved.starts_with(&root) {
+                continue;
+            }
+            let Ok(meta) = std::fs::metadata(&resolved) else {
+                continue;
+            };
+            (meta.is_dir(), if meta.is_dir() { 0 } else { meta.len() })
+        } else if ft.is_dir() {
+            (true, 0)
+        } else if ft.is_file() {
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            (false, size)
+        } else {
+            continue;
+        };
+        let Ok(rel_entry) = path.strip_prefix(&root) else {
+            continue;
+        };
+        let rel_str = rel_entry.to_string_lossy().replace('\\', "/");
+        entries.push(WorkspaceDirEntryDto {
+            ignored: is_dimmed_workspace_entry(&name),
+            name,
+            path: rel_str,
+            is_dir,
+            size,
+        });
+        if entries.len() >= MAX_DIR_ENTRIES {
+            break;
+        }
+    }
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(entries)
+}
+
+fn read_workspace_file_content(workspace: &Path, rel: &str) -> Result<WorkspaceFileDto> {
+    use std::io::Read;
+
+    let (root, target) = resolve_workspace_subpath(workspace, Some(rel))?;
+    anyhow::ensure!(target.is_file(), "path is not a file");
+    let rel_str = target
+        .strip_prefix(&root)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| rel.to_owned());
+    let size = std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
+    let file = std::fs::File::open(&target).context("failed to open file")?;
+    let mut buf = Vec::new();
+    file.take((MAX_WORKSPACE_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .context("failed to read file")?;
+    if buf.iter().take(8192).any(|&b| b == 0) {
+        return Ok(WorkspaceFileDto {
+            path: rel_str,
+            content: String::new(),
+            size,
+            line_count: 0,
+            truncated: false,
+            is_binary: true,
+        });
+    }
+    let truncated = buf.len() > MAX_WORKSPACE_FILE_BYTES;
+    if truncated {
+        buf.truncate(MAX_WORKSPACE_FILE_BYTES);
+    }
+    let content = String::from_utf8_lossy(&buf).into_owned();
+    let line_count = if content.is_empty() {
+        0
+    } else {
+        content.lines().count()
+    };
+    Ok(WorkspaceFileDto {
+        path: rel_str,
+        content,
+        size,
+        line_count,
+        truncated,
+        is_binary: false,
+    })
 }
 
 fn walk_workspace_files(root: &Path) -> Vec<String> {
@@ -2757,5 +3432,57 @@ mod tests {
         ];
         let ranked = rank_workspace_files(files, "bridge.rs", 10);
         assert_eq!(ranked[0], "apps/desktop/src-tauri/src/bridge.rs");
+    }
+
+    #[test]
+    fn workspace_dir_and_file_reads_enforce_boundaries_and_handle_binary_and_truncation() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("bob-fs-explorer-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::write(root.join("README.md"), "hello\nworld\n").unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(root.join("bin.dat"), b"\x00\x01\x02\x03").unwrap();
+        std::fs::write(
+            root.join("big.txt"),
+            "a".repeat(MAX_WORKSPACE_FILE_BYTES + 128),
+        )
+        .unwrap();
+
+        let entries = read_workspace_dir_entries(&root, None).unwrap();
+        assert!(!entries.iter().any(|e| e.name == ".git"));
+        // Directories sorted before files.
+        let first_file = entries.iter().position(|e| !e.is_dir).unwrap();
+        assert!(entries[..first_file].iter().all(|e| e.is_dir));
+        assert!(entries.iter().any(|e| e.name == "target" && e.ignored));
+        assert!(entries.iter().any(|e| e.name == "src" && !e.ignored));
+
+        let nested = read_workspace_dir_entries(&root, Some("src")).unwrap();
+        assert_eq!(nested.len(), 1);
+        assert_eq!(nested[0].path, "src/main.rs");
+
+        let readme = read_workspace_file_content(&root, "README.md").unwrap();
+        assert!(!readme.is_binary && !readme.truncated);
+        assert_eq!(readme.line_count, 2);
+        assert_eq!(readme.content, "hello\nworld\n");
+
+        let bin = read_workspace_file_content(&root, "bin.dat").unwrap();
+        assert!(bin.is_binary);
+        assert!(bin.content.is_empty());
+
+        let big = read_workspace_file_content(&root, "big.txt").unwrap();
+        assert!(big.truncated);
+        assert_eq!(big.content.len(), MAX_WORKSPACE_FILE_BYTES);
+
+        assert!(read_workspace_dir_entries(&root, Some("../")).is_err());
+        assert!(read_workspace_file_content(&root, "../etc/passwd").is_err());
+        assert!(read_workspace_file_content(&root, "/etc/passwd").is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

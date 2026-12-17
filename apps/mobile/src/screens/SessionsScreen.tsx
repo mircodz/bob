@@ -1,6 +1,8 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  BarChart3,
   ChevronDown,
+  ChevronRight,
   FolderOpen,
   Loader2,
   Moon,
@@ -15,9 +17,12 @@ import type {
   OpenedSessionDto,
   SessionStatusEventDto,
   SessionSummary,
+  Stats,
 } from "@bob/ui/types/bob";
 import {
+  formatDuration,
   formatRelativeTime,
+  formatTokens,
   shortModelName,
   workspaceName,
 } from "@bob/ui/utils/format";
@@ -54,6 +59,48 @@ export const SessionsScreen: React.FC<SessionsScreenProps> = ({
   const [newOpen, setNewOpen] = useState(false);
   const [newWorkspace, setNewWorkspace] = useState("");
   const [creating, setCreating] = useState(false);
+  const [statsOpen, setStatsOpen] = useState(false);
+  const [statsDays, setStatsDays] = useState<number | null>(30);
+  const [stats, setStats] = useState<Stats | null>(null);
+  const [statsLoading, setStatsLoading] = useState(false);
+  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set());
+
+  const groupedSessions = useMemo(() => {
+    if (search.trim()) return null;
+    const groups = bootstrap?.workspace_groups;
+    if (!groups || Object.keys(groups).length === 0) return null;
+    const buckets = new Map<string, { id: string; label: string; items: SessionSummary[] }>();
+    for (const s of sessions) {
+      const g = groups[s.workspace];
+      const id = g?.group_key ?? s.workspace;
+      const label = g?.group_name ?? (workspaceName(s.workspace) || "Workspace");
+      let b = buckets.get(id);
+      if (!b) {
+        b = { id, label, items: [] };
+        buckets.set(id, b);
+      }
+      b.items.push(s);
+    }
+    return buckets.size > 1 ? Array.from(buckets.values()) : null;
+  }, [bootstrap?.workspace_groups, search, sessions]);
+
+  const loadStats = useCallback(async (days: number | null) => {
+    setStatsLoading(true);
+    try {
+      const s = await remoteApi.getStats(days);
+      setStats(s);
+    } catch {
+      // ignore transient errors
+    } finally {
+      setStatsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (statsOpen && connection.state === "connected") {
+      void loadStats(statsDays);
+    }
+  }, [statsOpen, statsDays, connection.state, loadStats]);
 
   const loadSessions = useCallback(async (query?: string) => {
     setLoading(true);
@@ -123,6 +170,15 @@ export const SessionsScreen: React.FC<SessionsScreenProps> = ({
 
         <div style={{ flex: 1 }} />
 
+        <button
+          type="button"
+          className="mobile-icon-btn"
+          onClick={() => setStatsOpen(true)}
+          disabled={connection.state !== "connected"}
+          title="Usage & stats"
+        >
+          <BarChart3 size={17} />
+        </button>
         <button
           type="button"
           className="mobile-icon-btn"
@@ -214,58 +270,91 @@ export const SessionsScreen: React.FC<SessionsScreenProps> = ({
             )}
           </div>
         ) : (
-          sessions.map((s) => {
-            const liveStatus = sessionStatuses[s.id];
-            const isWaiting =
-              liveStatus?.status === "waiting" || (liveStatus?.waiting_count ?? 0) > 0;
-            const isWorking =
-              liveStatus?.status === "working" || activeIds.has(s.id);
-            const title =
-              s.title?.trim() ||
-              s.human_previews?.[0]?.trim() ||
-              s.preview?.trim() ||
-              workspaceName(s.workspace) ||
-              "Untitled session";
-            const preview =
-              s.human_previews?.[0]?.trim() && s.title?.trim()
-                ? s.human_previews[0].trim()
-                : s.preview?.trim() !== title
-                  ? s.preview?.trim()
-                  : "";
+          (() => {
+            const renderCard = (s: SessionSummary) => {
+              const liveStatus = sessionStatuses[s.id];
+              const isWaiting =
+                liveStatus?.status === "waiting" || (liveStatus?.waiting_count ?? 0) > 0;
+              const isWorking =
+                liveStatus?.status === "working" || activeIds.has(s.id);
+              const title =
+                s.title?.trim() ||
+                s.human_previews?.[0]?.trim() ||
+                s.preview?.trim() ||
+                workspaceName(s.workspace) ||
+                "Untitled session";
+              const preview =
+                s.human_previews?.[0]?.trim() && s.title?.trim()
+                  ? s.human_previews[0].trim()
+                  : s.preview?.trim() !== title
+                    ? s.preview?.trim()
+                    : "";
 
-            return (
-              <button
-                key={s.id}
-                type="button"
-                className="session-card"
-                onClick={() => onOpenSession(s.id)}
-              >
-                <div className="session-card-head">
-                  <span className="session-card-title">{title}</span>
-                  <span className="session-card-time">
-                    {formatRelativeTime(s.updated_at)}
-                  </span>
-                </div>
-                {preview && <div className="session-card-preview">{preview}</div>}
-                <div className="session-card-foot">
-                  <span className="session-chip">
-                    <FolderOpen size={11} />
-                    {workspaceName(s.workspace)}
-                  </span>
-                  {s.model && (
-                    <span className="session-chip">{shortModelName(s.model)}</span>
-                  )}
-                  {isWaiting ? (
-                    <span className="session-chip waiting">
-                      Waiting{liveStatus?.waiting_count ? ` (${liveStatus.waiting_count})` : ""}
+              return (
+                <button
+                  key={s.id}
+                  type="button"
+                  className="session-card"
+                  onClick={() => onOpenSession(s.id)}
+                >
+                  <div className="session-card-head">
+                    <span className="session-card-title">{title}</span>
+                    <span className="session-card-time">
+                      {formatRelativeTime(s.updated_at)}
                     </span>
-                  ) : isWorking ? (
-                    <span className="session-chip active">Active</span>
-                  ) : null}
+                  </div>
+                  {preview && <div className="session-card-preview">{preview}</div>}
+                  <div className="session-card-foot">
+                    <span className="session-chip">
+                      <FolderOpen size={11} />
+                      {workspaceName(s.workspace)}
+                    </span>
+                    {s.model && (
+                      <span className="session-chip">{shortModelName(s.model)}</span>
+                    )}
+                    {isWaiting ? (
+                      <span className="session-chip waiting">
+                        Waiting{liveStatus?.waiting_count ? ` (${liveStatus.waiting_count})` : ""}
+                      </span>
+                    ) : isWorking ? (
+                      <span className="session-chip active">Active</span>
+                    ) : null}
+                  </div>
+                </button>
+              );
+            };
+
+            if (!groupedSessions) {
+              return sessions.map(renderCard);
+            }
+
+            return groupedSessions.map((g) => {
+              const collapsed = collapsedGroups.has(g.id);
+              return (
+                <div key={g.id} style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <button
+                    type="button"
+                    className="mobile-group-head"
+                    onClick={() =>
+                      setCollapsedGroups((prev) => {
+                        const next = new Set(prev);
+                        if (next.has(g.id)) next.delete(g.id);
+                        else next.add(g.id);
+                        return next;
+                      })
+                    }
+                  >
+                    {collapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
+                    <span className="mobile-group-label">{g.label}</span>
+                    <span className="mono" style={{ fontSize: 11, color: "var(--text-3)" }}>
+                      {g.items.length}
+                    </span>
+                  </button>
+                  {!collapsed && g.items.map(renderCard)}
                 </div>
-              </button>
-            );
-          })
+              );
+            });
+          })()
         )}
       </div>
 
@@ -308,12 +397,8 @@ export const SessionsScreen: React.FC<SessionsScreenProps> = ({
                     <button
                       key={ws}
                       type="button"
-                      className="session-chip"
+                      className={`session-chip ${newWorkspace === ws ? "selected" : ""}`}
                       style={{
-                        border:
-                          newWorkspace === ws
-                            ? "1px solid var(--accent)"
-                            : "1px solid transparent",
                         cursor: "pointer",
                         height: 28,
                         padding: "0 10px",
@@ -343,6 +428,126 @@ export const SessionsScreen: React.FC<SessionsScreenProps> = ({
               </button>
             </div>
           </form>
+        </div>
+      )}
+      {statsOpen && (
+        <div
+          className="mobile-sheet-backdrop"
+          onClick={() => setStatsOpen(false)}
+        >
+          <div className="mobile-sheet" onClick={(e) => e.stopPropagation()}>
+            <div className="mobile-sheet-head">
+              <BarChart3 size={16} color="var(--accent)" />
+              <span className="mobile-sheet-title">Usage &amp; Activity</span>
+              <button
+                type="button"
+                className="mobile-icon-btn"
+                onClick={() => setStatsOpen(false)}
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <div className="mobile-sheet-body">
+              <div className="mode-segmented" style={{ alignSelf: "flex-start" }}>
+                {(
+                  [
+                    ["7d", 7],
+                    ["30d", 30],
+                    ["90d", 90],
+                    ["All", null],
+                  ] as const
+                ).map(([label, d]) => (
+                  <button
+                    key={label}
+                    type="button"
+                    className={`mode-btn ${statsDays === d ? "active" : ""}`}
+                    onClick={() => setStatsDays(d)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              {statsLoading && !stats ? (
+                <div className="mobile-empty">
+                  <Loader2 size={20} className="spin" />
+                </div>
+              ) : stats ? (
+                (() => {
+                  const totalIn =
+                    stats.usage.input_tokens +
+                    stats.usage.cache_read_input_tokens +
+                    stats.usage.cache_creation_input_tokens;
+                  const totalTok = totalIn + stats.usage.output_tokens;
+                  const cachePct =
+                    totalIn > 0
+                      ? `${((stats.usage.cache_read_input_tokens / totalIn) * 100).toFixed(1)}%`
+                      : "0%";
+                  return (
+                    <div className="mobile-diag-stack">
+                      <div className="mobile-stats-kpis">
+                        <div className="mobile-diag-card">
+                          <div className="mobile-section-label">Tokens</div>
+                          <div className="mono" style={{ fontSize: 18, fontWeight: 700 }}>
+                            {formatTokens(totalTok)}
+                          </div>
+                          <div style={{ fontSize: 11.5, color: "var(--green-text)" }}>
+                            {cachePct} cached
+                          </div>
+                        </div>
+                        <div className="mobile-diag-card">
+                          <div className="mobile-section-label">Requests</div>
+                          <div className="mono" style={{ fontSize: 18, fontWeight: 700 }}>
+                            {stats.requests.toLocaleString()}
+                          </div>
+                          <div className="mono" style={{ fontSize: 11.5, color: "var(--text-3)" }}>
+                            Avg{" "}
+                            {stats.avg_request_ms != null
+                              ? formatDuration(stats.avg_request_ms)
+                              : "—"}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="mobile-diag-card">
+                        <div className="mobile-section-label">Models</div>
+                        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                          {stats.models.slice(0, 6).map((m) => (
+                            <div
+                              key={m.model}
+                              className="mono"
+                              style={{
+                                display: "flex",
+                                justifyContent: "space-between",
+                                gap: 8,
+                                fontSize: 12,
+                              }}
+                            >
+                              <span
+                                style={{
+                                  color: "var(--text)",
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                {shortModelName(m.model)}
+                              </span>
+                              <span style={{ color: "var(--text-3)", flexShrink: 0 }}>
+                                {m.requests} req ·{" "}
+                                {m.avg_duration_ms != null
+                                  ? formatDuration(m.avg_duration_ms)
+                                  : "—"}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()
+              ) : null}
+            </div>
+          </div>
         </div>
       )}
     </div>

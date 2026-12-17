@@ -21,8 +21,10 @@ import type {
   SessionListDto,
   SessionSnapshot,
   SessionStatusEventDto,
+  SessionTrace,
   Stats,
   ThreadTurn,
+  TraceManifestDto,
   View,
 } from "@bob/ui/types/bob";
 
@@ -284,6 +286,37 @@ export const remoteApi = {
 
   getDiagnose: (sessionId?: string | null) =>
     invoke<Diagnosis>("get_diagnose", { sessionId: sessionId ?? null }),
+
+  steerSubmission: (
+    threadId: string,
+    submissionId: string,
+    sessionId?: string | null
+  ) =>
+    invoke<Receipt>("steer_submission", {
+      sessionId: sessionId ?? null,
+      threadId,
+      submissionId,
+    }),
+
+  recallSubmission: (
+    threadId: string,
+    submissionId: string,
+    sessionId?: string | null
+  ) =>
+    invoke<Receipt>("recall_submission", {
+      sessionId: sessionId ?? null,
+      threadId,
+      submissionId,
+    }),
+
+  getSessionTrace: (sessionId: string, threadId?: string | null) =>
+    invoke<SessionTrace>("get_session_trace", {
+      sessionId,
+      threadId: threadId ?? null,
+    }),
+
+  getTraceManifest: (artifactId: string) =>
+    invoke<TraceManifestDto>("get_trace_manifest", { artifactId }),
 
   getGitStatus: (workspace: string) =>
     invoke<GitStatusDto>("get_git_status", { workspace }),

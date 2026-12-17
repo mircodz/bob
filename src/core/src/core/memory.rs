@@ -88,6 +88,127 @@ fn resolve(base: &Path, pointer: &str) -> Option<PathBuf> {
     std::fs::canonicalize(base.join(pointer)).ok()
 }
 
+/// Pure-filesystem metadata grouping a session's workspace by canonical repository root
+/// (sharing one group across linked Git worktrees and subfolders) plus lightweight branch info.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceMeta {
+    pub group_key: String,
+    pub group_name: String,
+    pub workspace_label: Option<String>,
+    pub branch: Option<String>,
+    pub is_worktree: bool,
+}
+
+fn path_basename(path: &Path) -> String {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            let s = path.to_string_lossy();
+            let trimmed = s.trim_end_matches(['/', '\\']);
+            trimmed
+                .rsplit(['/', '\\'])
+                .next()
+                .filter(|p| !p.is_empty())
+                .unwrap_or("workspace")
+                .to_owned()
+        })
+}
+
+fn read_git_branch(git_dir: &Path) -> Option<String> {
+    let line = read_line(&git_dir.join("HEAD"))?;
+    let trimmed = line.trim();
+    if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
+        let b = branch.trim();
+        return (!b.is_empty()).then(|| b.to_owned());
+    }
+    if let Some(ref_name) = trimmed.strip_prefix("ref: ") {
+        let r = ref_name.trim();
+        return (!r.is_empty()).then(|| r.to_owned());
+    }
+    if trimmed.len() >= 7 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(trimmed[..7].to_owned());
+    }
+    None
+}
+
+fn git_admin_dir(worktree: &Path) -> Option<PathBuf> {
+    let dot_git = worktree.join(".git");
+    if dot_git.is_dir() {
+        Some(dot_git)
+    } else if dot_git.is_file() {
+        let line = read_line(&dot_git)?;
+        let ptr = line.strip_prefix("gitdir: ")?.trim();
+        resolve(worktree, ptr)
+    } else {
+        None
+    }
+}
+
+pub fn resolve_workspace_meta(directory: &Path) -> WorkspaceMeta {
+    let raw = directory.to_string_lossy();
+    let fallback = || {
+        let key = raw.trim_end_matches(['/', '\\']).to_owned();
+        WorkspaceMeta {
+            group_key: if key.is_empty() {
+                raw.clone().into_owned()
+            } else {
+                key
+            },
+            group_name: path_basename(directory),
+            workspace_label: None,
+            branch: None,
+            is_worktree: false,
+        }
+    };
+    let Ok(path) = std::fs::canonicalize(directory) else {
+        return fallback();
+    };
+    if !path.is_dir() {
+        return fallback();
+    }
+    if let Some(worktree) = path.ancestors().find(|dir| dir.join(".git").exists()) {
+        let branch = git_admin_dir(worktree).and_then(|dir| read_git_branch(&dir));
+        if let Some(main_root) = main_checkout(worktree) {
+            if main_root != worktree {
+                let wt_name = path_basename(worktree);
+                let label = match path.strip_prefix(worktree) {
+                    Ok(rel) if !rel.as_os_str().is_empty() => {
+                        Some(format!("{wt_name}/{}", rel.to_string_lossy()))
+                    }
+                    _ => Some(wt_name),
+                };
+                return WorkspaceMeta {
+                    group_key: main_root.to_string_lossy().into_owned(),
+                    group_name: path_basename(&main_root),
+                    workspace_label: label,
+                    branch,
+                    is_worktree: true,
+                };
+            }
+        }
+        let label = match path.strip_prefix(worktree) {
+            Ok(rel) if !rel.as_os_str().is_empty() => Some(rel.to_string_lossy().into_owned()),
+            _ => None,
+        };
+        return WorkspaceMeta {
+            group_key: worktree.to_string_lossy().into_owned(),
+            group_name: path_basename(worktree),
+            workspace_label: label,
+            branch,
+            is_worktree: false,
+        };
+    }
+    WorkspaceMeta {
+        group_key: path.to_string_lossy().into_owned(),
+        group_name: path_basename(&path),
+        workspace_label: None,
+        branch: None,
+        is_worktree: false,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryEntry {
     pub id: i64,
@@ -647,6 +768,55 @@ pub async fn with_memory_context(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_workspace_meta_groups_worktrees_subfolders_and_reads_branch() {
+        let tmp = TestDir::new();
+        let main_repo = tmp.join("bob-rs");
+        let dot_git = main_repo.join(".git");
+        let sub = main_repo.join("apps/desktop");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(dot_git.join("worktrees/feat-ui")).unwrap();
+        std::fs::write(dot_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        let wt = tmp.join("bob-rs-feat-ui");
+        std::fs::create_dir_all(&wt).unwrap();
+        let wt_git = wt.join(".git");
+        let admin = dot_git.join("worktrees/feat-ui");
+        std::fs::write(&wt_git, format!("gitdir: {}\n", admin.display())).unwrap();
+        std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+        std::fs::write(admin.join("gitdir"), format!("{}\n", wt_git.display())).unwrap();
+        std::fs::write(admin.join("HEAD"), "ref: refs/heads/feat/sidebar\n").unwrap();
+
+        let main_meta = resolve_workspace_meta(&main_repo);
+        assert_eq!(main_meta.group_name, "bob-rs");
+        assert_eq!(main_meta.branch.as_deref(), Some("main"));
+        assert!(!main_meta.is_worktree);
+        assert_eq!(main_meta.workspace_label, None);
+
+        let sub_meta = resolve_workspace_meta(&sub);
+        assert_eq!(sub_meta.group_key, main_meta.group_key);
+        assert_eq!(sub_meta.group_name, "bob-rs");
+        assert!(!sub_meta.is_worktree);
+        assert_eq!(
+            sub_meta
+                .workspace_label
+                .as_deref()
+                .map(|s| s.replace('\\', "/")),
+            Some("apps/desktop".to_string())
+        );
+
+        let wt_meta = resolve_workspace_meta(&wt);
+        assert_eq!(wt_meta.group_key, main_meta.group_key);
+        assert_eq!(wt_meta.group_name, "bob-rs");
+        assert!(wt_meta.is_worktree);
+        assert_eq!(wt_meta.branch.as_deref(), Some("feat/sidebar"));
+        assert_eq!(wt_meta.workspace_label.as_deref(), Some("bob-rs-feat-ui"));
+
+        let missing = resolve_workspace_meta(&tmp.join("deleted-repo"));
+        assert_eq!(missing.group_name, "deleted-repo");
+        assert_eq!(missing.branch, None);
+    }
 
     use crate::test_support::TestDir;
 

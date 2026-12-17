@@ -32,13 +32,6 @@ mod sessions;
 mod store;
 mod titles;
 mod visible_text;
-mod workflow;
-mod workflow_contracts;
-mod workflow_definition;
-mod workflow_text;
-mod workflow_view;
-#[cfg(test)]
-mod workflow_view_tests;
 
 #[cfg(test)]
 mod coordination_tests;
@@ -62,5 +55,4 @@ pub use ownership::{
 };
 pub use presentation::*;
 pub use runtime::{Handle, Runtime, RuntimeOptions};
-pub use sessions::SessionCatalog;
-pub use workflow_contracts::*;
+pub use sessions::{delete_if_empty, prune_empty_sessions, SessionCatalog};

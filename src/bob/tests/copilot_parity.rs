@@ -73,7 +73,6 @@ fn permissions() -> PermissionPolicy {
         "read_file",
         "project_instructions",
         "task",
-        "workflow",
         "job_status",
         "job_output",
         "list_agents",
@@ -114,25 +113,6 @@ fn task_input(worker: &str) -> Value {
              "prompt": "Use read_file on sample.txt and report the integer actually read. Do not use any other tool."},
             {"description": "parity-sibling",
              "prompt": "Use read_file on sample.txt and report sibling-complete followed by the integer actually read. Do not use any other tool."}
-        ]
-    })
-}
-
-fn workflow_input() -> Value {
-    json!({
-        "title": "parity-double",
-        "read_only": true,
-        "steps": [
-            {"id": "read", "agent": {
-                "prompt": "Use read_file on sample.txt. Return only a JSON object with the integer read in the value property.",
-                "schema": {"type": "object", "properties": {"value": {"type": "integer"}},
-                           "required": ["value"], "additionalProperties": false}
-            }},
-            {"id": "double", "agent": {
-                "prompt": "The previous step read {$read.value}. Multiply that integer by two. Do not call tools. Return only a JSON object with the result in the doubled property.",
-                "schema": {"type": "object", "properties": {"doubled": {"type": "integer"}},
-                           "required": ["doubled"], "additionalProperties": false}
-            }}
         ]
     })
 }
@@ -217,7 +197,6 @@ async fn inspect(
                         | "read_file"
                         | "project_instructions"
                         | "task"
-                        | "workflow"
                         | "bash"
                         | "job_output"
                         | "job_status"
@@ -319,78 +298,66 @@ async fn check_work(
     worker: &str,
 ) -> Result<()> {
     check_models(handle, view, model).await?;
-    for (name, expected) in [("task", task_input(worker)), ("workflow", workflow_input())] {
-        let operations: Vec<_> = view
-            .operations
-            .iter()
-            .filter(|op| op.name == name)
-            .collect();
-        ensure!(
-            operations.len() == 1 && operations[0].state == OperationState::Done,
-            "expected exactly one completed {name}"
-        );
-        ensure!(
-            handle.tool_input(operations[0].id.clone()).await? == expected,
-            "{name} did not use the requested schema and arguments"
-        );
-        let result = operations[0]
-            .result
-            .clone()
-            .context("missing aggregate result")?;
-        let report: Value = serde_json::from_str(&handle.artifact(result, 0, PAGE).await?)?;
-        ensure!(
-            report["status"] == "success",
-            "{name} aggregate did not succeed"
-        );
-        if name == "task" {
-            let agents = report["agents"]
-                .as_array()
-                .context("missing task sibling reports")?;
-            ensure!(
-                agents.len() == 2
-                    && agents.iter().all(|a| a["status"] == "completed"
-                        && a["output"]
-                            .as_str()
-                            .is_some_and(|output| output.contains("17"))
-                        && a["output_omitted"] == false),
-                "full task sibling outcomes were not retained"
-            );
-            ensure!(
-                agents.iter().any(|a| a["name"] == "parity-sibling"
-                    && a["output"]
-                        .as_str()
-                        .is_some_and(|output| output.contains("sibling-complete"))),
-                "sibling completion report missing"
-            );
-        } else {
-            ensure!(
-                report["output"]["read"]["value"] == 17
-                    && report["output"]["double"]["doubled"] == 34,
-                "workflow did not resolve the typed data dependency"
-            );
-        }
-    }
+    let operations: Vec<_> = view
+        .operations
+        .iter()
+        .filter(|op| op.name == "task")
+        .collect();
+    ensure!(
+        operations.len() == 1 && operations[0].state == OperationState::Done,
+        "expected exactly one completed task"
+    );
+    ensure!(
+        handle.tool_input(operations[0].id.clone()).await? == task_input(worker),
+        "task did not use the requested schema and arguments"
+    );
+    let result = operations[0]
+        .result
+        .clone()
+        .context("missing aggregate result")?;
+    let report: Value = serde_json::from_str(&handle.artifact(result, 0, PAGE).await?)?;
+    ensure!(
+        report["status"] == "success",
+        "task aggregate did not succeed"
+    );
+    let agents = report["agents"]
+        .as_array()
+        .context("missing task sibling reports")?;
+    ensure!(
+        agents.len() == 2
+            && agents.iter().all(|a| a["status"] == "completed"
+                && a["output"]
+                    .as_str()
+                    .is_some_and(|output| output.contains("17"))
+                && a["output_omitted"] == false),
+        "full task sibling outcomes were not retained"
+    );
+    ensure!(
+        agents.iter().any(|a| a["name"] == "parity-sibling"
+            && a["output"]
+                .as_str()
+                .is_some_and(|output| output.contains("sibling-complete"))),
+        "sibling completion report missing"
+    );
     let jobs = handle.jobs(receipt.session.clone()).await?;
     ensure!(
         jobs.iter().all(|job| job.kind != JobKind::Task),
         "foreground task must settle its operation/report without creating a Task job"
     );
-    for kind in [JobKind::Workflow, JobKind::Shell] {
-        let matching: Vec<_> = jobs.iter().filter(|job| job.kind == kind).collect();
-        ensure!(
-            matching.len() == 1 && matching[0].state == JobState::Completed,
-            "expected one completed {kind:?} job"
-        );
-    }
+    let matching: Vec<_> = jobs
+        .iter()
+        .filter(|job| job.kind == JobKind::Shell)
+        .collect();
+    ensure!(
+        matching.len() == 1 && matching[0].state == JobState::Completed,
+        "expected one completed Shell job"
+    );
     let children: Vec<_> = view
         .threads
         .iter()
         .filter(|t| t.parent_thread.is_some())
         .collect();
-    ensure!(
-        children.len() == 4,
-        "expected two task siblings and two workflow children"
-    );
+    ensure!(children.len() == 2, "expected two task siblings");
     for thread in children {
         ensure!(
             thread.parent_thread.as_ref() == Some(&receipt.thread)
@@ -409,32 +376,16 @@ async fn check_work(
         );
         let child = handle.view(Some(thread.id.clone()), None, 200).await?;
         check_models(handle, &child, expected).await?;
-        if matches!(
-            thread.name.as_str(),
-            "parity-reader" | "parity-sibling" | "read"
-        ) {
-            let mut reads = 0;
-            for operation in child.operations.iter().filter(|op| op.name == "read_file") {
-                ensure!(
-                    operation.state == OperationState::Done
-                        && handle.tool_input(operation.id.clone()).await?["path"] == "sample.txt",
-                    "task child did not read sample.txt"
-                );
-                reads += 1;
-            }
-            ensure!(reads > 0, "child skipped its real file read");
-        }
-        if thread.name == "double" {
+        let mut reads = 0;
+        for operation in child.operations.iter().filter(|op| op.name == "read_file") {
             ensure!(
-                child
-                    .entries
-                    .iter()
-                    .any(|entry| entry.kind == EntryKind::Coordination
-                        && entry.text.contains("previous step read 17")
-                        && !entry.text.contains("{$read.value}")),
-                "workflow child did not receive the resolved reference"
+                operation.state == OperationState::Done
+                    && handle.tool_input(operation.id.clone()).await?["path"] == "sample.txt",
+                "task child did not read sample.txt"
             );
+            reads += 1;
         }
+        ensure!(reads > 0, "child skipped its real file read");
     }
     ensure!(
         view.threads.iter().any(|t| t.name == "parity-reader")
@@ -486,7 +437,7 @@ async fn check_checkpoint(
 
 #[tokio::test]
 #[ignore = "live Copilot only; requires explicit BOB_TEST_MODEL, BOB_TEST_WORKER_MODEL and a prebuilt bob-exec"]
-async fn copilot_task_workflow_background_compact_and_resume() -> Result<()> {
+async fn copilot_task_background_compact_and_resume() -> Result<()> {
     let model =
         copilot_model(&std::env::var("BOB_TEST_MODEL").context("explicit root model required")?)?;
     let worker = copilot_model(
@@ -526,18 +477,17 @@ async fn copilot_task_workflow_background_compact_and_resume() -> Result<()> {
         let prompt = format!(
             "Execute these steps in order, without changing the supplied tool arguments.\n\
              1. Call task with this exact JSON: {}\n\
-             2. After both siblings complete, call workflow with this exact JSON: {}\n\
-             3. After the workflow completes, call bash with this exact JSON: {}\n\
-             4. Use job_output (and job_status if needed) to collect the shell's completed output; do not run another shell command, create more agents, or mutate any file.\n\
-             5. Your final answer must contain {final_token} and the doubled integer computed by the workflow.\n\
-             Remember the computed integer and this recovery marker for our later followup: {resume_token}. Preserve these facts through compaction. Do not ask questions.",
-            task_input(&worker), workflow_input(),
+             2. After both siblings complete, call bash with this exact JSON: {}\n\
+             3. Use job_output (and job_status if needed) to collect the shell's completed output; do not run another shell command, create more agents, or mutate any file.\n\
+             4. Your final answer must contain {final_token} and the doubled integer (twice the integer read from sample.txt).\n\
+             Remember the doubled integer and this recovery marker for our later followup: {resume_token}. Preserve these facts through compaction. Do not ask questions.",
+            task_input(&worker),
             json!({"command": SHELL, "run_in_background": true}),
         );
         handle.command(Command::Submit {
             id: CommandId::new(), thread: receipt.thread.clone(), text: prompt,
         }).await?;
-        phase = "task/workflow/background";
+        phase = "task/background";
         let mut observed = Observed::default();
         let mut changes = handle.subscribe();
         let view = loop {

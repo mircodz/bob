@@ -12,6 +12,13 @@ pub fn resolve_database(
         validate_database(path)?;
         return Ok(path.to_owned());
     }
+    if let Some(bob_home) = std::env::var_os("BOB_HOME").filter(|v| !v.is_empty()) {
+        let dir = PathBuf::from(bob_home);
+        ensure!(dir.is_absolute(), "BOB_HOME must be an absolute path");
+        let database = dir.join("sessions.sqlite");
+        validate_database(&database)?;
+        return Ok(database);
+    }
     let home = home().context("no home directory; use --database to select a Bob store")?;
     ensure!(home.is_absolute(), "home directory must be absolute");
     let database = home.join(".bob").join("sessions.sqlite");

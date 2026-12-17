@@ -444,18 +444,26 @@ pub(crate) fn text_response(
         response["routing"] = routing.clone();
     }
     response["preview_only"] = json!(source.preview_only);
-    response["original_complete"] = json!(source.original_complete);
-    response["retention"] = json!(if source.preview_only {
-        "preview_only"
-    } else {
-        "retained_text"
-    });
-    response["offset"] = json!(offset);
+    if source.preview_only {
+        response["retention"] = json!("preview_only");
+    }
+    if source.original_complete == Some(false) {
+        response["original_complete"] = json!(false);
+    }
+    if offset > 0 {
+        response["offset"] = json!(offset);
+    }
     response["total_bytes"] = json!(total);
     loop {
         let end = offset + text.len();
-        response["next_offset"] = json!((end < total).then_some(end));
-        response["page_truncated"] = json!(end < total);
+        if end < total {
+            response["offset"] = json!(offset);
+            response["next_offset"] = json!(end);
+            response["page_truncated"] = json!(true);
+        } else if let Some(map) = response.as_object_mut() {
+            map.remove("next_offset");
+            map.remove("page_truncated");
+        }
         response["text"] = json!(text);
         let encoded = serde_json::to_string(&response)?;
         if encoded.len() <= budget {
@@ -545,8 +553,7 @@ fn transcript(
         "thread_id": target,
         "direction": direction,
         "initial_head": cursor.head,
-        "entries": [],
-        "next_cursor": null
+        "entries": []
     });
     let mut entries = Vec::new();
     for (index, (sequence, kind, operation, tool_name, tool_state)) in
@@ -583,11 +590,11 @@ fn transcript(
         cursor.position = *sequence;
         entries.push(item);
         response["entries"] = json!(entries);
-        response["next_cursor"] = if index + 1 < rows.len() {
-            json!(serde_json::to_string(&cursor)?)
-        } else {
-            Value::Null
-        };
+        if index + 1 < rows.len() {
+            response["next_cursor"] = json!(serde_json::to_string(&cursor)?);
+        } else if let Some(map) = response.as_object_mut() {
+            map.remove("next_cursor");
+        }
         if serde_json::to_string(&response)?.len() > budget {
             entries.pop();
             ensure!(

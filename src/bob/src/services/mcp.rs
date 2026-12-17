@@ -564,7 +564,6 @@ fn reserved_tool_name(name: &str) -> bool {
             | "exit_plan"
             | "task"
             | "explore"
-            | "workflow"
             | "spawn_agent"
             | "send_message"
             | "list_agents"

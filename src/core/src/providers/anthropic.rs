@@ -51,9 +51,11 @@ impl AnthropicProvider {
                 timeouts: StreamTimeouts::default(),
             });
         }
-        let api_key = std::env::var("ANTHROPIC_API_KEY").unwrap_or_default();
+        let api_key = crate::auth::anthropic::stored_api_key()
+            .or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
+            .unwrap_or_default();
         if api_key.is_empty() {
-            anyhow::bail!("no Anthropic auth — run `bob login anthropic` or set ANTHROPIC_API_KEY");
+            anyhow::bail!("no Anthropic auth — sign in with Claude or set an Anthropic API key");
         }
         Ok(AnthropicProvider {
             auth: AuthMode::ApiKey(api_key),
@@ -620,11 +622,13 @@ mod tests {
 
     mod requests {
         use super::*;
-        use crate::test_support::http::{all_content_blocks, assert_workflow_tool, workflow_spec};
+        use crate::test_support::http::{
+            all_content_blocks, assert_nested_schema_tool, nested_schema_tool_spec,
+        };
 
         #[tokio::test]
-        async fn workflow_request_preserves_details_without_root_combiners() {
-            let spec = workflow_spec();
+        async fn nested_schema_request_preserves_details_without_root_combiners() {
+            let spec = nested_schema_tool_spec();
             let provider = AnthropicProvider {
                 auth: AuthMode::ApiKey("test".into()),
                 model: "claude-sonnet-4-5-20250929".into(),
@@ -659,7 +663,7 @@ mod tests {
                         serde_json::from_slice(request.body().unwrap().as_bytes().unwrap())
                             .unwrap();
                     let tool = &payload["tools"][0];
-                    assert_workflow_tool(tool, "input_schema", &spec);
+                    assert_nested_schema_tool(tool, "input_schema", &spec);
                     assert_eq!(tool.get("cache_control").is_some(), cache);
                 }
             }

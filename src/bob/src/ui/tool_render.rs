@@ -134,13 +134,19 @@ pub(super) fn display(name: &str, input: &Value) -> (String, String) {
         "read_conversation" => {
             return ("Read conversation".into(), archive_recall::detail(input));
         }
-        "read_history" => (
-            "Read history",
-            input["view"]
+        "read_history" => {
+            let view = input["view"]
                 .as_str()
-                .or(input["thread_id"].as_str())
-                .unwrap_or(""),
-        ),
+                .map(|v| v.replace('_', " "))
+                .or_else(|| input["thread_id"].as_str().map(str::to_owned))
+                .unwrap_or_default();
+            let detail = match input["sequence"].as_i64() {
+                Some(seq) if !view.is_empty() => format!("{view} #{seq}"),
+                Some(seq) => format!("#{seq}"),
+                None => view,
+            };
+            return ("Read history".into(), detail);
+        }
         "write_file" | "create_file" => ("Write", arg(input, "path")),
         "edit_file" | "multi_edit" => ("Edit", arg(input, "path")),
         "project_instructions" => ("Instructions", arg(input, "path")),
@@ -167,7 +173,6 @@ pub(super) fn display(name: &str, input: &Value) -> (String, String) {
         "enter_plan" => ("Plan mode", ""),
         "ask_user" => ("Question", ""),
         "task" => ("Task", ""),
-        "workflow" => ("Workflow", arg(input, "title")),
         "explore" => ("Explore", arg(input, "description")),
         "spawn_agent" | "launch_agent" => ("Agent", arg(input, "name")),
         "send_message" => ("Message to", aliased_arg(input, "to", "thread_id")),
@@ -469,7 +474,6 @@ fn work_result(name: &str, source: &str, body_preview: Option<&str>) -> Option<W
         name,
         "task"
             | "explore"
-            | "workflow"
             | "spawn_agent"
             | "launch_agent"
             | "list_agents"
@@ -605,9 +609,6 @@ fn work_result(name: &str, source: &str, body_preview: Option<&str>) -> Option<W
             if result.lines.len() > EXPANDED_MAX {
                 break;
             }
-        }
-        if name == "workflow" {
-            result.value("Output: ", &value["output"], 0);
         }
         for agent in agents.iter().filter(|agent| !work_failed(agent)) {
             if result.lines.len() > EXPANDED_MAX {
@@ -963,12 +964,6 @@ pub(super) fn tool_with_input_state(
         );
     }
     let mut status = Vec::new();
-    if tool.name == "workflow" {
-        status.push(Line::styled(
-            "    click / F2 inspect workflow · F3 full output · Shift+F3 input",
-            Style::default().fg(Palette::FAINT()),
-        ));
-    }
     if shell && input["preview_truncated"] == true {
         let (message, color) = if !expanded {
             (
@@ -1043,7 +1038,13 @@ pub(super) fn tool_with_input_state(
                     .as_ref()
                     .and_then(|value| value["entries"].as_array())
                     .map_or_else(
-                        || "Retained history page".to_owned(),
+                        || match value.as_ref().and_then(|v| v["total_bytes"].as_u64()) {
+                            Some(bytes) if bytes >= 1024 => {
+                                format!("Retained history · {:.1} KB", bytes as f64 / 1024.0)
+                            }
+                            Some(bytes) => format!("Retained history · {bytes} B"),
+                            None => "Retained history page".to_owned(),
+                        },
                         |entries| {
                             format!(
                                 "{} history {}",
