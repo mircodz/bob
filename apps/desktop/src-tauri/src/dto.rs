@@ -1,4 +1,4 @@
-use bob_kernel::{
+use bob::kernel::{
     LiveAttempt, LiveSnapshot, MetadataSnapshot, ModelActivity, ModelInfo, SessionPage,
     SessionSnapshot, View,
 };
@@ -280,7 +280,7 @@ pub struct McpServerViewDto {
     pub args: Vec<String>,
     pub env: std::collections::BTreeMap<String, String>,
     pub url: Option<String>,
-    pub oauth: Option<bob_core::core::config::McpOAuthConfig>,
+    pub oauth: Option<bob::core::config::McpOAuthConfig>,
     pub config_file: Option<String>,
     pub has_auth: bool,
     pub state: String,
@@ -315,7 +315,7 @@ pub struct SaveMcpServerInput {
     #[serde(default)]
     pub url: Option<String>,
     #[serde(default)]
-    pub oauth: Option<bob_core::core::config::McpOAuthConfig>,
+    pub oauth: Option<bob::core::config::McpOAuthConfig>,
     #[serde(default)]
     pub config_file: Option<String>,
     #[serde(default)]

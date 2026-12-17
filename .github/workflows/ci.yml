@@ -52,7 +52,7 @@ jobs:
         run: >-
           cargo test --locked --workspace --lib --bins --no-fail-fast --
           --skip native_worker::windows_tests
-          --skip ui::windows_tests
+          --skip tui::windows_tests
           --skip native_windows_
           --skip foreground_and_background_preserve_powershell_syntax_and_streams
           --skip distinct_sessions_in_one_database_have_simultaneous_model_requests

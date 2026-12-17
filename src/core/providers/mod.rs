@@ -1,0 +1,42 @@
+pub mod anthropic;
+pub mod codec;
+pub mod copilot;
+pub mod deepseek;
+pub mod models;
+pub mod openai;
+pub mod provider;
+pub mod responses;
+pub mod sse;
+
+use crate::core::providers::models::ModelSpec;
+use crate::core::providers::provider::{Provider, StreamTimeouts};
+use std::sync::Arc;
+
+pub async fn create_provider_with_options(
+    spec: &str,
+    timeouts: StreamTimeouts,
+) -> anyhow::Result<Arc<dyn Provider>> {
+    let spec = ModelSpec::parse(spec);
+    let model = if spec.model.is_empty() {
+        None
+    } else {
+        Some(spec.model.clone())
+    };
+    tokio::time::timeout(timeouts.startup, async {
+        match spec.provider.as_str() {
+            "anthropic" => anthropic::create_with_options(model, timeouts).await,
+            "openai" => openai::create_with_options(model, timeouts).await,
+            "copilot" => copilot::create_with_options(model, timeouts).await,
+            "deepseek" => deepseek::create_with_options(model, timeouts).await,
+            other => anyhow::bail!(
+                "unknown provider \"{}\". known: anthropic, openai, copilot, deepseek",
+                other
+            ),
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("provider initialization deadline exceeded"))?
+}
+
+/// The Codex backend does not enumerate models; these populate the picker.
+pub const RESPONSES_MODELS: &[&str] = &["gpt-5.6-luna", "gpt-5.6-sol"];

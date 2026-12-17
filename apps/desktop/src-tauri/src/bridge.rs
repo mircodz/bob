@@ -10,13 +10,13 @@ use crate::dto::{
 use crate::dto::{VoiceEventDto, VoiceInstallProgressDto, VoiceModelDto};
 use anyhow::{anyhow, Context, Result};
 use bob::application::{self, Application, LaunchOptions, SessionSelection};
-use bob_kernel::{
+use bob::kernel::{
     ApprovalOptions, ArtifactId, AttachmentData, Command, CommandId, ContentSearchPage,
     ContentSearchQuery, Diagnosis, ImageAttachment, JobId, MetadataSnapshot, OperationId,
     PermissionGrant, PermissionMode, Receipt, SessionCatalog, SessionId, SessionPage, SessionQuery,
     SessionSnapshot, SessionTrace, Stats, ThreadId, ThreadState, ThreadTurn, View,
 };
-use bob_types::ReasoningEffort;
+use bob::types::ReasoningEffort;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -170,7 +170,7 @@ impl DesktopState {
         let db = self.database.clone();
         let _ = tokio::task::spawn_blocking(move || {
             for sid in closed_ids {
-                let _ = bob_kernel::delete_if_empty(&db, &SessionId(sid));
+                let _ = bob::kernel::delete_if_empty(&db, &SessionId(sid));
             }
         })
         .await;
@@ -183,7 +183,7 @@ impl DesktopState {
         shutdown_session(removed).await;
         let db = self.database.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            let _ = bob_kernel::delete_if_empty(&db, &SessionId(session_id));
+            let _ = bob::kernel::delete_if_empty(&db, &SessionId(session_id));
         })
         .await;
         Ok(())
@@ -213,7 +213,7 @@ impl DesktopState {
             let prune_db = db.clone();
             let prune_owned = owned.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                let _ = bob_kernel::prune_empty_sessions(&prune_db, &prune_owned);
+                let _ = bob::kernel::prune_empty_sessions(&prune_db, &prune_owned);
             })
             .await;
         }
@@ -298,7 +298,7 @@ impl DesktopState {
             let in_use = if owned {
                 false
             } else {
-                bob_kernel::session_in_use(&db, &sid).unwrap_or(false)
+                bob::kernel::session_in_use(&db, &sid).unwrap_or(false)
             };
             Ok(PreviewSessionDto {
                 session,
@@ -366,7 +366,7 @@ impl DesktopState {
             let db = self.database.clone();
             let sid = session.id.clone();
             let still_in_use = tokio::task::spawn_blocking(move || {
-                bob_kernel::session_in_use(&db, &sid).unwrap_or(false)
+                bob::kernel::session_in_use(&db, &sid).unwrap_or(false)
             })
             .await
             .unwrap_or(true);
@@ -404,7 +404,7 @@ impl DesktopState {
                 let sid = sid.clone();
                 move |catalog| {
                     let snap = catalog.session(sid.clone())?;
-                    let in_use = bob_kernel::session_in_use(&db, &sid).unwrap_or(false);
+                    let in_use = bob::kernel::session_in_use(&db, &sid).unwrap_or(false);
                     Ok((snap, in_use))
                 }
             })
@@ -1750,7 +1750,7 @@ impl DesktopState {
     ) -> Result<MemorySnapshotDto> {
         let database = self.database.clone();
         tokio::task::spawn_blocking(move || {
-            use bob_core::core::memory::MemoryRepository;
+            use bob::core::memory::MemoryRepository;
             let repo = bob::storage::open_memories_store(&database)?;
             let target = resolve_memory_scope(&scope, directory.as_deref())?;
             let entry = repo.remember(&target, &content)?;
@@ -1778,7 +1778,7 @@ impl DesktopState {
     ) -> Result<MemorySnapshotDto> {
         let database = self.database.clone();
         tokio::task::spawn_blocking(move || {
-            use bob_core::core::memory::MemoryRepository;
+            use bob::core::memory::MemoryRepository;
             let repo = bob::storage::open_memories_store(&database)?;
             let updated = repo.update(id, &content)?;
             if updated.is_none() {
@@ -1798,7 +1798,7 @@ impl DesktopState {
     ) -> Result<MemorySnapshotDto> {
         let database = self.database.clone();
         tokio::task::spawn_blocking(move || {
-            use bob_core::core::memory::MemoryRepository;
+            use bob::core::memory::MemoryRepository;
             let repo = bob::storage::open_memories_store(&database)?;
             let updated = repo.set_pinned(id, pinned)?;
             if updated.is_none() {
@@ -1818,7 +1818,7 @@ impl DesktopState {
     ) -> Result<MemorySnapshotDto> {
         let database = self.database.clone();
         tokio::task::spawn_blocking(move || {
-            use bob_core::core::memory::MemoryRepository;
+            use bob::core::memory::MemoryRepository;
             let repo = bob::storage::open_memories_store(&database)?;
             let updated = repo.set_enabled(id, enabled)?;
             if updated.is_none() {
@@ -1839,7 +1839,7 @@ impl DesktopState {
     ) -> Result<MemorySnapshotDto> {
         let database = self.database.clone();
         tokio::task::spawn_blocking(move || {
-            use bob_core::core::memory::MemoryRepository;
+            use bob::core::memory::MemoryRepository;
             let repo = bob::storage::open_memories_store(&database)?;
             let target = resolve_memory_scope(&scope, directory.as_deref())?;
             let updated = repo.move_scope(id, &target)?;
@@ -1859,7 +1859,7 @@ impl DesktopState {
     ) -> Result<MemorySnapshotDto> {
         let database = self.database.clone();
         tokio::task::spawn_blocking(move || {
-            use bob_core::core::memory::MemoryRepository;
+            use bob::core::memory::MemoryRepository;
             let repo = bob::storage::open_memories_store(&database)?;
             repo.delete_by_id(id)?;
             build_memory_snapshot(&repo, active_workspace.as_deref())
@@ -1923,7 +1923,7 @@ impl DesktopState {
         mode: bob::services::McpReloadMode,
     ) -> Result<()> {
         let target_ws = only_workspace.and_then(|w| std::fs::canonicalize(w).ok());
-        let targets: Vec<(Arc<bob::services::Services>, bob_kernel::Handle, PathBuf)> = {
+        let targets: Vec<(Arc<bob::services::Services>, bob::kernel::Handle, PathBuf)> = {
             let guard = self.sessions.lock().await;
             guard
                 .values()
@@ -1942,7 +1942,7 @@ impl DesktopState {
                 .collect()
         };
         for (services, handle, ws) in targets {
-            let cfg = tokio::task::spawn_blocking(move || bob_core::core::config::load_config(&ws))
+            let cfg = tokio::task::spawn_blocking(move || bob::core::config::load_config(&ws))
                 .await
                 .context("reload config task failed")??;
             services.reload_mcp(&cfg.mcp_servers, mode.clone()).await;
@@ -1970,20 +1970,20 @@ impl DesktopState {
             .unwrap_or_else(|| (Vec::new(), HashMap::new()));
 
         tokio::task::spawn_blocking(move || {
-            let global_path = bob_core::core::config::global_config_path()?;
+            let global_path = bob::core::config::global_config_path()?;
             let project_path = if effective_ws.is_dir() {
-                bob_core::core::config::project_config_file(&effective_ws).ok()
+                bob::core::config::project_config_file(&effective_ws).ok()
             } else {
                 None
             };
-            let global_servers = bob_core::core::config::list_mcp_servers().unwrap_or_default();
+            let global_servers = bob::core::config::list_mcp_servers().unwrap_or_default();
             let project_servers = if effective_ws.is_dir() {
-                bob_core::core::config::list_project_mcp_servers(&effective_ws).unwrap_or_default()
+                bob::core::config::list_project_mcp_servers(&effective_ws).unwrap_or_default()
             } else {
                 Vec::new()
             };
             let merged = if effective_ws.is_dir() {
-                bob_core::core::config::load_config(&effective_ws)?.mcp_servers
+                bob::core::config::load_config(&effective_ws)?.mcp_servers
             } else {
                 global_servers.clone()
             };
@@ -2018,7 +2018,7 @@ impl DesktopState {
                     };
                     let mut tool_names = live_tools.get(&cfg.name).cloned().unwrap_or_default();
                     tool_names.sort();
-                    let has_auth = bob_core::auth::mcp::stored_token(&cfg.name).is_some();
+                    let has_auth = bob::core::auth::mcp::stored_token(&cfg.name).is_some();
                     McpServerViewDto {
                         transport: if cfg.is_http() { "http" } else { "stdio" }.into(),
                         name: cfg.name,
@@ -2082,7 +2082,7 @@ impl DesktopState {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
-        let server = bob_core::core::config::McpServerConfig {
+        let server = bob::core::config::McpServerConfig {
             name: name.clone(),
             command,
             args: if is_http { Vec::new() } else { input.args },
@@ -2107,14 +2107,14 @@ impl DesktopState {
                 let ws_path = PathBuf::from(&ws_for_save);
                 anyhow::ensure!(ws_path.is_dir(), "workspace directory does not exist");
                 if let Some(old) = prev_name {
-                    let _ = bob_core::core::config::remove_mcp_server_in_project(&ws_path, &old);
+                    let _ = bob::core::config::remove_mcp_server_in_project(&ws_path, &old);
                 }
-                bob_core::core::config::add_mcp_server_in_project(&ws_path, server)?;
+                bob::core::config::add_mcp_server_in_project(&ws_path, server)?;
             } else {
                 if let Some(old) = prev_name {
-                    let _ = bob_core::core::config::remove_mcp_server(&old);
+                    let _ = bob::core::config::remove_mcp_server(&old);
                 }
-                bob_core::core::config::add_mcp_server(server)?;
+                bob::core::config::add_mcp_server(server)?;
             }
             Ok(())
         })
@@ -2122,14 +2122,14 @@ impl DesktopState {
         .context("save MCP server task failed")??;
 
         if input.clear_auth {
-            let _ = bob_core::auth::AuthStore::remove_credential(&format!("mcp:{name}")).await;
+            let _ = bob::core::auth::AuthStore::remove_credential(&format!("mcp:{name}")).await;
         } else if let Some(token) = input
             .bearer_token
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            bob_core::auth::mcp::store_static_token(&name, token).await?;
+            bob::core::auth::mcp::store_static_token(&name, token).await?;
         }
 
         let only_ws = if input.scope == "project" || input.scope == "override" {
@@ -2157,9 +2157,9 @@ impl DesktopState {
         tokio::task::spawn_blocking(move || -> Result<()> {
             if scope_clone == "project" || scope_clone == "override" {
                 let ws_path = PathBuf::from(&ws_for_remove);
-                bob_core::core::config::remove_mcp_server_in_project(&ws_path, &name_clone)?;
+                bob::core::config::remove_mcp_server_in_project(&ws_path, &name_clone)?;
             } else {
-                bob_core::core::config::remove_mcp_server(&name_clone)?;
+                bob::core::config::remove_mcp_server(&name_clone)?;
             }
             Ok(())
         })
@@ -2167,7 +2167,7 @@ impl DesktopState {
         .context("remove MCP server task failed")??;
 
         if scope == "global" {
-            let _ = bob_core::auth::AuthStore::remove_credential(&format!("mcp:{name}")).await;
+            let _ = bob::core::auth::AuthStore::remove_credential(&format!("mcp:{name}")).await;
         }
         let only_ws = if scope == "project" || scope == "override" {
             workspace.as_deref()
@@ -2207,9 +2207,8 @@ impl DesktopState {
             .unwrap_or_else(|| self.default_workspace.clone());
         let raw = path.clone();
         tokio::task::spawn_blocking(move || {
-            let resolved =
-                bob_core::core::config::resolve_user_config_path(&raw, Some(ws.as_path()))?;
-            let (content, exists) = bob_core::core::config::read_editable_config_file(&resolved)?;
+            let resolved = bob::core::config::resolve_user_config_path(&raw, Some(ws.as_path()))?;
+            let (content, exists) = bob::core::config::read_editable_config_file(&resolved)?;
             Ok(ConfigFileDto {
                 path: raw,
                 resolved_path: resolved.display().to_string(),
@@ -2236,11 +2235,10 @@ impl DesktopState {
         let raw = path.clone();
         let saved_content = content.clone();
         let (resolved, is_bob_config) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let resolved =
-                bob_core::core::config::resolve_user_config_path(&raw, Some(ws.as_path()))?;
-            bob_core::core::config::write_editable_config_file(&resolved, &saved_content)?;
-            let global_cfg = bob_core::core::config::global_config_path().ok();
-            let project_cfg = bob_core::core::config::project_config_file(&ws).ok();
+            let resolved = bob::core::config::resolve_user_config_path(&raw, Some(ws.as_path()))?;
+            bob::core::config::write_editable_config_file(&resolved, &saved_content)?;
+            let global_cfg = bob::core::config::global_config_path().ok();
+            let project_cfg = bob::core::config::project_config_file(&ws).ok();
             let is_bob_cfg = global_cfg.as_deref() == Some(resolved.as_path())
                 || project_cfg.as_deref() == Some(resolved.as_path())
                 || resolved
@@ -2282,7 +2280,7 @@ impl DesktopState {
         })
     }
 
-    async fn try_live_handle(&self, session_id: Option<&str>) -> Option<bob_kernel::Handle> {
+    async fn try_live_handle(&self, session_id: Option<&str>) -> Option<bob::kernel::Handle> {
         let guard = self.sessions.lock().await;
         if let Some(sid) = session_id {
             match guard.get(sid) {
@@ -2302,7 +2300,7 @@ impl DesktopState {
     async fn try_live_session(
         &self,
         session_id: Option<&str>,
-    ) -> Option<(bob_kernel::Handle, SessionId)> {
+    ) -> Option<(bob::kernel::Handle, SessionId)> {
         let guard = self.sessions.lock().await;
         if let Some(sid) = session_id {
             match guard.get(sid) {
@@ -2323,7 +2321,7 @@ impl DesktopState {
         }
     }
 
-    async fn live_handle(&self, session_id: Option<&str>) -> Result<bob_kernel::Handle> {
+    async fn live_handle(&self, session_id: Option<&str>) -> Result<bob::kernel::Handle> {
         let guard = self.sessions.lock().await;
         let entry = match session_id {
             Some(sid) => guard.get(sid),
@@ -2342,7 +2340,7 @@ impl DesktopState {
     async fn live_session(
         &self,
         session_id: Option<&str>,
-    ) -> Result<(bob_kernel::Handle, SessionId)> {
+    ) -> Result<(bob::kernel::Handle, SessionId)> {
         let guard = self.sessions.lock().await;
         let entry = match session_id {
             Some(sid) => guard.get(sid),
@@ -2364,7 +2362,7 @@ impl DesktopState {
         &self,
         session_id: Option<&str>,
     ) -> Result<(
-        bob_kernel::Handle,
+        bob::kernel::Handle,
         bob::provider::ProviderService,
         SessionId,
     )> {
@@ -2533,12 +2531,12 @@ impl DesktopState {
 
         match provider_id.as_str() {
             "copilot" => {
-                let device = bob_core::auth::copilot::begin_login().await?;
+                let device = bob::core::auth::copilot::begin_login().await?;
                 let verification_uri = device.verification_uri.clone();
                 let user_code = device.user_code.clone();
                 let browser_opened = open_external_url(&verification_uri).is_ok();
                 let watcher = tokio::spawn(async move {
-                    let result = bob_core::auth::copilot::finish_login(&device, || {}).await;
+                    let result = bob::core::auth::copilot::finish_login(&device, || {}).await;
                     emit_provider_auth_result(&app_handle, &workspace, "copilot", result);
                 });
                 *self.auth_watcher.lock().await = Some(watcher);
@@ -2551,12 +2549,12 @@ impl DesktopState {
                 })
             }
             "openai" => {
-                let device = bob_core::auth::openai::begin_login().await?;
+                let device = bob::core::auth::openai::begin_login().await?;
                 let verification_uri = device.verification_uri.clone();
                 let user_code = device.user_code.clone();
                 let browser_opened = open_external_url(&verification_uri).is_ok();
                 let watcher = tokio::spawn(async move {
-                    let result = bob_core::auth::openai::finish_login(&device, || {}).await;
+                    let result = bob::core::auth::openai::finish_login(&device, || {}).await;
                     emit_provider_auth_result(&app_handle, &workspace, "openai", result);
                 });
                 *self.auth_watcher.lock().await = Some(watcher);
@@ -2569,10 +2567,10 @@ impl DesktopState {
                 })
             }
             "anthropic" => {
-                let handle = bob_core::auth::anthropic::begin_login();
+                let handle = bob::core::auth::anthropic::begin_login();
                 let verification_uri = handle.url.clone();
                 let watcher = tokio::spawn(async move {
-                    let result = bob_core::auth::anthropic::finish_login(handle).await;
+                    let result = bob::core::auth::anthropic::finish_login(handle).await;
                     emit_provider_auth_result(&app_handle, &workspace, "anthropic", result);
                 });
                 *self.auth_watcher.lock().await = Some(watcher);
@@ -2624,9 +2622,9 @@ impl DesktopState {
                 anyhow::bail!("Base URL must start with http:// or https://");
             }
         }
-        let cred = bob_core::auth::Credential::api_key(key, base_url);
-        bob_core::auth::AuthStore::set_credential(&provider_id, cred).await?;
-        let _ = bob_core::core::config::set_default_provider_if_unset(&provider_id);
+        let cred = bob::core::auth::Credential::api_key(key, base_url);
+        bob::core::auth::AuthStore::set_credential(&provider_id, cred).await?;
+        let _ = bob::core::config::set_default_provider_if_unset(&provider_id);
         Ok(self.provider_auth_status())
     }
 
@@ -2638,15 +2636,15 @@ impl DesktopState {
         ) {
             anyhow::bail!("Unknown provider \"{provider_id}\".");
         }
-        bob_core::auth::AuthStore::remove_credential(&provider_id).await?;
+        bob::core::auth::AuthStore::remove_credential(&provider_id).await?;
         let status = self.provider_auth_status();
         // If we logged out of the currently configured default provider, switch default to another connected provider.
-        let configured = bob_core::core::config::load_config(&self.default_workspace)
+        let configured = bob::core::config::load_config(&self.default_workspace)
             .ok()
             .map(|c| c.provider);
         if configured.as_deref() == Some(provider_id.as_str()) {
             if let Some(next) = status.providers.iter().find(|p| p.connected) {
-                let _ = bob_core::core::config::set_default_model(&next.id, "");
+                let _ = bob::core::config::set_default_model(&next.id, "");
                 return Ok(self.provider_auth_status());
             }
         }
@@ -2661,7 +2659,7 @@ impl DesktopState {
         ) {
             anyhow::bail!("Unknown provider \"{provider_id}\".");
         }
-        bob_core::core::config::set_default_model(&provider_id, "")?;
+        bob::core::config::set_default_model(&provider_id, "")?;
         Ok(self.provider_auth_status())
     }
 }
@@ -2674,7 +2672,7 @@ fn emit_provider_auth_result(
 ) {
     let payload = match result {
         Ok(()) => {
-            let _ = bob_core::core::config::set_default_provider_if_unset(provider);
+            let _ = bob::core::config::set_default_provider_if_unset(provider);
             let status = build_provider_auth_status(workspace);
             serde_json::json!({
                 "kind": "completed",
@@ -2699,7 +2697,7 @@ fn non_empty_env(name: &str) -> Option<String> {
 }
 
 fn build_provider_auth_status(default_workspace: &Path) -> ProviderAuthStatusDto {
-    let store = bob_core::auth::AuthStore::load();
+    let store = bob::core::auth::AuthStore::load();
     let specs: &[(&str, &str, bool, bool, Option<&str>)] = &[
         ("copilot", "GitHub Copilot", true, false, None),
         (
@@ -2761,7 +2759,7 @@ fn build_provider_auth_status(default_workspace: &Path) -> ProviderAuthStatusDto
 
     let has_any_auth = providers.iter().any(|p| p.connected);
     let default_provider = if has_any_auth {
-        let configured = bob_core::core::config::load_config(default_workspace)
+        let configured = bob::core::config::load_config(default_workspace)
             .ok()
             .map(|c| c.provider);
         if let Some(ref prov) = configured {
@@ -2864,7 +2862,7 @@ fn resolve_workspace_groups(page: &SessionPage) -> HashMap<String, WorkspaceGrou
         if s.workspace.is_empty() || map.contains_key(&s.workspace) {
             continue;
         }
-        let meta = bob_core::core::memory::resolve_workspace_meta(Path::new(&s.workspace));
+        let meta = bob::core::memory::resolve_workspace_meta(Path::new(&s.workspace));
         map.insert(
             s.workspace.clone(),
             WorkspaceGroupDto {
@@ -2883,7 +2881,7 @@ fn external_active_ids_for(db: &Path, page: &SessionPage, owned: &HashSet<String
     page.sessions
         .iter()
         .filter(|s| {
-            !owned.contains(&s.id.0) && bob_kernel::session_in_use(db, &s.id).unwrap_or(false)
+            !owned.contains(&s.id.0) && bob::kernel::session_in_use(db, &s.id).unwrap_or(false)
         })
         .map(|s| s.id.0.clone())
         .collect()
@@ -3314,8 +3312,8 @@ fn fuzzy_file_score(path: &str, query_lower: &str) -> Option<i32> {
 fn resolve_memory_scope(
     scope: &str,
     directory: Option<&str>,
-) -> Result<bob_core::core::memory::MemoryScope> {
-    use bob_core::core::memory::MemoryScope;
+) -> Result<bob::core::memory::MemoryScope> {
+    use bob::core::memory::MemoryScope;
     match scope {
         "global" => Ok(MemoryScope::Global),
         "repo" | "project" => {
@@ -3336,10 +3334,10 @@ fn resolve_memory_scope(
 }
 
 fn build_memory_snapshot(
-    repo: &bob_core::core::memory::SqliteMemoryRepository,
+    repo: &bob::core::memory::SqliteMemoryRepository,
     workspace: Option<&str>,
 ) -> Result<MemorySnapshotDto> {
-    use bob_core::core::memory::{
+    use bob::core::memory::{
         select_prompt_memories, MemoryRepository, MemoryScope, CONTEXT_CHARS, MAX_MEMORY_CHARS,
     };
     let active_repo_scope = workspace

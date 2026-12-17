@@ -3,7 +3,7 @@
 mod bridge;
 mod dto;
 
-use bob_kernel::{
+use bob::kernel::{
     ApprovalOptions, AttachmentData, ContentSearchPage, Diagnosis, MetadataSnapshot,
     PermissionGrant, PermissionMode, Receipt, SessionTrace, Stats, ThreadTurn, View,
 };
@@ -374,7 +374,7 @@ async fn set_model(
     thread_id: String,
     model: String,
     reasoning: Option<String>,
-) -> CmdResult<bob_kernel::SessionSnapshot> {
+) -> CmdResult<bob::kernel::SessionSnapshot> {
     state
         .set_model(session_id, thread_id, model, reasoning)
         .await

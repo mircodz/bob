@@ -33,7 +33,7 @@ cargo install --locked --git https://github.com/mircodz/bob bob
 Or from a local checkout:
 
 ```sh
-cargo install --locked --path src/bob
+cargo install --locked --path .
 ```
 
 ## Usage
