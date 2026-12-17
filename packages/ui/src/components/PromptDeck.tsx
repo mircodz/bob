@@ -27,7 +27,7 @@ interface PromptDeckProps {
   mode: "live" | "read_only" | "connecting";
   decisions: Decision[];
   controls: ControlSnapshot | null;
-  fallbackTodos: TodoItem[];
+  fallbackTodos?: TodoItem[];
   jobs: JobSummary[];
   hideTodos?: boolean;
   onRefresh: () => void;
@@ -244,9 +244,7 @@ export const PromptDeck: React.FC<PromptDeckProps> = ({
   mode,
   decisions,
   controls,
-  fallbackTodos,
   jobs,
-  hideTodos = false,
   onRefresh,
   onError,
   onInspectJob,
@@ -263,11 +261,6 @@ export const PromptDeck: React.FC<PromptDeckProps> = ({
   );
   const questions = controls?.questions ?? [];
   const plans = controls?.plans ?? [];
-  const todos = hideTodos
-    ? []
-    : controls?.todos && controls.todos.length > 0
-      ? controls.todos
-      : fallbackTodos;
 
   const disabled = mode !== "live";
 
@@ -275,8 +268,7 @@ export const PromptDeck: React.FC<PromptDeckProps> = ({
     runningShellJobs.length === 0 &&
     decisions.length === 0 &&
     questions.length === 0 &&
-    plans.length === 0 &&
-    todos.length === 0
+    plans.length === 0
   ) {
     return null;
   }
@@ -295,6 +287,7 @@ export const PromptDeck: React.FC<PromptDeckProps> = ({
                 role={onInspectJob ? "button" : undefined}
                 tabIndex={onInspectJob ? 0 : undefined}
                 onKeyDown={(e) => {
+                  if (e.target !== e.currentTarget) return;
                   if (onInspectJob && (e.key === "Enter" || e.key === " ")) {
                     e.preventDefault();
                     onInspectJob(job);
@@ -350,8 +343,6 @@ export const PromptDeck: React.FC<PromptDeckProps> = ({
           })}
         </div>
       )}
-
-      {todos.length > 0 && <TodoShelf todos={todos} />}
 
       {decisions.map((decision) => (
         <ApprovalCard
@@ -412,12 +403,14 @@ export const PromptDeck: React.FC<PromptDeckProps> = ({
             <input
               type="text"
               className="text-input"
+              disabled={disabled}
               placeholder="Or type a custom answer…"
               value={customAnswers[q.operation] || ""}
               onChange={(e) =>
                 setCustomAnswers((prev) => ({ ...prev, [q.operation]: e.target.value }))
               }
               onKeyDown={(e) => {
+                if (disabled) return;
                 if (e.key === "Enter" && (customAnswers[q.operation] || "").trim()) {
                   transport
                     .answerQuestion(
@@ -478,6 +471,7 @@ export const PromptDeck: React.FC<PromptDeckProps> = ({
             <input
               type="text"
               className="text-input"
+              disabled={disabled}
               placeholder="Optional feedback if requesting changes…"
               value={planFeedback[plan.operation] || ""}
               onChange={(e) =>

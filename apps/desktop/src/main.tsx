@@ -1,7 +1,7 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import { BobTransportProvider } from "@bob/ui";
-import "./styles/fonts.css";
+import "@bob/ui/styles/fonts.css";
 import "@bob/ui/styles/theme.css";
 import { api } from "./api/tauri";
 import { App } from "./App";

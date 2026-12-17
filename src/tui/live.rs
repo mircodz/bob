@@ -70,7 +70,6 @@ impl App {
                 pane.force_refresh = true;
                 pane.before = None;
                 pane.pinned_before = None;
-                pane.newer.clear();
                 pane.viewport = Default::default();
                 pane.expanded.clear();
                 pane.full_inputs.clear();
@@ -96,6 +95,7 @@ impl App {
                 pane.queue_sequence = 0;
                 pane.question = None;
                 pane.plan = None;
+                pane.prompt_backgrounded = false;
                 pane.draft.layout = None;
             }
             self.loading_draft.layout = None;

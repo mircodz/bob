@@ -8,7 +8,6 @@ import type {
   ClipboardImageDto,
   ClipboardReadDto,
   ContentSearchPage,
-  Diagnosis,
   GitStatusDto,
   ImageAttachmentInput,
   LiveSnapshotDto,
@@ -351,9 +350,6 @@ export const api = {
   getStats: (days?: number | null) =>
     invoke<Stats>("get_stats", { days: days ?? null }),
 
-  getDiagnose: (sessionId?: string | null) =>
-    invoke<Diagnosis>("get_diagnose", { sessionId: sessionId ?? null }),
-
   getSessionTrace: (sessionId: string, threadId?: string | null) =>
     invoke<SessionTrace>("get_session_trace", {
       sessionId,
@@ -589,6 +585,31 @@ export const api = {
 
   sendNotification: (title: string, body: string, urgent = false) =>
     invoke<void>("send_notification", { title, body, urgent }),
+
+  ptySpawn: (id: string, workspace: string, cols: number, rows: number) =>
+    invoke<{ id: string; shell: string }>("pty_spawn", { id, workspace, cols, rows }),
+
+  ptyWrite: (id: string, data: string) =>
+    invoke<void>("pty_write", { id, data }),
+
+  ptyResize: (id: string, cols: number, rows: number) =>
+    invoke<void>("pty_resize", { id, cols, rows }),
+
+  ptyKill: (id: string) => invoke<void>("pty_kill", { id }),
+
+  onPtyOutput: (
+    handler: (event: { id: string; data_base64: string }) => void
+  ): Promise<UnlistenFn> =>
+    listen<{ id: string; data_base64: string }>("bob:pty-output", (event) =>
+      handler(event.payload)
+    ),
+
+  onPtyExit: (
+    handler: (event: { id: string; code: number | null }) => void
+  ): Promise<UnlistenFn> =>
+    listen<{ id: string; code: number | null }>("bob:pty-exit", (event) =>
+      handler(event.payload)
+    ),
 
   syncWindowTheme: (theme: "dark" | "light") =>
     invoke<void>("sync_window_theme", { theme }),

@@ -431,7 +431,8 @@ async fn stopped_execution(mode: &str, kind: ShellKind) {
             .await
             .unwrap()
             .unwrap();
-        assert!(outcome.is_error && outcome.interrupted, "{}", outcome.text);
+        assert!(outcome.is_error, "{}", outcome.text);
+        assert_eq!(outcome.interrupted, mode == "cancel", "{}", outcome.text);
         let value: serde_json::Value = serde_json::from_str(&outcome.text).unwrap();
         assert_eq!(
             value["outcome"],

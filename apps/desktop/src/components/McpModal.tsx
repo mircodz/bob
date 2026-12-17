@@ -29,8 +29,6 @@ import {
 interface McpModalProps {
   workspace?: string | null;
   sessionId?: string | null;
-  onClose?: () => void;
-  embedded?: boolean;
 }
 
 interface EnvRow {
@@ -76,8 +74,6 @@ function statusDotClass(state: McpServerViewDto["state"]): string {
 export const McpModal: React.FC<McpModalProps> = ({
   workspace,
   sessionId,
-  onClose,
-  embedded = false,
 }) => {
   const [snapshot, setSnapshot] = useState<McpSnapshotDto | null>(null);
   const [loading, setLoading] = useState(true);
@@ -124,6 +120,26 @@ export const McpModal: React.FC<McpModalProps> = ({
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  // Intercept Escape while editing a config file or server form so it steps
+  // back to the previous sub-view instead of dismissing SettingsModal.
+  useEffect(() => {
+    if (mode.kind === "list") return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (document.querySelector(".select-menu-popover")) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      setError(null);
+      setMode(
+        mode.kind === "config" && mode.returnTo
+          ? mode.returnTo
+          : { kind: "list" }
+      );
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [mode]);
 
   const openAddForm = () => {
     setError(null);
@@ -359,11 +375,8 @@ export const McpModal: React.FC<McpModalProps> = ({
     });
   };
 
-  const content = (
-    <div
-      className={embedded ? "settings-panel-stack mcp-embedded" : "modal-card mcp-modal"}
-      onClick={embedded ? undefined : (e) => e.stopPropagation()}
-    >
+  return (
+    <div className="settings-panel-stack mcp-embedded">
         {/* Header */}
         <div className="mcp-modal-head">
           <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
@@ -430,16 +443,6 @@ export const McpModal: React.FC<McpModalProps> = ({
                   Add Server
                 </button>
               </>
-            )}
-            {!embedded && onClose && (
-              <button
-                type="button"
-                className="btn-ghost"
-                style={{ width: 26, height: 26, padding: 0 }}
-                onClick={onClose}
-              >
-                <X size={15} />
-              </button>
             )}
           </div>
         </div>
@@ -1069,12 +1072,5 @@ export const McpModal: React.FC<McpModalProps> = ({
           </div>
         )}
       </div>
-  );
-
-  if (embedded) return content;
-  return (
-    <div className="modal-backdrop" onClick={onClose}>
-      {content}
-    </div>
   );
 };

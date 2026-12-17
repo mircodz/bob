@@ -53,15 +53,19 @@ pub(super) enum Range {
     AllTime,
     Days7,
     Days30,
+    Days90,
 }
 
 impl Range {
+    pub const ALL: [Self; 4] = [Self::Days7, Self::Days30, Self::Days90, Self::AllTime];
+
     pub fn parse(arg: &str) -> Result<Self> {
         match arg.trim() {
             "" | "all" => Ok(Self::AllTime),
             "7d" | "7" => Ok(Self::Days7),
             "30d" | "30" => Ok(Self::Days30),
-            _ => bail!("Usage: /stats [7d|30d|all]"),
+            "90d" | "90" => Ok(Self::Days90),
+            _ => bail!("Usage: /stats [7d|30d|90d|all]"),
         }
     }
 
@@ -70,6 +74,7 @@ impl Range {
             Self::AllTime => None,
             Self::Days7 => Some(7),
             Self::Days30 => Some(30),
+            Self::Days90 => Some(90),
         }
     }
 
@@ -78,6 +83,7 @@ impl Range {
             Self::AllTime => 0,
             Self::Days7 => 1,
             Self::Days30 => 2,
+            Self::Days90 => 3,
         }
     }
 
@@ -86,6 +92,16 @@ impl Range {
             Self::AllTime => "All time",
             Self::Days7 => "Last 7 days",
             Self::Days30 => "Last 30 days",
+            Self::Days90 => "Last 90 days",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::AllTime => "All",
+            Self::Days7 => "7d",
+            Self::Days30 => "30d",
+            Self::Days90 => "90d",
         }
     }
 
@@ -93,7 +109,118 @@ impl Range {
         match self {
             Self::AllTime => Self::Days7,
             Self::Days7 => Self::Days30,
-            Self::Days30 => Self::AllTime,
+            Self::Days30 => Self::Days90,
+            Self::Days90 => Self::AllTime,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+enum TrendMetric {
+    #[default]
+    Requests,
+    Tokens,
+}
+
+impl TrendMetric {
+    fn toggle(self) -> Self {
+        match self {
+            Self::Requests => Self::Tokens,
+            Self::Tokens => Self::Requests,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Requests => "requests",
+            Self::Tokens => "tokens",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+enum ModelSort {
+    #[default]
+    Requests,
+    Tokens,
+    Latency,
+    Speed,
+}
+
+impl ModelSort {
+    fn next(self) -> Self {
+        match self {
+            Self::Requests => Self::Tokens,
+            Self::Tokens => Self::Latency,
+            Self::Latency => Self::Speed,
+            Self::Speed => Self::Requests,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Requests => "requests",
+            Self::Tokens => "tokens",
+            Self::Latency => "avg latency",
+            Self::Speed => "speed",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+enum ToolSort {
+    #[default]
+    Calls,
+    AvgTime,
+    TotalTime,
+    Failures,
+}
+
+impl ToolSort {
+    fn next(self) -> Self {
+        match self {
+            Self::Calls => Self::AvgTime,
+            Self::AvgTime => Self::TotalTime,
+            Self::TotalTime => Self::Failures,
+            Self::Failures => Self::Calls,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Calls => "calls",
+            Self::AvgTime => "avg time",
+            Self::TotalTime => "total time",
+            Self::Failures => "failures",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+enum ProjectSort {
+    #[default]
+    Requests,
+    Tokens,
+    Recent,
+    AvgReq,
+}
+
+impl ProjectSort {
+    fn next(self) -> Self {
+        match self {
+            Self::Requests => Self::Tokens,
+            Self::Tokens => Self::Recent,
+            Self::Recent => Self::AvgReq,
+            Self::AvgReq => Self::Requests,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Requests => "requests",
+            Self::Tokens => "tokens",
+            Self::Recent => "recent",
+            Self::AvgReq => "avg req",
         }
     }
 }
@@ -102,9 +229,15 @@ impl Range {
 pub(super) struct StatsView {
     pub tab: Tab,
     pub range: Range,
-    cache: [Option<Stats>; 3],
+    cache: [Option<Stats>; 4],
     pub loading: Option<Range>,
     pub error: Option<String>,
+    overview_scroll: usize,
+    overview_max_scroll: usize,
+    trend_metric: TrendMetric,
+    model_sort: ModelSort,
+    tool_sort: ToolSort,
+    project_sort: ProjectSort,
     models: SelectList,
     tools: SelectList,
     projects: SelectList,
@@ -160,8 +293,12 @@ impl StatsView {
         }
     }
 
-    pub fn cycle_range(&mut self) -> Option<Range> {
-        self.range = self.range.cycle();
+    pub fn set_range(&mut self, range: Range) -> Option<Range> {
+        if self.range == range {
+            return None;
+        }
+        self.range = range;
+        self.overview_scroll = 0;
         self.error = None;
         self.revision += 1;
         if self.cache[self.range.index()].is_none() {
@@ -169,6 +306,43 @@ impl StatsView {
             Some(self.range)
         } else {
             None
+        }
+    }
+
+    pub fn cycle_range(&mut self) -> Option<Range> {
+        self.set_range(self.range.cycle())
+    }
+
+    fn cycle_sort(&mut self) {
+        match self.tab {
+            Tab::Overview => {}
+            Tab::Models => {
+                self.model_sort = self.model_sort.next();
+                self.models.selected = 0;
+                self.models.scroll = 0;
+                self.revision += 1;
+            }
+            Tab::Tools => {
+                self.tool_sort = self.tool_sort.next();
+                self.tools.selected = 0;
+                self.tools.scroll = 0;
+                self.revision += 1;
+            }
+            Tab::Projects => {
+                self.project_sort = self.project_sort.next();
+                self.projects.selected = 0;
+                self.projects.scroll = 0;
+                self.revision += 1;
+            }
+        }
+    }
+
+    fn sort_label(&self) -> &'static str {
+        match self.tab {
+            Tab::Overview => "",
+            Tab::Models => self.model_sort.label(),
+            Tab::Tools => self.tool_sort.label(),
+            Tab::Projects => self.project_sort.label(),
         }
     }
 
@@ -192,38 +366,77 @@ impl StatsView {
                     return StatsOutcome::Reload(range);
                 }
             }
+            KeyCode::Char('m') if !control && self.tab == Tab::Overview => {
+                self.trend_metric = self.trend_metric.toggle();
+                self.revision += 1;
+            }
+            KeyCode::Char('s') if !control && self.tab != Tab::Overview => {
+                self.cycle_sort();
+            }
             KeyCode::Up | KeyCode::Char('k') => {
-                if let Some(list) = self.active_list_mut() {
+                if self.tab == Tab::Overview {
+                    if self.overview_scroll > 0 {
+                        self.overview_scroll -= 1;
+                        self.revision += 1;
+                    }
+                } else if let Some(list) = self.active_list_mut() {
                     list.up();
                     self.revision += 1;
                 }
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                if let Some(list) = self.active_list_mut() {
+                if self.tab == Tab::Overview {
+                    if self.overview_scroll < self.overview_max_scroll {
+                        self.overview_scroll += 1;
+                        self.revision += 1;
+                    }
+                } else if let Some(list) = self.active_list_mut() {
                     list.down(len);
                     self.revision += 1;
                 }
             }
             KeyCode::PageUp => {
-                if let Some(list) = self.active_list_mut() {
+                if self.tab == Tab::Overview {
+                    let next = self.overview_scroll.saturating_sub(6);
+                    if next != self.overview_scroll {
+                        self.overview_scroll = next;
+                        self.revision += 1;
+                    }
+                } else if let Some(list) = self.active_list_mut() {
                     list.page_up(10);
                     self.revision += 1;
                 }
             }
             KeyCode::PageDown => {
-                if let Some(list) = self.active_list_mut() {
+                if self.tab == Tab::Overview {
+                    let next = (self.overview_scroll + 6).min(self.overview_max_scroll);
+                    if next != self.overview_scroll {
+                        self.overview_scroll = next;
+                        self.revision += 1;
+                    }
+                } else if let Some(list) = self.active_list_mut() {
                     list.page_down(10, len);
                     self.revision += 1;
                 }
             }
             KeyCode::Home => {
-                if let Some(list) = self.active_list_mut() {
+                if self.tab == Tab::Overview {
+                    if self.overview_scroll != 0 {
+                        self.overview_scroll = 0;
+                        self.revision += 1;
+                    }
+                } else if let Some(list) = self.active_list_mut() {
                     list.selected = 0;
                     self.revision += 1;
                 }
             }
             KeyCode::End => {
-                if let Some(list) = self.active_list_mut() {
+                if self.tab == Tab::Overview {
+                    if self.overview_scroll != self.overview_max_scroll {
+                        self.overview_scroll = self.overview_max_scroll;
+                        self.revision += 1;
+                    }
+                } else if let Some(list) = self.active_list_mut() {
                     list.selected = len.saturating_sub(1);
                     self.revision += 1;
                 }
@@ -237,7 +450,7 @@ impl StatsView {
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => match action {
                 Some(HitAction::StatsTab(tab)) => self.set_tab(tab),
-                Some(HitAction::StatsRange) => return self.cycle_range(),
+                Some(HitAction::StatsRange(range)) => return self.set_range(range),
                 Some(HitAction::StatsRow(index)) => {
                     if let Some(list) = self.active_list_mut() {
                         list.selected = index;
@@ -247,16 +460,30 @@ impl StatsView {
                 _ => {}
             },
             MouseEventKind::ScrollUp => {
-                if let Some(list) = self.active_list_mut() {
+                if self.tab == Tab::Overview {
+                    let next = self.overview_scroll.saturating_sub(3);
+                    if next != self.overview_scroll {
+                        self.overview_scroll = next;
+                        self.revision += 1;
+                    }
+                } else if let Some(list) = self.active_list_mut() {
                     list.page_up(3);
                     self.revision += 1;
                 }
             }
             MouseEventKind::ScrollDown => {
-                let len = self.active_len();
-                if let Some(list) = self.active_list_mut() {
-                    list.page_down(3, len);
-                    self.revision += 1;
+                if self.tab == Tab::Overview {
+                    let next = (self.overview_scroll + 3).min(self.overview_max_scroll);
+                    if next != self.overview_scroll {
+                        self.overview_scroll = next;
+                        self.revision += 1;
+                    }
+                } else {
+                    let len = self.active_len();
+                    if let Some(list) = self.active_list_mut() {
+                        list.page_down(3, len);
+                        self.revision += 1;
+                    }
                 }
             }
             _ => {}
@@ -311,13 +538,17 @@ pub(super) fn draw(frame: &mut Frame, view: &mut StatsView, area: Rect, hits: &m
         );
     }
     let hints = match view.tab {
-        Tab::Overview => "←/→ tabs   r range   Esc back to the conversation",
-        Tab::Models | Tab::Tools | Tab::Projects => {
-            "←/→ tabs   ↑/↓ scroll   r range   Esc back to the conversation"
-        }
+        Tab::Overview => format!(
+            "←/→ tabs   ↑/↓ scroll   m trend ({})   r range   Esc back",
+            view.trend_metric.label()
+        ),
+        Tab::Models | Tab::Tools | Tab::Projects => format!(
+            "←/→ tabs   ↑/↓ select   s sort ({})   r range   Esc back",
+            view.sort_label()
+        ),
     };
     frame.render_widget(
-        Paragraph::new(fit_text(hints, width)).style(Style::default().fg(Palette::FAINT())),
+        Paragraph::new(fit_text(&hints, width)).style(Style::default().fg(Palette::FAINT())),
         Rect::new(inner.x, footer_hint_y, inner.width, 1),
     );
 
@@ -354,7 +585,7 @@ pub(super) fn draw(frame: &mut Frame, view: &mut StatsView, area: Rect, hits: &m
     };
 
     match view.tab {
-        Tab::Overview => draw_overview(frame, &stats, view.range, body),
+        Tab::Overview => draw_overview(frame, view, &stats, body),
         Tab::Models => draw_models(frame, view, &stats, body, hits),
         Tab::Tools => draw_tools(frame, view, &stats, body, hits),
         Tab::Projects => draw_projects(frame, view, &stats, body, hits),
@@ -390,78 +621,184 @@ fn draw_header(frame: &mut Frame, view: &StatsView, area: Rect, hits: &mut Vec<H
         x = x.saturating_add(w + 1);
     }
 
-    let right_full = format!("{} · r: 7d / 30d / all", view.range.label());
-    let right_short = format!("{} · r", view.range.label());
     let used = (x - area.x) as usize;
     let total = area.width as usize;
-    let right = if used + 2 + right_full.width() <= total {
-        Some(right_full)
-    } else if used + 2 + right_short.width() <= total {
-        Some(right_short)
-    } else {
-        None
-    };
-    if let Some(right) = right {
-        let rw = right.width();
-        let pad = total.saturating_sub(used + rw);
+
+    // Clickable 4-pill range selector (`7d  30d  90d  All`) when space permits,
+    // falling back to a single clickable pill on compact terminals.
+    let pills: Vec<(Range, String)> = Range::ALL
+        .into_iter()
+        .map(|r| {
+            let label = if view.range == r {
+                format!("[{}]", r.short_label())
+            } else {
+                format!(" {} ", r.short_label())
+            };
+            (r, label)
+        })
+        .collect();
+    let pills_width: usize = pills.iter().map(|(_, s)| s.width()).sum::<usize>() + pills.len() - 1;
+
+    if used + 2 + pills_width <= total {
+        let pad = total - used - pills_width;
         spans.push(Span::raw(" ".repeat(pad)));
-        let rx = area.right().saturating_sub(rw as u16);
-        hits.push(Hit {
-            area: Rect::new(rx, area.y, rw as u16, 1),
-            action: HitAction::StatsRange,
-        });
-        let (head, tail) = right.split_once(" · ").unwrap_or((&right, ""));
-        spans.push(Span::styled(head.to_owned(), bold().fg(Palette::ACCENT())));
-        if !tail.is_empty() {
-            spans.push(Span::styled(
-                format!(" · {tail}"),
-                Style::default().fg(Palette::FAINT()),
-            ));
+        let mut rx = area.right().saturating_sub(pills_width as u16);
+        for (i, (range, label)) in pills.into_iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::raw(" "));
+                rx = rx.saturating_add(1);
+            }
+            let w = label.width() as u16;
+            hits.push(Hit {
+                area: Rect::new(rx, area.y, w, 1),
+                action: HitAction::StatsRange(range),
+            });
+            let style = if view.range == range {
+                bold().fg(Palette::ACCENT()).bg(Palette::SELECTED_BG())
+            } else {
+                Style::default().fg(Palette::DIM())
+            };
+            spans.push(Span::styled(label, style));
+            rx = rx.saturating_add(w);
+        }
+    } else {
+        let compact = format!("[{}]", view.range.short_label());
+        let cw = compact.width();
+        if used + 2 + cw <= total {
+            let pad = total - used - cw;
+            spans.push(Span::raw(" ".repeat(pad)));
+            let rx = area.right().saturating_sub(cw as u16);
+            hits.push(Hit {
+                area: Rect::new(rx, area.y, cw as u16, 1),
+                action: HitAction::StatsRange(view.range.cycle()),
+            });
+            spans.push(Span::styled(compact, bold().fg(Palette::ACCENT())));
         }
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn draw_overview(frame: &mut Frame, stats: &Stats, range: Range, area: Rect) {
+fn draw_overview(frame: &mut Frame, view: &mut StatsView, stats: &Stats, area: Rect) {
+    let range = view.range;
     let width = area.width as usize;
     let dim = Style::default().fg(Palette::DIM());
     let faint = Style::default().fg(Palette::FAINT());
     let accent = Style::default().fg(Palette::ACCENT());
 
+    let total_failed_models: u64 = stats.models.iter().map(|m| m.failed).sum();
+    let total_failed_tools: u64 = stats.tools.iter().map(|t| t.failed).sum();
+    let model_attempts = stats.requests.saturating_add(total_failed_models);
+
     let mut lines: Vec<Line<'static>> = Vec::new();
-    let metrics = [
-        (
-            commas(stats.sessions),
-            plural(stats.sessions, "session", "sessions"),
+
+    // Row 1: Volume & reliability KPI strip (compact labels on narrow terminals so nothing clips)
+    let compact_kpi = width < 104;
+    let sep = if compact_kpi { " · " } else { "   " };
+    let mut kpi1 = vec![
+        Span::raw(" "),
+        Span::styled(commas(stats.sessions), bold()),
+        Span::styled(
+            if compact_kpi {
+                " sess".to_owned()
+            } else {
+                format!(" {}", plural(stats.sessions, "session", "sessions"))
+            },
+            dim,
         ),
-        (
-            commas(stats.prompts),
-            plural(stats.prompts, "prompt", "prompts"),
+        Span::styled(sep, faint),
+        Span::styled(commas(stats.prompts), bold()),
+        Span::styled(
+            format!(" {}", plural(stats.prompts, "prompt", "prompts")),
+            dim,
         ),
-        (
-            commas(stats.requests),
-            plural(stats.requests, "model request", "model requests"),
-        ),
-        (
-            compact_num(stats.tool_calls),
-            plural(stats.tool_calls, "tool call", "tool calls"),
-        ),
-        (
-            commas(stats.agents),
-            plural(stats.agents, "agent", "agents"),
+        Span::styled(sep, faint),
+        Span::styled(commas(stats.requests), bold()),
+        Span::styled(
+            if compact_kpi {
+                " req".to_owned()
+            } else {
+                format!(
+                    " {}",
+                    plural(stats.requests, "model request", "model requests")
+                )
+            },
+            dim,
         ),
     ];
-    let mut summary = vec![Span::raw(" ")];
-    for (idx, (val, label)) in metrics.into_iter().enumerate() {
-        if idx > 0 {
-            summary.push(Span::raw("    "));
-        }
-        summary.push(Span::styled(val, bold()));
-        summary.push(Span::styled(format!(" {label}"), dim));
+    if total_failed_models > 0 && model_attempts > 0 {
+        let pct = total_failed_models as f64 * 100.0 / model_attempts as f64;
+        let label = if compact_kpi {
+            format!(" ({pct:.1}%)")
+        } else {
+            format!(" ({pct:.1}% fail)")
+        };
+        kpi1.push(Span::styled(
+            label,
+            Style::default().fg(fail_rate_color(pct)),
+        ));
     }
-    lines.push(Line::from(summary));
+    kpi1.extend([
+        Span::styled(sep, faint),
+        Span::styled(compact_num(stats.tool_calls), bold()),
+        Span::styled(
+            if compact_kpi {
+                " tools".to_owned()
+            } else {
+                format!(" {}", plural(stats.tool_calls, "tool call", "tool calls"))
+            },
+            dim,
+        ),
+    ]);
+    if total_failed_tools > 0 && stats.tool_calls > 0 {
+        let pct = total_failed_tools as f64 * 100.0 / stats.tool_calls as f64;
+        let label = if compact_kpi {
+            format!(" ({pct:.1}%)")
+        } else {
+            format!(" ({pct:.1}% fail)")
+        };
+        kpi1.push(Span::styled(
+            label,
+            Style::default().fg(fail_rate_color(pct)),
+        ));
+    }
+    kpi1.extend([
+        Span::styled(sep, faint),
+        Span::styled(commas(stats.agents), bold()),
+        Span::styled(format!(" {}", plural(stats.agents, "agent", "agents")), dim),
+    ]);
+    lines.push(Line::from(kpi1));
+
+    // Row 2: Latency & compaction strip (Desktop S1 parity)
+    lines.push(Line::from(vec![
+        Span::styled(" Latency   ", dim),
+        Span::styled("avg req ", faint),
+        Span::styled(format_opt_ms(stats.avg_request_ms), bold()),
+        Span::styled(" · TTFT ", faint),
+        Span::styled(format_opt_ms(stats.avg_first_output_ms), bold()),
+        Span::styled(" · avg tool ", faint),
+        Span::styled(
+            format_opt_ms(stats.avg_tool_ms),
+            Style::default()
+                .fg(if stats.avg_tool_ms.unwrap_or(0) >= 1_500 {
+                    Palette::WARN()
+                } else {
+                    Palette::TEXT()
+                })
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" · ", faint),
+        Span::styled(commas(stats.compactions), bold()),
+        Span::styled(
+            format!(
+                " {}",
+                plural(stats.compactions, "compaction", "compactions")
+            ),
+            dim,
+        ),
+    ]));
     lines.push(Line::default());
 
+    // Activity grid + Quick facts
     let grid = build_activity_grid(stats, range, width);
     let facts = build_quick_facts(stats, range);
     if width >= 82 {
@@ -504,42 +841,79 @@ fn draw_overview(frame: &mut Frame, stats: &Stats, range: Range, area: Rect) {
         }
     }
 
+    // 4-segment Token Mix bar (Cache read / Cache write / Uncached / Output)
     lines.push(Line::default());
     let total_in = total_input(&stats.usage);
+    let total_tokens = total_in.saturating_add(stats.usage.output_tokens);
     let cache_pct = if total_in == 0 {
         0.0
     } else {
         stats.usage.cache_read_input_tokens as f64 * 100.0 / total_in as f64
     };
+    let cache_color = if total_in == 0 {
+        Palette::DIM()
+    } else if cache_pct >= 70.0 {
+        Palette::OK()
+    } else if cache_pct >= 30.0 {
+        Palette::ACCENT()
+    } else {
+        Palette::WARN()
+    };
     lines.push(Line::from(vec![
         Span::styled(" Tokens    ", dim),
+        Span::styled(compact_num(total_tokens), bold()),
+        Span::styled(" total · ", dim),
         Span::styled(compact_num(total_in), bold()),
         Span::styled(" in · ", dim),
         Span::styled(compact_num(stats.usage.output_tokens), bold()),
         Span::styled(" out · ", dim),
-        Span::styled(commas(stats.compactions), bold()),
+        Span::styled(
+            format!("{cache_pct:.1}% from cache"),
+            Style::default().fg(cache_color),
+        ),
+    ]));
+    let bar_w = width.saturating_sub(14).clamp(16, 56);
+    lines.push(build_token_mix_bar(&stats.usage, bar_w));
+    lines.push(Line::from(vec![
+        Span::raw("           "),
+        Span::styled("■", Style::default().fg(Palette::OK())),
         Span::styled(
             format!(
-                " {}",
-                plural(stats.compactions, "compaction", "compactions")
+                " read {}  ",
+                compact_num(stats.usage.cache_read_input_tokens)
             ),
             dim,
         ),
-    ]));
-    let bar_w = width.saturating_sub(32).clamp(10, 50);
-    let filled = if total_in == 0 {
-        0
-    } else {
-        ((cache_pct / 100.0) * bar_w as f64).round() as usize
-    }
-    .min(bar_w);
-    lines.push(Line::from(vec![
-        Span::raw("           "),
-        Span::styled("█".repeat(filled), Style::default().fg(Palette::OK())),
-        Span::styled("░".repeat(bar_w - filled), faint),
-        Span::styled(format!("  {cache_pct:.1}% from cache"), dim),
+        Span::styled("■", Style::default().fg(Palette::ACCENT())),
+        Span::styled(
+            format!(
+                " write {}  ",
+                compact_num(stats.usage.cache_creation_input_tokens)
+            ),
+            dim,
+        ),
+        Span::styled("■", Style::default().fg(Palette::WARN())),
+        Span::styled(
+            format!(" uncached {}  ", compact_num(stats.usage.input_tokens)),
+            dim,
+        ),
+        Span::styled("■", faint),
+        Span::styled(
+            format!(" out {}", compact_num(stats.usage.output_tokens)),
+            dim,
+        ),
     ]));
 
+    // Daily activity trend sparkline from stats.model_activity (toggleable requests/tokens with `m`)
+    if let Some((trend_line, axis_line)) =
+        build_daily_trend(stats, range, view.trend_metric, width.saturating_sub(14))
+    {
+        lines.push(Line::default());
+        lines.push(trend_line);
+        lines.push(axis_line);
+    }
+
+    // Time-of-day sparkline
     lines.push(Line::default());
     let (hour_spans, axis) = build_hours_sparkline(stats, range);
     let mut hour_line = vec![Span::styled(" Hours     ", dim)];
@@ -572,8 +946,20 @@ fn draw_overview(frame: &mut Frame, stats: &Stats, range: Range, area: Rect) {
         }
     }
 
-    lines.truncate(area.height as usize);
-    frame.render_widget(Paragraph::new(lines), area);
+    let visible_h = area.height as usize;
+    view.overview_max_scroll = lines.len().saturating_sub(visible_h);
+    view.overview_scroll = view.overview_scroll.min(view.overview_max_scroll);
+    let start = view.overview_scroll;
+    let end = (start + visible_h).min(lines.len());
+    let mut visible: Vec<Line<'static>> = lines[start..end].to_vec();
+    if end < lines.len() && !visible.is_empty() {
+        let last = visible.len() - 1;
+        visible[last] = Line::styled(
+            format!(" ↓ {} more lines (↑/↓ to scroll)", lines.len() - end),
+            faint,
+        );
+    }
+    frame.render_widget(Paragraph::new(visible), area);
 }
 
 fn draw_models(
@@ -585,6 +971,7 @@ fn draw_models(
 ) {
     let width = area.width as usize;
     let dim = Style::default().fg(Palette::DIM());
+    let faint = Style::default().fg(Palette::FAINT());
     if stats.models.is_empty() {
         frame.render_widget(
             Paragraph::new(" No model requests recorded in this range.").style(dim),
@@ -592,12 +979,39 @@ fn draw_models(
         );
         return;
     }
-    let total_req: u64 = stats.models.iter().map(|m| m.requests).sum();
-    let model_col = width.saturating_sub(54).clamp(16, 40);
-    let header = format!(
-        "   {:<model_col$} {:>9} {:>7} {:>8} {:>7} {:>8} {:>7}",
-        "Model", "Requests", "Share", "Input", "Cached", "Output", "Failed"
-    );
+
+    let mut models = stats.models.clone();
+    sort_models(&mut models, view.model_sort);
+
+    let single_provider = single_provider_prefix(&models);
+    let total_req: u64 = models.iter().map(|m| m.requests).sum();
+
+    let wide = width >= 104;
+    let medium = width >= 78;
+    let fixed_cols = if wide {
+        66usize
+    } else if medium {
+        57
+    } else {
+        41
+    };
+    let model_col = width.saturating_sub(fixed_cols).clamp(14, 38);
+    let header = if wide {
+        format!(
+            "   {:<model_col$} {:>8} {:>7} {:>7} {:>7} {:>7} {:>7} {:>8} {:>6}",
+            "Model", "Requests", "TTFT", "Avg", "P95", "Speed", "Cache", "Tokens", "Fail"
+        )
+    } else if medium {
+        format!(
+            "   {:<model_col$} {:>8} {:>7} {:>7} {:>7} {:>7} {:>8} {:>6}",
+            "Model", "Requests", "TTFT", "Avg", "Speed", "Cache", "Tokens", "Fail"
+        )
+    } else {
+        format!(
+            "   {:<model_col$} {:>7} {:>7} {:>7} {:>8} {:>6}",
+            "Model", "Req", "Avg", "Cache", "Tokens", "Fail"
+        )
+    };
     frame.render_widget(
         Paragraph::new(fit_text(&header, width)).style(
             Style::default()
@@ -607,15 +1021,24 @@ fn draw_models(
         row(area, 0),
     );
 
-    let list_h = area.height.saturating_sub(3) as usize;
-    view.models.clamp(stats.models.len());
-    let window = view.models.window(stats.models.len(), list_h.max(1));
+    let footer_rows: u16 = if area.height >= 6 {
+        3
+    } else if area.height >= 4 {
+        2
+    } else {
+        0
+    };
+    let list_h = area.height.saturating_sub(1 + footer_rows) as usize;
+    view.models.clamp(models.len());
+    let window = view.models.window(models.len(), list_h.max(1));
+    let list_bottom = area.bottom().saturating_sub(footer_rows);
+
     for (row_offset, idx) in window.enumerate() {
         let y = area.y + 1 + row_offset as u16;
-        if y >= area.bottom().saturating_sub(2) {
+        if y >= list_bottom {
             break;
         }
-        let item: &ModelStats = &stats.models[idx];
+        let item: &ModelStats = &models[idx];
         let selected = view.models.selected == idx;
         let row_rect = Rect::new(area.x, y, area.width, 1);
         hits.push(Hit {
@@ -628,12 +1051,40 @@ fn draw_models(
             Palette::BG()
         };
         let total_in = total_input(&item.usage);
-        let cached = pct_col(item.usage.cache_read_input_tokens, total_in);
-        let share = pct_col(item.requests, total_req);
-        let marker = if selected { " › " } else { "   " };
-        let name = fit_text(&safe(&item.model), model_col);
+        let total_tok = total_in.saturating_add(item.usage.output_tokens);
+        let cached = if total_in > 0 {
+            pct_col(item.usage.cache_read_input_tokens, total_in)
+        } else {
+            "—".into()
+        };
+        let attempts = item.requests.saturating_add(item.failed);
+        let fail_pct = if attempts > 0 {
+            item.failed as f64 * 100.0 / attempts as f64
+        } else {
+            0.0
+        };
+        let fail_str = if item.failed == 0 {
+            "0.0%".into()
+        } else {
+            format!("{fail_pct:.1}%")
+        };
+        let fail_color = if item.failed == 0 {
+            Palette::FAINT()
+        } else {
+            fail_rate_color(fail_pct)
+        };
+        let cache_color = if total_in > 0 {
+            Palette::OK()
+        } else {
+            Palette::DIM()
+        };
+        let label = display_model_name(&item.model, single_provider);
+        let name = fit_text(&safe(label), model_col);
         let name_pad = " ".repeat(model_col.saturating_sub(name.width()));
-        let spans = vec![
+        let marker = if selected { " › " } else { "   " };
+        let speed = format_speed(item.output_tokens_per_sec);
+
+        let mut spans = vec![
             Span::styled(
                 marker,
                 Style::default()
@@ -649,42 +1100,116 @@ fn draw_models(
                     text().bg(bg)
                 },
             ),
-            Span::styled(format!(" {:>9}", commas(item.requests)), text().bg(bg)),
-            Span::styled(format!(" {share:>7}"), dim.bg(bg)),
-            Span::styled(format!(" {:>8}", compact_num(total_in)), text().bg(bg)),
-            Span::styled(format!(" {cached:>7}"), dim.bg(bg)),
-            Span::styled(
-                format!(" {:>8}", compact_num(item.usage.output_tokens)),
-                text().bg(bg),
-            ),
-            Span::styled(
-                format!(" {:>7}", commas(item.failed)),
-                Style::default()
-                    .fg(if item.failed > 0 {
-                        Palette::ERROR()
-                    } else {
-                        Palette::DIM()
-                    })
-                    .bg(bg),
-            ),
         ];
+        if wide {
+            spans.extend([
+                Span::styled(format!(" {:>8}", commas(item.requests)), text().bg(bg)),
+                Span::styled(
+                    format!(" {:>7}", format_opt_ms(item.avg_first_output_ms)),
+                    dim.bg(bg),
+                ),
+                Span::styled(
+                    format!(" {:>7}", format_opt_ms(item.avg_duration_ms)),
+                    text().bg(bg),
+                ),
+                Span::styled(
+                    format!(" {:>7}", format_opt_ms(item.p95_duration_ms)),
+                    dim.bg(bg),
+                ),
+                Span::styled(format!(" {speed:>7}"), dim.bg(bg)),
+                Span::styled(
+                    format!(" {cached:>7}"),
+                    Style::default().fg(cache_color).bg(bg),
+                ),
+                Span::styled(format!(" {:>8}", compact_num(total_tok)), text().bg(bg)),
+                Span::styled(
+                    format!(" {fail_str:>6}"),
+                    Style::default().fg(fail_color).bg(bg),
+                ),
+            ]);
+        } else if medium {
+            spans.extend([
+                Span::styled(format!(" {:>8}", commas(item.requests)), text().bg(bg)),
+                Span::styled(
+                    format!(" {:>7}", format_opt_ms(item.avg_first_output_ms)),
+                    dim.bg(bg),
+                ),
+                Span::styled(
+                    format!(" {:>7}", format_opt_ms(item.avg_duration_ms)),
+                    text().bg(bg),
+                ),
+                Span::styled(format!(" {speed:>7}"), dim.bg(bg)),
+                Span::styled(
+                    format!(" {cached:>7}"),
+                    Style::default().fg(cache_color).bg(bg),
+                ),
+                Span::styled(format!(" {:>8}", compact_num(total_tok)), text().bg(bg)),
+                Span::styled(
+                    format!(" {fail_str:>6}"),
+                    Style::default().fg(fail_color).bg(bg),
+                ),
+            ]);
+        } else {
+            spans.extend([
+                Span::styled(format!(" {:>7}", commas(item.requests)), text().bg(bg)),
+                Span::styled(
+                    format!(" {:>7}", format_opt_ms(item.avg_duration_ms)),
+                    text().bg(bg),
+                ),
+                Span::styled(
+                    format!(" {cached:>7}"),
+                    Style::default().fg(cache_color).bg(bg),
+                ),
+                Span::styled(format!(" {:>8}", compact_num(total_tok)), text().bg(bg)),
+                Span::styled(
+                    format!(" {fail_str:>6}"),
+                    Style::default().fg(fail_color).bg(bg),
+                ),
+            ]);
+        }
         frame.render_widget(
             Paragraph::new(Line::from(spans)).style(Style::default().bg(bg)),
             row_rect,
         );
     }
 
-    if area.height >= 3 {
-        let footer_y = area.bottom().saturating_sub(1);
-        let line = Line::from(vec![
-            Span::styled("   Agents    ", dim),
-            Span::styled(commas(stats.agents), bold()),
-            Span::styled(" launched", dim),
-        ]);
-        frame.render_widget(
-            Paragraph::new(line),
-            Rect::new(area.x, footer_y, area.width, 1),
+    if footer_rows >= 2 {
+        let sel = &models[view.models.selected.min(models.len() - 1)];
+        let share = pct_col(sel.requests, total_req);
+        let detail1 = format!(
+            "   {} · {} of requests · TTFT {} · avg {} · p95 {} · {}",
+            safe(&sel.model),
+            share,
+            format_opt_ms(sel.avg_first_output_ms),
+            format_opt_ms(sel.avg_duration_ms),
+            format_opt_ms(sel.p95_duration_ms),
+            format_speed(sel.output_tokens_per_sec),
         );
+        let detail2 = format!(
+            "   Tokens  {} read · {} write · {} uncached · {} out · {} failed · {} agents launched",
+            compact_num(sel.usage.cache_read_input_tokens),
+            compact_num(sel.usage.cache_creation_input_tokens),
+            compact_num(sel.usage.input_tokens),
+            compact_num(sel.usage.output_tokens),
+            commas(sel.failed),
+            commas(stats.agents),
+        );
+        let base_y = area.bottom().saturating_sub(footer_rows);
+        if footer_rows >= 3 {
+            frame.render_widget(
+                Paragraph::new(fit_text(&detail1, width)).style(dim),
+                Rect::new(area.x, base_y + 1, area.width, 1),
+            );
+            frame.render_widget(
+                Paragraph::new(fit_text(&detail2, width)).style(faint),
+                Rect::new(area.x, base_y + 2, area.width, 1),
+            );
+        } else {
+            frame.render_widget(
+                Paragraph::new(fit_text(&detail1, width)).style(dim),
+                Rect::new(area.x, base_y + 1, area.width, 1),
+            );
+        }
     }
 }
 

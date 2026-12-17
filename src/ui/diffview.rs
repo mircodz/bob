@@ -3,7 +3,7 @@ use super::theme::Palette;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
-/// Rows use `"± NNNN| text"` from `format_unified`; bare lines are also accepted.
+/// Rows use `"± NNNN| text"` (with an optional line number before `|`); bare lines are also accepted.
 pub fn render_diff(body: &str, lang: &str) -> Vec<Line<'static>> {
     body.split('\n').map(|raw| render_row(raw, lang)).collect()
 }

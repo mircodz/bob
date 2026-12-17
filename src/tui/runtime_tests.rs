@@ -499,6 +499,23 @@ async fn theme_command_persists_only_in_the_selected_workspace() {
     let config = std::fs::read_to_string(workspace.0.join(".bob.config.toml")).unwrap();
     assert!(config.contains("theme = \"light\""));
     assert!(config.contains("model = \"fixture\""));
+    let err = commands::execute(
+        commands::Request::Theme(Some("not-a-theme".into())),
+        &handle,
+        summary,
+        Some(workspace.0.clone()),
+        None,
+        None,
+    )
+    .await
+    .err()
+    .expect("invalid theme must error before persisting");
+    assert!(format!("{err:#}").contains("Unknown theme 'not-a-theme'"));
+    assert!(
+        std::fs::read_to_string(workspace.0.join(".bob.config.toml"))
+            .unwrap()
+            .contains("theme = \"light\"")
+    );
     handle.shutdown().await.unwrap();
 }
 

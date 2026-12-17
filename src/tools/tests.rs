@@ -547,7 +547,14 @@ async fn shell_timeout_is_uncertain_but_precancelled_shell_does_not_start() {
     let outcome = tokio::time::timeout(Duration::from_secs(40), run(&executor, prepared))
         .await
         .unwrap();
-    assert!(outcome.is_error && outcome.interrupted);
+    assert!(outcome.is_error && !outcome.interrupted);
+    assert_eq!(
+        outcome
+            .presentation
+            .as_ref()
+            .and_then(|presentation| presentation.summary.as_deref()),
+        Some("Shell timed out; inspect state before retrying"),
+    );
     let value: Value = serde_json::from_str(&outcome.text).unwrap();
     assert_eq!(value["outcome"], "timed_out");
     assert!(value["stdout"]["text"]

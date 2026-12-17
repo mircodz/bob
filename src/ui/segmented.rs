@@ -271,13 +271,13 @@ impl ScanState {
         self.previous_blank = page.visit_rows(MAX_WIDTH, |_, _| true);
     }
 
-    /// Accept <=16 KiB, rounding down to a UTF-8 boundary. Output text is no
-    /// larger than accepted input; the map has at most 16385 usize elements.
-    /// The caller must retain this state even when all text was suppressed.
     pub fn at_block_boundary(&self) -> bool {
         self.markdown.at_boundary
     }
 
+    /// Accept <=16 KiB, rounding down to a UTF-8 boundary. Output text is no
+    /// larger than accepted input; the map has at most 16385 usize elements.
+    /// The caller must retain this state even when all text was suppressed.
     pub fn scan(&mut self, text: &str, start: usize) -> Sanitized {
         let mut consumed = text.len().min(MAX_INPUT_BYTES);
         while !text.is_char_boundary(consumed) {

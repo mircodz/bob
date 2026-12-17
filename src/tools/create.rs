@@ -21,18 +21,14 @@ pub(super) fn nearest_parent(path: &Path) -> Result<filesystem::Directory> {
     bail!("creation exceeds 32 missing parent directories")
 }
 
-pub(super) fn prepare(root: &Path, input: &CreateInput, create_parents: bool) -> Result<Action> {
+pub(super) fn prepare(root: &Path, input: &CreateInput) -> Result<Action> {
     ensure!(
         input.content.len() <= READ_LIMIT,
         "new file exceeds the {READ_LIMIT}-byte limit"
     );
     let path = workspace_target(root, &input.path)?;
     ensure!(path != root, "file path names the workspace directory");
-    let parent = if create_parents {
-        nearest_parent(&path)?
-    } else {
-        filesystem::Directory::open(path.parent().context("missing parent directory")?)?
-    };
+    let parent = nearest_parent(&path)?;
     ensure!(
         parent.path().starts_with(root),
         "creation parent escapes prepared root"

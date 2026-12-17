@@ -11,7 +11,8 @@ interface AgentsSidebarProps {
   onSelect: (threadId: string) => void;
   onStop: (threadId: string) => void;
   onResume: (threadId: string) => void;
-  onClose: () => void;
+  onClose?: () => void;
+  embedded?: boolean;
 }
 
 function isTerminal(state: ThreadSummary["state"]): boolean {
@@ -38,6 +39,7 @@ export const AgentsSidebar: React.FC<AgentsSidebarProps> = ({
   onStop,
   onResume,
   onClose,
+  embedded = false,
 }) => {
   const depthMap = useMemo(() => {
     const map = new Map<string, number>();
@@ -115,7 +117,11 @@ export const AgentsSidebar: React.FC<AgentsSidebarProps> = ({
         role="button"
         tabIndex={0}
         onKeyDown={(e) => {
-          if (e.key === "Enter" || e.key === " ") onSelect(t.id);
+          if (e.target !== e.currentTarget) return;
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            onSelect(t.id);
+          }
         }}
         title={`${label} (${t.model})`}
       >
@@ -153,6 +159,40 @@ export const AgentsSidebar: React.FC<AgentsSidebarProps> = ({
     );
   };
 
+  const listBody = (
+    <div className="agents-list">
+      {activeGroup.map((t) => renderRow(t, false))}
+      {doneGroup.length > 0 && (
+        <div className="agent-done-section">
+          <div className="agent-section-label">Completed · {doneGroup.length}</div>
+          {doneGroup.map((t) => renderRow(t, true))}
+        </div>
+      )}
+    </div>
+  );
+
+  if (embedded) {
+    return (
+      <div className="agents-embedded">
+        {(waitingCount > 0 || failedCount > 0) && (
+          <div className="agents-embedded-status">
+            {waitingCount > 0 && (
+              <span className="badge badge-warn mono" style={{ height: 18, fontSize: 10 }}>
+                {waitingCount} waiting
+              </span>
+            )}
+            {failedCount > 0 && (
+              <span className="badge badge-danger mono" style={{ height: 18, fontSize: 10 }}>
+                {failedCount} failed
+              </span>
+            )}
+          </div>
+        )}
+        {listBody}
+      </div>
+    );
+  }
+
   return (
     <aside className="agents-rail">
       <div className="agents-head">
@@ -170,26 +210,20 @@ export const AgentsSidebar: React.FC<AgentsSidebarProps> = ({
             </span>
           )}
         </div>
-        <button
-          type="button"
-          className="btn-ghost"
-          style={{ height: 24, width: 24, padding: 0 }}
-          onClick={onClose}
-          title="Close sidebar (Ctrl+T)"
-        >
-          <X size={13} />
-        </button>
-      </div>
-
-      <div className="agents-list">
-        {activeGroup.map((t) => renderRow(t, false))}
-        {doneGroup.length > 0 && (
-          <div className="agent-done-section">
-            <div className="agent-section-label">Completed · {doneGroup.length}</div>
-            {doneGroup.map((t) => renderRow(t, true))}
-          </div>
+        {onClose && (
+          <button
+            type="button"
+            className="btn-ghost"
+            style={{ height: 24, width: 24, padding: 0 }}
+            onClick={onClose}
+            title="Close sidebar (Ctrl+T)"
+          >
+            <X size={13} />
+          </button>
         )}
       </div>
+
+      {listBody}
     </aside>
   );
 };

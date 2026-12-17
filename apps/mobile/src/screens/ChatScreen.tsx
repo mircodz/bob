@@ -158,6 +158,12 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   const refreshingRef = useRef(false);
   const refreshPendingRef = useRef(false);
   const refreshTimerRef = useRef<number | null>(null);
+  const threadReqIdRef = useRef(0);
+  const loadMoreReqIdRef = useRef(0);
+  const diagReqIdRef = useRef(0);
+  const diagOpenRef = useRef(false);
+  const gitReqIdRef = useRef(0);
+  const gitOpenRef = useRef(false);
 
   const refreshView = useCallback(
     async (threadId?: string) => {
@@ -209,6 +215,12 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         window.clearTimeout(refreshTimerRef.current);
         refreshTimerRef.current = null;
       }
+      threadReqIdRef.current += 1;
+      loadMoreReqIdRef.current += 1;
+      diagReqIdRef.current += 1;
+      diagOpenRef.current = false;
+      gitReqIdRef.current += 1;
+      gitOpenRef.current = false;
     };
   }, []);
 
@@ -327,14 +339,21 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
 
   const handleSelectThread = useCallback(
     async (threadId: string) => {
+      const reqId = ++threadReqIdRef.current;
+      loadMoreReqIdRef.current += 1;
+      selectedThreadRef.current = threadId;
       setSelectedThreadId(threadId);
       setAgentsOpen(false);
       setLoading(true);
+      setLoadingMore(false);
       try {
         const [v, meta] = await Promise.all([
           remoteApi.getView(threadId, null, PAGE_LIMIT, sessionId),
           remoteApi.getMetadata(threadId, sessionId).catch(() => null),
         ]);
+        if (threadReqIdRef.current !== reqId || selectedThreadRef.current !== threadId) {
+          return;
+        }
         setView(v);
         setEntries(v.entries);
         setHasMoreBefore(v.entries.length >= PAGE_LIMIT);
@@ -343,9 +362,13 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
           setSession(meta.session);
         }
       } catch (err) {
-        setError(String(err));
+        if (threadReqIdRef.current === reqId) {
+          setError(String(err));
+        }
       } finally {
-        setLoading(false);
+        if (threadReqIdRef.current === reqId) {
+          setLoading(false);
+        }
       }
     },
     [sessionId]
@@ -355,23 +378,35 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     if (loadingMore || !hasMoreBefore || entries.length === 0 || !selectedThreadId) {
       return;
     }
+    const targetThread = selectedThreadId;
+    const reqId = ++loadMoreReqIdRef.current;
     const oldest = entries[0].sequence;
     setLoadingMore(true);
     try {
       const older = await remoteApi.getView(
-        selectedThreadId,
+        targetThread,
         oldest,
         PAGE_LIMIT,
         sessionId
       );
+      if (
+        loadMoreReqIdRef.current !== reqId ||
+        selectedThreadRef.current !== targetThread
+      ) {
+        return;
+      }
       if (older.entries.length < PAGE_LIMIT) {
         setHasMoreBefore(false);
       }
       setEntries((prev) => mergeEntries(older.entries, prev));
     } catch (err) {
-      setError(String(err));
+      if (loadMoreReqIdRef.current === reqId) {
+        setError(String(err));
+      }
     } finally {
-      setLoadingMore(false);
+      if (loadMoreReqIdRef.current === reqId) {
+        setLoadingMore(false);
+      }
     }
   }, [entries, hasMoreBefore, loadingMore, selectedThreadId, sessionId]);
 
@@ -396,19 +431,20 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     [view?.threads, selectedThreadId]
   );
 
-  // Filter retired live attempts by settled_sequence (prevents stale Working indicators)
+  // Filter retired live attempts by settled_sequence (reverse scan picks newest active attempt)
   const latestEntrySeq =
     entries.length > 0 ? entries[entries.length - 1].sequence : 0;
   const activeAttempt: LiveAttemptDto | null = useMemo(() => {
     if (!liveSnapshot) return null;
-    const match = liveSnapshot.attempts.find((a) => {
-      if (a.thread !== selectedThreadId) return false;
+    for (let i = liveSnapshot.attempts.length - 1; i >= 0; i--) {
+      const a = liveSnapshot.attempts[i];
+      if (a.thread !== selectedThreadId) continue;
       if (a.settled_sequence !== null && a.settled_sequence <= latestEntrySeq) {
-        return false;
+        continue;
       }
-      return true;
-    });
-    return match ?? null;
+      return a;
+    }
+    return null;
   }, [liveSnapshot, selectedThreadId, latestEntrySeq]);
 
   const isBusy =
@@ -482,9 +518,16 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     () =>
       (metadata?.jobs ?? []).filter(
         (j) =>
-          j.kind === "shell" && (j.state === "running" || j.state === "queued")
+          j.kind === "shell" &&
+          j.background &&
+          (j.state === "running" || j.state === "stopping")
       ),
     [metadata?.jobs]
+  );
+
+  const threadDecisions = useMemo(
+    () => (view?.decisions ?? []).filter((d) => d.thread === selectedThreadId),
+    [selectedThreadId, view?.decisions]
   );
 
   const singleProvider = useMemo(() => {
@@ -563,13 +606,23 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     }
   };
 
+  const closeDiagSheet = useCallback(() => {
+    diagReqIdRef.current += 1;
+    diagOpenRef.current = false;
+    setDiagSheet(null);
+  }, []);
+
   const handleOpenDiagnostics = async () => {
+    const reqId = ++diagReqIdRef.current;
+    diagOpenRef.current = true;
     setMenuOpen(false);
     setDiagSheet({ trace: null, loading: true, error: null, expanded: new Set() });
     try {
       const trace = await remoteApi.getSessionTrace(sessionId, selectedThreadId || null);
+      if (diagReqIdRef.current !== reqId || !diagOpenRef.current) return;
       setDiagSheet({ trace, loading: false, error: null, expanded: new Set() });
     } catch (err) {
+      if (diagReqIdRef.current !== reqId || !diagOpenRef.current) return;
       setDiagSheet({ trace: null, loading: false, error: String(err), expanded: new Set() });
     }
   };
@@ -622,20 +675,32 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     }
   };
 
-  const policyValue = session?.policy.yolo
-    ? "yolo"
-    : session?.permissions.mode ?? "normal";
+  const policyValue =
+    session?.permissions.mode === "plan"
+      ? "plan"
+      : session?.policy.yolo
+        ? "yolo"
+        : (session?.permissions.mode ?? "normal");
 
   const handlePolicyChange = async (next: string) => {
     if (!session) return;
     try {
       if (next === "yolo") {
-        await remoteApi.setYolo(true, sessionId);
+        if (session.permissions.mode === "plan") {
+          await remoteApi.setPermissionMode("normal", sessionId);
+        }
+        if (!session.policy.yolo) {
+          await remoteApi.setYolo(true, sessionId);
+        }
+      } else if (next === "plan") {
+        await remoteApi.setPermissionMode("plan", sessionId);
       } else {
         if (session.policy.yolo) {
           await remoteApi.setYolo(false, sessionId);
         }
-        await remoteApi.setPermissionMode(next as PermissionMode, sessionId);
+        if (session.permissions.mode !== next) {
+          await remoteApi.setPermissionMode(next as PermissionMode, sessionId);
+        }
       }
       await refreshView();
     } catch (err) {
@@ -673,8 +738,16 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     }
   };
 
+  const closeGitSheet = useCallback(() => {
+    gitReqIdRef.current += 1;
+    gitOpenRef.current = false;
+    setGitSheet(null);
+  }, []);
+
   const handleOpenGitDiff = async () => {
     if (!session) return;
+    const reqId = ++gitReqIdRef.current;
+    gitOpenRef.current = true;
     setMenuOpen(false);
     setGitSheet({ status: null, diff: "", loading: true });
     try {
@@ -682,8 +755,11 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         remoteApi.getGitStatus(session.workspace),
         remoteApi.getGitDiff(session.workspace),
       ]);
+      if (gitReqIdRef.current !== reqId || !gitOpenRef.current) return;
       setGitSheet({ status, diff, loading: false });
     } catch (err) {
+      if (gitReqIdRef.current !== reqId || !gitOpenRef.current) return;
+      gitOpenRef.current = false;
       setGitSheet(null);
       setError(String(err));
     }
@@ -772,7 +848,9 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
               type="button"
               className="mobile-btn subtle"
               style={{ height: 28, padding: "0 10px", fontSize: 12 }}
-              onClick={() => onReconnect()}
+              onClick={() => {
+                void onReconnect().catch((err) => setError(String(err)));
+              }}
             >
               Reconnect
             </button>
@@ -851,7 +929,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         <PromptDeck
           sessionId={sessionId}
           mode={mode}
-          decisions={view?.decisions ?? []}
+          decisions={threadDecisions}
           controls={metadata?.controls ?? null}
           fallbackTodos={fallbackTodos}
           jobs={[]}
@@ -885,7 +963,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
             {todos.length > 0 && <TodoShelf todos={todos} embedded={true} />}
 
             {queuedMessages.length > 0 && mode === "live" && (
-              <div className="queue-shelf top mobile-queue-shelf">
+              <div className={`queue-shelf ${todos.length > 0 ? "stacked" : "top"} mobile-queue-shelf`}>
                 <div className="queue-shelf-head">
                   <span>Queued ({queuedMessages.length})</span>
                 </div>
@@ -898,7 +976,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                         <div className="queue-shelf-actions">
                           <button
                             type="button"
-                            className="queue-shelf-btn steer"
+                            className="queue-steer-btn"
                             disabled={busyItem}
                             onClick={() => void handleSteerQueued(item.id)}
                           >
@@ -907,7 +985,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                           </button>
                           <button
                             type="button"
-                            className="queue-shelf-btn icon-only"
+                            className="queue-icon-btn"
                             disabled={busyItem}
                             title="Edit"
                             onClick={() => void handleRecallQueued(item.id, item.text, true)}
@@ -916,7 +994,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                           </button>
                           <button
                             type="button"
-                            className="queue-shelf-btn icon-only"
+                            className="queue-icon-btn"
                             disabled={busyItem}
                             title="Remove"
                             onClick={() => void handleRecallQueued(item.id, item.text, false)}
@@ -1118,12 +1196,20 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
               mode={mode}
               onSelect={handleSelectThread}
               onStop={async (tid) => {
-                await remoteApi.stopThread(tid, sessionId);
-                await refreshView();
+                try {
+                  await remoteApi.stopThread(tid, sessionId);
+                  await refreshView();
+                } catch (err) {
+                  setError(String(err));
+                }
               }}
               onResume={async (tid) => {
-                await remoteApi.resumeThread(tid, sessionId);
-                await refreshView();
+                try {
+                  await remoteApi.resumeThread(tid, sessionId);
+                  await refreshView();
+                } catch (err) {
+                  setError(String(err));
+                }
               }}
               onClose={() => setAgentsOpen(false)}
             />
@@ -1172,8 +1258,12 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                     className="mobile-menu-item"
                     onClick={async () => {
                       setMenuOpen(false);
-                      await remoteApi.resumeThread(selectedThreadId, sessionId);
-                      await refreshView();
+                      try {
+                        await remoteApi.resumeThread(selectedThreadId, sessionId);
+                        await refreshView();
+                      } catch (err) {
+                        setError(String(err));
+                      }
                     }}
                   >
                     <Play size={17} />
@@ -1184,8 +1274,12 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                     className="mobile-menu-item"
                     onClick={async () => {
                       setMenuOpen(false);
-                      await remoteApi.compactThread(selectedThreadId, sessionId);
-                      await refreshView();
+                      try {
+                        await remoteApi.compactThread(selectedThreadId, sessionId);
+                        await refreshView();
+                      } catch (err) {
+                        setError(String(err));
+                      }
                     }}
                   >
                     <Shrink size={17} />
@@ -1196,8 +1290,12 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                     className="mobile-menu-item"
                     onClick={async () => {
                       setMenuOpen(false);
-                      await remoteApi.unwindThread(selectedThreadId, sessionId);
-                      await refreshView();
+                      try {
+                        await remoteApi.unwindThread(selectedThreadId, sessionId);
+                        await refreshView();
+                      } catch (err) {
+                        setError(String(err));
+                      }
                     }}
                   >
                     <RotateCcw size={17} />
@@ -1209,9 +1307,14 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                     style={{ color: "var(--red-text)" }}
                     onClick={async () => {
                       setMenuOpen(false);
-                      await remoteApi.clearThread(selectedThreadId, sessionId);
-                      setEntries([]);
-                      await refreshView();
+                      try {
+                        await remoteApi.clearThread(selectedThreadId, sessionId);
+                        setEntries([]);
+                        setHasMoreBefore(false);
+                        await refreshView();
+                      } catch (err) {
+                        setError(String(err));
+                      }
                     }}
                   >
                     <Trash2 size={17} />
@@ -1239,7 +1342,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
       {diagSheet && (
         <div
           className="mobile-sheet-backdrop"
-          onClick={() => setDiagSheet(null)}
+          onClick={closeDiagSheet}
         >
           <div className="mobile-sheet" onClick={(e) => e.stopPropagation()}>
             <div className="mobile-sheet-head">
@@ -1248,7 +1351,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
               <button
                 type="button"
                 className="mobile-icon-btn"
-                onClick={() => setDiagSheet(null)}
+                onClick={closeDiagSheet}
               >
                 <X size={18} />
               </button>
@@ -1443,7 +1546,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
       {gitSheet && (
         <div
           className="mobile-sheet-backdrop"
-          onClick={() => setGitSheet(null)}
+          onClick={closeGitSheet}
         >
           <div className="mobile-sheet" onClick={(e) => e.stopPropagation()}>
             <div className="mobile-sheet-head">
@@ -1454,7 +1557,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
               <button
                 type="button"
                 className="mobile-icon-btn"
-                onClick={() => setGitSheet(null)}
+                onClick={closeGitSheet}
               >
                 <X size={18} />
               </button>

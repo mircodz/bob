@@ -19,6 +19,7 @@ import {
   X,
 } from "lucide-react";
 import { highlightCodeLines, languageForPath } from "@bob/ui";
+import { formatBytes } from "@bob/ui/utils/format";
 import { api } from "../api/tauri";
 import type {
   GitFileDto,
@@ -29,8 +30,6 @@ import type {
 
 export type WorkspaceDrawerTab = "changes" | "files";
 
-const GIT_DRAWER_DEFAULT_WIDTH = 860;
-const GIT_DRAWER_MIN_WIDTH = 480;
 const GIT_FILES_DEFAULT_WIDTH = 250;
 const GIT_FILES_MIN_WIDTH = 170;
 const GIT_FILES_MAX_WIDTH = 480;
@@ -56,12 +55,6 @@ function readInitialTreeMode(): boolean {
     // ignore
   }
   return true;
-}
-
-function formatByteSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 interface DirNode {
@@ -136,13 +129,13 @@ function buildCompactTree(files: GitFileDto[]): {
 }
 
 interface GitChangesDrawerProps {
+  mode: WorkspaceDrawerTab;
   workspace: string;
   status: GitStatusDto | null;
-  initialTab?: WorkspaceDrawerTab;
   initialPath?: string | null;
+  onOpenSiblingTab?: (tab: WorkspaceDrawerTab, path: string) => void;
   onRefreshStatus: () => Promise<void> | void;
   onInsertMention?: (path: string) => void;
-  onClose: () => void;
 }
 
 function statusLetter(file: GitFileDto): { code: string; cls: string } {
@@ -163,16 +156,17 @@ function statusLetter(file: GitFileDto): { code: string; cls: string } {
 }
 
 export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
+  mode,
   workspace,
   status,
-  initialTab = "changes",
   initialPath,
+  onOpenSiblingTab,
   onRefreshStatus,
   onInsertMention,
-  onClose,
 }) => {
-  const [activeTab, setActiveTab] = useState<WorkspaceDrawerTab>(initialTab);
-  const [selectedPath, setSelectedPath] = useState<string | null>(initialPath ?? null);
+  const [selectedPath, setSelectedPath] = useState<string | null>(
+    mode === "changes" ? (initialPath ?? null) : null
+  );
   const [diffText, setDiffText] = useState<string>("");
   const [loadingDiff, setLoadingDiff] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -189,21 +183,22 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
   const [filterResults, setFilterResults] = useState<string[]>([]);
   const [loadingFilter, setLoadingFilter] = useState(false);
   const [selectedFilePath, setSelectedFilePath] = useState<string | null>(
-    initialTab === "files" && initialPath ? initialPath : null
+    mode === "files" && initialPath ? initialPath : null
   );
   const [fileData, setFileData] = useState<WorkspaceFileDto | null>(null);
   const [loadingFile, setLoadingFile] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
-  const fileReqIdRef = useRef(0);
 
-  const [drawerWidth, setDrawerWidth] = useState<number>(() =>
-    readStoredNumber(
-      "bob-git-drawer-width",
-      GIT_DRAWER_DEFAULT_WIDTH,
-      GIT_DRAWER_MIN_WIDTH,
-      Math.max(GIT_DRAWER_DEFAULT_WIDTH, window.innerWidth - 32)
-    )
-  );
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const workspaceGenRef = useRef(0);
+  const fileReqIdRef = useRef(0);
+  const diffReqIdRef = useRef(0);
+  const dirReqIdsRef = useRef<Map<string, number>>(new Map());
+  const userPickedAllRef = useRef(initialPath === null);
+  const hasAutoSelectedRef = useRef(initialPath !== undefined);
+  const copyTimerRef = useRef<number | null>(null);
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+
   const [filesWidth, setFilesWidth] = useState<number>(() =>
     readStoredNumber(
       "bob-git-files-width",
@@ -212,7 +207,39 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
       GIT_FILES_MAX_WIDTH
     )
   );
-  const [resizing, setResizing] = useState<"drawer" | "files" | null>(null);
+  const [resizing, setResizing] = useState(false);
+
+  const clampFilesWidth = useCallback((desired: number) => {
+    const containerW = bodyRef.current?.clientWidth ?? 0;
+    const maxAllowed =
+      containerW > 0
+        ? Math.max(GIT_FILES_MIN_WIDTH, Math.min(GIT_FILES_MAX_WIDTH, containerW - 140))
+        : GIT_FILES_MAX_WIDTH;
+    return Math.max(GIT_FILES_MIN_WIDTH, Math.min(maxAllowed, Math.round(desired)));
+  }, []);
+
+  useEffect(() => {
+    const el = bodyRef.current;
+    if (!el) return;
+    const sync = () => {
+      if (el.clientWidth > 0) {
+        setFilesWidth((w) => clampFilesWidth(w));
+      }
+    };
+    sync();
+    const observer = new ResizeObserver(sync);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [clampFilesWidth]);
+
+  useEffect(() => {
+    return () => {
+      resizeCleanupRef.current?.();
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const files = useMemo(() => status?.files ?? [], [status?.files]);
   const tree = useMemo(() => buildCompactTree(files), [files]);
@@ -238,8 +265,20 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
     return set;
   }, [files]);
 
-  // Reset file explorer caches when workspace changes
+  // Reset changes & file explorer state when workspace changes
   useEffect(() => {
+    workspaceGenRef.current += 1;
+    fileReqIdRef.current += 1;
+    diffReqIdRef.current += 1;
+    dirReqIdsRef.current.clear();
+    userPickedAllRef.current = false;
+    hasAutoSelectedRef.current = false;
+
+    setSelectedPath(null);
+    setDiffText("");
+    setLoadingDiff(false);
+    setCollapsedDirs(new Set());
+
     setDirCache({});
     setExpandedDirs(new Set());
     setLoadingDirs(new Set());
@@ -248,22 +287,27 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
     setFilterResults([]);
     setSelectedFilePath(null);
     setFileData(null);
+    setLoadingFile(false);
     setFileError(null);
   }, [workspace]);
 
-  // Sync incoming initialTab / initialPath when re-triggered
+  // Sync incoming initialPath when re-triggered
   useEffect(() => {
-    setActiveTab(initialTab);
-    if (initialTab === "files" && initialPath) {
+    if (mode === "files" && initialPath) {
       setSelectedFilePath(initialPath);
-    } else if (initialTab === "changes" && initialPath !== undefined) {
+    } else if (mode === "changes" && initialPath !== undefined) {
+      userPickedAllRef.current = initialPath === null;
+      hasAutoSelectedRef.current = true;
       setSelectedPath(initialPath);
     }
-  }, [initialPath, initialTab]);
+  }, [initialPath, mode]);
 
   const fetchDir = useCallback(
     async (relPath: string, autoExpandSingleChild = false, depth = 0) => {
       if (!workspace) return;
+      const wsGen = workspaceGenRef.current;
+      const reqId = (dirReqIdsRef.current.get(relPath) ?? 0) + 1;
+      dirReqIdsRef.current.set(relPath, reqId);
       setLoadingDirs((prev) => {
         const next = new Set(prev);
         next.add(relPath);
@@ -271,6 +315,12 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
       });
       try {
         const entries = await api.listWorkspaceDir(workspace, relPath || null);
+        if (
+          workspaceGenRef.current !== wsGen ||
+          dirReqIdsRef.current.get(relPath) !== reqId
+        ) {
+          return;
+        }
         setDirCache((prev) => ({ ...prev, [relPath]: entries }));
         if (relPath === "") setDirError(null);
         // Auto-expand single-subdirectory chains (e.g. apps/desktop/src-tauri/src)
@@ -290,29 +340,40 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
           void fetchDir(only.path, true, depth + 1);
         }
       } catch (e) {
+        if (
+          workspaceGenRef.current !== wsGen ||
+          dirReqIdsRef.current.get(relPath) !== reqId
+        ) {
+          return;
+        }
         if (relPath === "") setDirError(String(e));
       } finally {
-        setLoadingDirs((prev) => {
-          const next = new Set(prev);
-          next.delete(relPath);
-          return next;
-        });
+        if (
+          workspaceGenRef.current === wsGen &&
+          dirReqIdsRef.current.get(relPath) === reqId
+        ) {
+          setLoadingDirs((prev) => {
+            const next = new Set(prev);
+            next.delete(relPath);
+            return next;
+          });
+        }
       }
     },
     [workspace]
   );
 
-  // Load workspace root directory whenever Files tab is opened
+  // Load workspace root directory whenever Files pane is active
   useEffect(() => {
-    if (activeTab !== "files" || !workspace) return;
+    if (mode !== "files" || !workspace) return;
     if (dirCache[""] === undefined && !loadingDirs.has("")) {
       void fetchDir("", false);
     }
-  }, [activeTab, dirCache, fetchDir, loadingDirs, workspace]);
+  }, [dirCache, fetchDir, loadingDirs, mode, workspace]);
 
-  // Debounced repo-wide fuzzy filter for Files tab
+  // Debounced repo-wide fuzzy filter for Files pane
   useEffect(() => {
-    if (activeTab !== "files" || !workspace) return;
+    if (mode !== "files" || !workspace) return;
     const q = fileFilter.trim();
     if (!q) {
       setFilterResults([]);
@@ -338,27 +399,28 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [activeTab, fileFilter, workspace]);
+  }, [fileFilter, mode, workspace]);
 
-  // Load selected file content in Files tab
+  // Load selected file content in Files pane
   const loadFile = useCallback(
     async (relPath: string) => {
       if (!workspace) return;
       const reqId = ++fileReqIdRef.current;
+      const wsGen = workspaceGenRef.current;
       setLoadingFile(true);
       setFileError(null);
       try {
         const res = await api.readWorkspaceFile(workspace, relPath);
-        if (fileReqIdRef.current === reqId) {
+        if (fileReqIdRef.current === reqId && workspaceGenRef.current === wsGen) {
           setFileData(res);
         }
       } catch (e) {
-        if (fileReqIdRef.current === reqId) {
+        if (fileReqIdRef.current === reqId && workspaceGenRef.current === wsGen) {
           setFileData(null);
           setFileError(String(e));
         }
       } finally {
-        if (fileReqIdRef.current === reqId) {
+        if (fileReqIdRef.current === reqId && workspaceGenRef.current === wsGen) {
           setLoadingFile(false);
         }
       }
@@ -367,9 +429,9 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
   );
 
   useEffect(() => {
-    if (activeTab !== "files" || !selectedFilePath) return;
+    if (mode !== "files" || !selectedFilePath) return;
     void loadFile(selectedFilePath);
-  }, [activeTab, loadFile, selectedFilePath]);
+  }, [loadFile, mode, selectedFilePath]);
 
   const toggleExplorerDir = (entryPath: string, targetPath: string) => {
     const isExpanded = expandedDirs.has(targetPath);
@@ -442,103 +504,93 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
     });
   };
 
-  const startDrawerResize = (e: React.MouseEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-    const startX = e.clientX;
-    const startWidth = drawerWidth;
-    const maxW = Math.max(GIT_DRAWER_MIN_WIDTH, window.innerWidth - 28);
-    let latest = startWidth;
-    setResizing("drawer");
-    const onMove = (ev: MouseEvent) => {
-      latest = Math.max(
-        GIT_DRAWER_MIN_WIDTH,
-        Math.min(maxW, Math.round(startWidth + (startX - ev.clientX)))
-      );
-      setDrawerWidth(latest);
-    };
-    const onUp = () => {
-      setResizing(null);
-      try {
-        localStorage.setItem("bob-git-drawer-width", String(latest));
-      } catch {
-        // ignore
-      }
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
-    };
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
-  };
-
   const startFilesResize = (e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
+    resizeCleanupRef.current?.();
     const startX = e.clientX;
     const startWidth = filesWidth;
     let latest = startWidth;
-    setResizing("files");
+    const prevUserSelect = document.body.style.userSelect;
+    document.body.style.userSelect = "none";
+    setResizing(true);
+
     const onMove = (ev: MouseEvent) => {
-      latest = Math.max(
-        GIT_FILES_MIN_WIDTH,
-        Math.min(GIT_FILES_MAX_WIDTH, Math.round(startWidth + (ev.clientX - startX)))
-      );
+      latest = clampFilesWidth(startWidth + (ev.clientX - startX));
       setFilesWidth(latest);
     };
+    const cleanup = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      document.body.style.userSelect = prevUserSelect;
+      resizeCleanupRef.current = null;
+    };
     const onUp = () => {
-      setResizing(null);
+      cleanup();
+      setResizing(false);
       try {
         localStorage.setItem("bob-git-files-width", String(latest));
       } catch {
         // ignore
       }
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
     };
+    resizeCleanupRef.current = cleanup;
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
   };
 
-  // Default to the first dirty file if current selection disappeared (Changes tab).
+  // Default to the first dirty file initially or if the selected file disappeared,
+  // while never snapping back if the user explicitly chose "All changes".
   useEffect(() => {
+    if (mode !== "changes") return;
     if (selectedPath !== null && !files.some((f) => f.path === selectedPath)) {
       setSelectedPath(files[0]?.path ?? null);
     } else if (
+      !hasAutoSelectedRef.current &&
+      !userPickedAllRef.current &&
       initialPath === undefined &&
       selectedPath === null &&
-      files.length > 0 &&
-      diffText === ""
+      files.length > 0
     ) {
+      hasAutoSelectedRef.current = true;
       setSelectedPath(files[0].path);
     }
-  }, [diffText, files, initialPath, selectedPath]);
+  }, [files, initialPath, mode, selectedPath]);
 
   const loadDiff = useCallback(
     async (path: string | null) => {
       if (!workspace) return;
+      const reqId = ++diffReqIdRef.current;
+      const wsGen = workspaceGenRef.current;
       setLoadingDiff(true);
       try {
         const text = await api.getGitDiff(workspace, path);
-        setDiffText(text);
+        if (diffReqIdRef.current === reqId && workspaceGenRef.current === wsGen) {
+          setDiffText(text);
+        }
       } catch (e) {
-        setDiffText(`Unable to load diff: ${String(e)}`);
+        if (diffReqIdRef.current === reqId && workspaceGenRef.current === wsGen) {
+          setDiffText(`Unable to load diff: ${String(e)}`);
+        }
       } finally {
-        setLoadingDiff(false);
+        if (diffReqIdRef.current === reqId && workspaceGenRef.current === wsGen) {
+          setLoadingDiff(false);
+        }
       }
     },
     [workspace]
   );
 
   useEffect(() => {
-    if (activeTab !== "changes") return;
+    if (mode !== "changes") return;
     void loadDiff(selectedPath);
-  }, [activeTab, loadDiff, selectedPath, status?.dirty]);
+  }, [loadDiff, mode, selectedPath, status?.dirty]);
 
   const handleRefresh = async () => {
     setRefreshing(true);
     try {
       await onRefreshStatus();
-      if (activeTab === "changes") {
+      if (mode === "changes") {
         await loadDiff(selectedPath);
       } else {
         const dirsToReload = ["", ...Array.from(expandedDirs)];
@@ -556,20 +608,30 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
     try {
       await navigator.clipboard.writeText(path);
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1200);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 1200);
     } catch {
       // ignore clipboard failures
     }
   };
 
+  const selectFileDiff = (path: string | null) => {
+    userPickedAllRef.current = path === null;
+    hasAutoSelectedRef.current = true;
+    setSelectedPath(path);
+  };
+
   const openFileFromChanges = (path: string) => {
-    setSelectedFilePath(path);
-    setActiveTab("files");
+    onOpenSiblingTab?.("files", path);
   };
 
   const openDiffFromFiles = (path: string) => {
-    setSelectedPath(path);
-    setActiveTab("changes");
+    onOpenSiblingTab?.("changes", path);
   };
 
   const diffLines = diffText ? diffText.split("\n") : [];
@@ -628,7 +690,7 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
                   type="button"
                   className={`git-file-row compact ${selectedPath === file.path ? "selected" : ""}`}
                   style={{ paddingLeft: 18 + (depth + 1) * 12 }}
-                  onClick={() => setSelectedPath(file.path)}
+                  onClick={() => selectFileDiff(file.path)}
                   title={file.path}
                 >
                   <span className={`git-status-badge ${badge.cls} mono`}>{badge.code}</span>
@@ -738,447 +800,390 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
   };
 
   return (
-    <div className={`drawer-backdrop ${resizing ? "resizing" : ""}`} onClick={onClose}>
-      <aside
-        className="git-drawer"
-        style={{ width: `min(${drawerWidth}px, 95vw)` }}
-        onClick={(e) => e.stopPropagation()}
+    <div className={`wb-git-embedded ${resizing ? "resizing" : ""}`}>
+      <div className="git-drawer-head embedded">
+        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+          {status?.branch && (
+            <span className="badge badge-neutral mono">
+              <GitBranch size={10} />
+              {status.branch}
+            </span>
+          )}
+          {status && (status.ahead > 0 || status.behind > 0) && (
+            <span className="mono" style={{ fontSize: 11, color: "var(--text-3)" }}>
+              {status.ahead > 0 ? `↑${status.ahead}` : ""}
+              {status.ahead > 0 && status.behind > 0 ? " " : ""}
+              {status.behind > 0 ? `↓${status.behind}` : ""}
+            </span>
+          )}
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          {mode === "changes" && (
+            <button
+              type="button"
+              className="btn-ghost"
+              style={{ height: 24, padding: "0 7px", fontSize: 11.5 }}
+              onClick={toggleTreeView}
+              title={treeView ? "Switch to flat file list" : "Group files by directory tree"}
+            >
+              {treeView ? <FolderTree size={12} /> : <List size={12} />}
+              {treeView ? "Tree" : "Flat"}
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn-ghost"
+            style={{ height: 24, padding: "0 7px", fontSize: 11.5 }}
+            onClick={handleRefresh}
+            title={mode === "changes" ? "Refresh git status & diff" : "Refresh workspace files"}
+          >
+            <RefreshCw size={12} className={refreshing ? "spin" : ""} />
+            Refresh
+          </button>
+        </div>
+      </div>
+
+      <div
+        ref={bodyRef}
+        className="git-drawer-body"
+        style={{ gridTemplateColumns: `${filesWidth}px 6px minmax(0, 1fr)` }}
       >
+        {mode === "changes" ? (
+          <div className="git-file-list">
+            <button
+              type="button"
+              className={`git-file-row ${selectedPath === null ? "selected" : ""}`}
+              onClick={() => selectFileDiff(null)}
+            >
+              <FileDiff size={12} color="var(--text-3)" style={{ flexShrink: 0 }} />
+              <span className="git-file-name">All changes</span>
+              <span className="git-file-count mono">{status?.dirty ?? 0}</span>
+            </button>
+
+            {files.length === 0 ? (
+              <div className="git-empty-list">Working tree is clean</div>
+            ) : treeView ? (
+              <>
+                {tree.dirs.map((dir) => renderTreeNode(dir, 0))}
+                {tree.rootFiles.map((file) => {
+                  const badge = statusLetter(file);
+                  return (
+                    <button
+                      key={file.path}
+                      type="button"
+                      className={`git-file-row compact ${selectedPath === file.path ? "selected" : ""}`}
+                      onClick={() => selectFileDiff(file.path)}
+                      title={file.path}
+                    >
+                      <span className={`git-status-badge ${badge.cls} mono`}>{badge.code}</span>
+                      <span className="git-file-name mono">{file.path}</span>
+                    </button>
+                  );
+                })}
+              </>
+            ) : (
+              files.map((file) => {
+                const badge = statusLetter(file);
+                const slash = file.path.lastIndexOf("/");
+                const name = slash >= 0 ? file.path.slice(slash + 1) : file.path;
+                const dir = slash >= 0 ? file.path.slice(0, slash) : "";
+                return (
+                  <button
+                    key={file.path}
+                    type="button"
+                    className={`git-file-row ${selectedPath === file.path ? "selected" : ""}`}
+                    onClick={() => selectFileDiff(file.path)}
+                    title={file.path}
+                  >
+                    <span className={`git-status-badge ${badge.cls} mono`}>{badge.code}</span>
+                    <div className="git-file-meta">
+                      <span className="git-file-name mono">{name}</span>
+                      {dir && <span className="git-file-dir mono">{dir}</span>}
+                    </div>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        ) : (
+          <div className="git-file-list">
+            <div className="fs-filter-wrap">
+              <Search size={12} className="fs-filter-icon" />
+              <input
+                type="text"
+                className="fs-filter-input"
+                placeholder="Filter files…"
+                value={fileFilter}
+                onChange={(e) => setFileFilter(e.target.value)}
+              />
+              {fileFilter && (
+                <button
+                  type="button"
+                  className="fs-filter-clear"
+                  onClick={() => setFileFilter("")}
+                  title="Clear filter"
+                >
+                  <X size={11} />
+                </button>
+              )}
+            </div>
+
+            {fileFilter.trim() ? (
+              loadingFilter ? (
+                <div className="git-empty-list">
+                  <Loader2 size={12} className="spin" /> Searching…
+                </div>
+              ) : filterResults.length === 0 ? (
+                <div className="git-empty-list">No matching files</div>
+              ) : (
+                filterResults.map((path) => {
+                  const slash = path.lastIndexOf("/");
+                  const name = slash >= 0 ? path.slice(slash + 1) : path;
+                  const dir = slash >= 0 ? path.slice(0, slash) : "";
+                  const gitFile = gitFileByPath.get(path);
+                  const badge = gitFile ? statusLetter(gitFile) : null;
+                  return (
+                    <button
+                      key={path}
+                      type="button"
+                      className={`git-file-row ${selectedFilePath === path ? "selected" : ""}`}
+                      onClick={() => setSelectedFilePath(path)}
+                      title={path}
+                    >
+                      <FileCode2 size={13} className="fs-file-icon" />
+                      <div className="git-file-meta">
+                        <span className="git-file-name mono">{name}</span>
+                        {dir && <span className="git-file-dir mono">{dir}</span>}
+                      </div>
+                      {badge && (
+                        <span className={`git-status-badge ${badge.cls} mono`}>{badge.code}</span>
+                      )}
+                    </button>
+                  );
+                })
+              )
+            ) : dirError ? (
+              <div className="git-empty-list">{dirError}</div>
+            ) : loadingDirs.has("") && !dirCache[""] ? (
+              <div className="git-empty-list">
+                <Loader2 size={12} className="spin" /> Loading files…
+              </div>
+            ) : (dirCache[""]?.length ?? 0) === 0 ? (
+              <div className="git-empty-list">Directory is empty</div>
+            ) : (
+              renderExplorerEntries(dirCache[""] ?? [], 0)
+            )}
+          </div>
+        )}
+
         <div
-          className={`git-drawer-resize-handle ${resizing === "drawer" ? "dragging" : ""}`}
+          className={`git-files-resize-handle ${resizing ? "dragging" : ""}`}
           role="separator"
           aria-orientation="vertical"
-          aria-label="Resize workspace drawer"
-          title="Drag to resize drawer · double-click to reset"
-          onMouseDown={startDrawerResize}
+          aria-label="Resize file list"
+          title="Drag to resize file list · double-click to reset"
+          onMouseDown={startFilesResize}
           onDoubleClick={() => {
-            setDrawerWidth(GIT_DRAWER_DEFAULT_WIDTH);
+            const reset = clampFilesWidth(GIT_FILES_DEFAULT_WIDTH);
+            setFilesWidth(reset);
             try {
-              localStorage.setItem("bob-git-drawer-width", String(GIT_DRAWER_DEFAULT_WIDTH));
+              localStorage.setItem("bob-git-files-width", String(reset));
             } catch {
               // ignore
             }
           }}
         />
-        <div className="git-drawer-head">
-          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-            <div className="ws-drawer-tabs" role="tablist" aria-label="Workspace view">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeTab === "changes"}
-                className={`ws-drawer-tab ${activeTab === "changes" ? "active" : ""}`}
-                onClick={() => setActiveTab("changes")}
+
+        {mode === "changes" ? (
+          <div className="git-diff-pane">
+            <div className="git-diff-toolbar">
+              <span
+                className="mono git-diff-target"
+                title={selectedPath ?? "All uncommitted changes"}
               >
-                <GitBranch size={12} />
-                <span>Changes</span>
-                {(status?.dirty ?? 0) > 0 && (
-                  <span className="ws-drawer-tab-count mono">{status?.dirty}</span>
-                )}
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeTab === "files"}
-                className={`ws-drawer-tab ${activeTab === "files" ? "active" : ""}`}
-                onClick={() => setActiveTab("files")}
-              >
-                <FolderTree size={12} />
-                <span>Files</span>
-              </button>
-            </div>
-            {status?.branch && (
-              <span className="badge badge-neutral mono">{status.branch}</span>
-            )}
-            {status && (status.ahead > 0 || status.behind > 0) && (
-              <span className="mono" style={{ fontSize: 11, color: "var(--text-3)" }}>
-                {status.ahead > 0 ? `↑${status.ahead}` : ""}
-                {status.ahead > 0 && status.behind > 0 ? " " : ""}
-                {status.behind > 0 ? `↓${status.behind}` : ""}
+                {selectedPath ?? "All uncommitted changes (HEAD)"}
               </span>
-            )}
-          </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-            {activeTab === "changes" && (
-              <button
-                type="button"
-                className="btn-ghost"
-                style={{ height: 26, padding: "0 8px", fontSize: 11.5 }}
-                onClick={toggleTreeView}
-                title={treeView ? "Switch to flat file list" : "Group files by directory tree"}
-              >
-                {treeView ? <FolderTree size={12} /> : <List size={12} />}
-                {treeView ? "Tree" : "Flat"}
-              </button>
-            )}
-            <button
-              type="button"
-              className="btn-ghost"
-              style={{ height: 26, padding: "0 8px", fontSize: 11.5 }}
-              onClick={handleRefresh}
-              title={activeTab === "changes" ? "Refresh git status & diff" : "Refresh workspace files"}
-            >
-              <RefreshCw size={12} className={refreshing ? "spin" : ""} />
-              Refresh
-            </button>
-            <button
-              type="button"
-              className="btn-ghost"
-              style={{ width: 26, height: 26, padding: 0 }}
-              onClick={onClose}
-              title="Close (Esc)"
-            >
-              <X size={14} />
-            </button>
-          </div>
-        </div>
-
-        <div
-          className="git-drawer-body"
-          style={{ gridTemplateColumns: `${filesWidth}px 6px minmax(0, 1fr)` }}
-        >
-          {activeTab === "changes" ? (
-            <div className="git-file-list">
-              <button
-                type="button"
-                className={`git-file-row ${selectedPath === null ? "selected" : ""}`}
-                onClick={() => setSelectedPath(null)}
-              >
-                <FileDiff size={12} color="var(--text-3)" style={{ flexShrink: 0 }} />
-                <span className="git-file-name">All changes</span>
-                <span className="git-file-count mono">{status?.dirty ?? 0}</span>
-              </button>
-
-              {files.length === 0 ? (
-                <div className="git-empty-list">Working tree is clean</div>
-              ) : treeView ? (
-                <>
-                  {tree.dirs.map((dir) => renderTreeNode(dir, 0))}
-                  {tree.rootFiles.map((file) => {
-                    const badge = statusLetter(file);
-                    return (
-                      <button
-                        key={file.path}
-                        type="button"
-                        className={`git-file-row compact ${selectedPath === file.path ? "selected" : ""}`}
-                        onClick={() => setSelectedPath(file.path)}
-                        title={file.path}
-                      >
-                        <span className={`git-status-badge ${badge.cls} mono`}>{badge.code}</span>
-                        <span className="git-file-name mono">{file.path}</span>
-                      </button>
-                    );
-                  })}
-                </>
-              ) : (
-                files.map((file) => {
-                  const badge = statusLetter(file);
-                  const slash = file.path.lastIndexOf("/");
-                  const name = slash >= 0 ? file.path.slice(slash + 1) : file.path;
-                  const dir = slash >= 0 ? file.path.slice(0, slash) : "";
-                  return (
+              {selectedPath && (
+                <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                  {selectedGitFile?.status !== "deleted" && (
                     <button
-                      key={file.path}
                       type="button"
-                      className={`git-file-row ${selectedPath === file.path ? "selected" : ""}`}
-                      onClick={() => setSelectedPath(file.path)}
-                      title={file.path}
+                      className="btn-ghost"
+                      style={{ height: 24, padding: "0 7px", fontSize: 11.5 }}
+                      onClick={() => openFileFromChanges(selectedPath)}
+                      title="Open full file in Files viewer"
                     >
-                      <span className={`git-status-badge ${badge.cls} mono`}>{badge.code}</span>
-                      <div className="git-file-meta">
-                        <span className="git-file-name mono">{name}</span>
-                        {dir && <span className="git-file-dir mono">{dir}</span>}
-                      </div>
+                      <FileCode2 size={11} />
+                      File
                     </button>
-                  );
-                })
-              )}
-            </div>
-          ) : (
-            <div className="git-file-list">
-              <div className="fs-filter-wrap">
-                <Search size={12} className="fs-filter-icon" />
-                <input
-                  type="text"
-                  className="fs-filter-input"
-                  placeholder="Filter files…"
-                  value={fileFilter}
-                  onChange={(e) => setFileFilter(e.target.value)}
-                />
-                {fileFilter && (
+                  )}
+                  {onInsertMention && (
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      style={{ height: 24, padding: "0 7px", fontSize: 11.5 }}
+                      onClick={() => onInsertMention(selectedPath)}
+                      title="Insert @path into prompt"
+                    >
+                      <AtSign size={11} />
+                      Mention
+                    </button>
+                  )}
                   <button
                     type="button"
-                    className="fs-filter-clear"
-                    onClick={() => setFileFilter("")}
-                    title="Clear filter"
+                    className="btn-ghost"
+                    style={{ height: 24, padding: "0 7px", fontSize: 11.5 }}
+                    onClick={() => void handleCopyPath(selectedPath)}
+                    title="Copy relative path"
                   >
-                    <X size={11} />
+                    {copied ? <Check size={11} color="var(--green)" /> : <Copy size={11} />}
+                    {copied ? "Copied" : "Copy"}
                   </button>
-                )}
-              </div>
-
-              {fileFilter.trim() ? (
-                loadingFilter ? (
-                  <div className="git-empty-list">
-                    <Loader2 size={12} className="spin" /> Searching…
-                  </div>
-                ) : filterResults.length === 0 ? (
-                  <div className="git-empty-list">No matching files</div>
-                ) : (
-                  filterResults.map((path) => {
-                    const slash = path.lastIndexOf("/");
-                    const name = slash >= 0 ? path.slice(slash + 1) : path;
-                    const dir = slash >= 0 ? path.slice(0, slash) : "";
-                    const gitFile = gitFileByPath.get(path);
-                    const badge = gitFile ? statusLetter(gitFile) : null;
-                    return (
-                      <button
-                        key={path}
-                        type="button"
-                        className={`git-file-row ${selectedFilePath === path ? "selected" : ""}`}
-                        onClick={() => setSelectedFilePath(path)}
-                        title={path}
-                      >
-                        <FileCode2 size={13} className="fs-file-icon" />
-                        <div className="git-file-meta">
-                          <span className="git-file-name mono">{name}</span>
-                          {dir && <span className="git-file-dir mono">{dir}</span>}
-                        </div>
-                        {badge && (
-                          <span className={`git-status-badge ${badge.cls} mono`}>{badge.code}</span>
-                        )}
-                      </button>
-                    );
-                  })
-                )
-              ) : dirError ? (
-                <div className="git-empty-list">{dirError}</div>
-              ) : loadingDirs.has("") && !dirCache[""] ? (
-                <div className="git-empty-list">
-                  <Loader2 size={12} className="spin" /> Loading files…
                 </div>
-              ) : (dirCache[""]?.length ?? 0) === 0 ? (
-                <div className="git-empty-list">Directory is empty</div>
-              ) : (
-                renderExplorerEntries(dirCache[""] ?? [], 0)
               )}
             </div>
-          )}
 
-          <div
-            className={`git-files-resize-handle ${resizing === "files" ? "dragging" : ""}`}
-            role="separator"
-            aria-orientation="vertical"
-            aria-label="Resize file list"
-            title="Drag to resize file list · double-click to reset"
-            onMouseDown={startFilesResize}
-            onDoubleClick={() => {
-              setFilesWidth(GIT_FILES_DEFAULT_WIDTH);
-              try {
-                localStorage.setItem("bob-git-files-width", String(GIT_FILES_DEFAULT_WIDTH));
-              } catch {
-                // ignore
-              }
-            }}
-          />
-
-          {activeTab === "changes" ? (
-            <div className="git-diff-pane">
-              <div className="git-diff-toolbar">
+            <div className="git-diff-scroll">
+              {loadingDiff ? (
+                <div className="git-diff-empty">
+                  <Loader2 size={14} className="spin" />
+                  <span>Loading diff…</span>
+                </div>
+              ) : !diffText.trim() ? (
+                <div className="git-diff-empty">No uncommitted diff to display</div>
+              ) : (
+                <div className="diff-box">
+                  {diffLines.map((line, i) => {
+                    let cls = "ctx";
+                    if (
+                      line.startsWith("+++") ||
+                      line.startsWith("---") ||
+                      line.startsWith("diff --git") ||
+                      line.startsWith("index ")
+                    ) {
+                      cls = "meta";
+                    } else if (line.startsWith("@@")) {
+                      cls = "hunk";
+                    } else if (line.startsWith("+")) {
+                      cls = "add";
+                    } else if (line.startsWith("-")) {
+                      cls = "del";
+                    }
+                    return (
+                      <div key={i} className={`diff-line ${cls}`}>
+                        {line || " "}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        ) : (
+          <div className="git-diff-pane">
+            <div className="git-diff-toolbar">
+              <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
                 <span
                   className="mono git-diff-target"
-                  title={selectedPath ?? "All uncommitted changes"}
+                  title={selectedFilePath ?? "Select a file"}
                 >
-                  {selectedPath ?? "All uncommitted changes (HEAD)"}
+                  {selectedFilePath ?? "Select a file to inspect"}
                 </span>
-                {selectedPath && (
-                  <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-                    {selectedGitFile?.status !== "deleted" && (
-                      <button
-                        type="button"
-                        className="btn-ghost"
-                        style={{ height: 24, padding: "0 7px", fontSize: 11.5 }}
-                        onClick={() => openFileFromChanges(selectedPath)}
-                        title="Open full file in Files viewer"
-                      >
-                        <FileCode2 size={11} />
-                        File
-                      </button>
-                    )}
-                    {onInsertMention && (
-                      <button
-                        type="button"
-                        className="btn-ghost"
-                        style={{ height: 24, padding: "0 7px", fontSize: 11.5 }}
-                        onClick={() => {
-                          onInsertMention(selectedPath);
-                          onClose();
-                        }}
-                        title="Insert @path into prompt"
-                      >
-                        <AtSign size={11} />
-                        Mention
-                      </button>
-                    )}
+                {fileData && !loadingFile && (
+                  <span className="fs-viewer-meta mono">
+                    {!fileData.is_binary && `${fileData.line_count} lines · `}
+                    {formatBytes(fileData.size)}
+                    {fileData.truncated ? " · truncated" : ""}
+                  </span>
+                )}
+              </div>
+              {selectedFilePath && (
+                <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                  {selectedExplorerGitFile && (
                     <button
                       type="button"
                       className="btn-ghost"
                       style={{ height: 24, padding: "0 7px", fontSize: 11.5 }}
-                      onClick={() => void handleCopyPath(selectedPath)}
-                      title="Copy relative path"
+                      onClick={() => openDiffFromFiles(selectedFilePath)}
+                      title="View uncommitted diff for this file"
                     >
-                      {copied ? <Check size={11} color="var(--green)" /> : <Copy size={11} />}
-                      {copied ? "Copied" : "Copy"}
+                      <FileDiff size={11} />
+                      Diff
                     </button>
-                  </div>
-                )}
-              </div>
-
-              <div className="git-diff-scroll">
-                {loadingDiff ? (
-                  <div className="git-diff-empty">
-                    <Loader2 size={14} className="spin" />
-                    <span>Loading diff…</span>
-                  </div>
-                ) : !diffText.trim() ? (
-                  <div className="git-diff-empty">No uncommitted diff to display</div>
-                ) : (
-                  <div className="diff-box">
-                    {diffLines.map((line, i) => {
-                      let cls = "ctx";
-                      if (
-                        line.startsWith("+++") ||
-                        line.startsWith("---") ||
-                        line.startsWith("diff --git") ||
-                        line.startsWith("index ")
-                      ) {
-                        cls = "meta";
-                      } else if (line.startsWith("@@")) {
-                        cls = "hunk";
-                      } else if (line.startsWith("+")) {
-                        cls = "add";
-                      } else if (line.startsWith("-")) {
-                        cls = "del";
-                      }
-                      return (
-                        <div key={i} className={`diff-line ${cls}`}>
-                          {line || " "}
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            </div>
-          ) : (
-            <div className="git-diff-pane">
-              <div className="git-diff-toolbar">
-                <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                  <span
-                    className="mono git-diff-target"
-                    title={selectedFilePath ?? "Select a file"}
+                  )}
+                  {onInsertMention && (
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      style={{ height: 24, padding: "0 7px", fontSize: 11.5 }}
+                      onClick={() => onInsertMention(selectedFilePath)}
+                      title="Insert @path into prompt"
+                    >
+                      <AtSign size={11} />
+                      Mention
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    style={{ height: 24, padding: "0 7px", fontSize: 11.5 }}
+                    onClick={() => void handleCopyPath(selectedFilePath)}
+                    title="Copy relative path"
                   >
-                    {selectedFilePath ?? "Select a file to inspect"}
-                  </span>
-                  {fileData && !loadingFile && (
-                    <span className="fs-viewer-meta mono">
-                      {!fileData.is_binary && `${fileData.line_count} lines · `}
-                      {formatByteSize(fileData.size)}
-                      {fileData.truncated ? " · truncated" : ""}
-                    </span>
+                    {copied ? <Check size={11} color="var(--green)" /> : <Copy size={11} />}
+                    {copied ? "Copied" : "Copy"}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="git-diff-scroll">
+              {!selectedFilePath ? (
+                <div className="git-diff-empty">
+                  Choose a file from the tree or search to inspect it
+                </div>
+              ) : loadingFile ? (
+                <div className="git-diff-empty">
+                  <Loader2 size={14} className="spin" />
+                  <span>Loading file…</span>
+                </div>
+              ) : fileError ? (
+                <div className="git-diff-empty">{fileError}</div>
+              ) : fileData?.is_binary ? (
+                <div className="git-diff-empty">
+                  Binary file ({formatBytes(fileData.size)}) — preview not available
+                </div>
+              ) : !fileCodeView || fileCodeView.rawLines.length === 0 ? (
+                <div className="git-diff-empty">Empty file</div>
+              ) : (
+                <div className="read-code-box hljs fs-code-view">
+                  {fileCodeView.rawLines.map((line, i) => (
+                    <div key={i} className="read-code-row">
+                      <span className="read-line-num">{i + 1}</span>
+                      {fileCodeView.highlighted &&
+                      fileCodeView.highlighted[i] !== undefined ? (
+                        <span
+                          className="read-line-text"
+                          dangerouslySetInnerHTML={{
+                            __html: fileCodeView.highlighted[i] || " ",
+                          }}
+                        />
+                      ) : (
+                        <span className="read-line-text">{line || " "}</span>
+                      )}
+                    </div>
+                  ))}
+                  {fileData?.truncated && (
+                    <div className="read-code-trailer" style={{ paddingLeft: 54 }}>
+                      … file preview truncated at 512 KiB ({formatBytes(fileData.size)} total)
+                    </div>
                   )}
                 </div>
-                {selectedFilePath && (
-                  <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-                    {selectedExplorerGitFile && (
-                      <button
-                        type="button"
-                        className="btn-ghost"
-                        style={{ height: 24, padding: "0 7px", fontSize: 11.5 }}
-                        onClick={() => openDiffFromFiles(selectedFilePath)}
-                        title="View uncommitted diff for this file"
-                      >
-                        <FileDiff size={11} />
-                        Diff
-                      </button>
-                    )}
-                    {onInsertMention && (
-                      <button
-                        type="button"
-                        className="btn-ghost"
-                        style={{ height: 24, padding: "0 7px", fontSize: 11.5 }}
-                        onClick={() => {
-                          onInsertMention(selectedFilePath);
-                          onClose();
-                        }}
-                        title="Insert @path into prompt"
-                      >
-                        <AtSign size={11} />
-                        Mention
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="btn-ghost"
-                      style={{ height: 24, padding: "0 7px", fontSize: 11.5 }}
-                      onClick={() => void handleCopyPath(selectedFilePath)}
-                      title="Copy relative path"
-                    >
-                      {copied ? <Check size={11} color="var(--green)" /> : <Copy size={11} />}
-                      {copied ? "Copied" : "Copy"}
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              <div className="git-diff-scroll">
-                {!selectedFilePath ? (
-                  <div className="git-diff-empty">
-                    Choose a file from the tree or search to inspect it
-                  </div>
-                ) : loadingFile ? (
-                  <div className="git-diff-empty">
-                    <Loader2 size={14} className="spin" />
-                    <span>Loading file…</span>
-                  </div>
-                ) : fileError ? (
-                  <div className="git-diff-empty">{fileError}</div>
-                ) : fileData?.is_binary ? (
-                  <div className="git-diff-empty">
-                    Binary file ({formatByteSize(fileData.size)}) — preview not available
-                  </div>
-                ) : !fileCodeView || fileCodeView.rawLines.length === 0 ? (
-                  <div className="git-diff-empty">Empty file</div>
-                ) : (
-                  <div className="read-code-box hljs fs-code-view">
-                    {fileCodeView.rawLines.map((line, i) => (
-                      <div key={i} className="read-code-row">
-                        <span className="read-line-num">{i + 1}</span>
-                        {fileCodeView.highlighted &&
-                        fileCodeView.highlighted[i] !== undefined ? (
-                          <span
-                            className="read-line-text"
-                            dangerouslySetInnerHTML={{
-                              __html: fileCodeView.highlighted[i] || " ",
-                            }}
-                          />
-                        ) : (
-                          <span className="read-line-text">{line || " "}</span>
-                        )}
-                      </div>
-                    ))}
-                    {fileData?.truncated && (
-                      <div className="read-code-trailer" style={{ paddingLeft: 54 }}>
-                        … file preview truncated at 512 KiB ({formatByteSize(fileData.size)} total)
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
+              )}
             </div>
-          )}
-        </div>
-      </aside>
+          </div>
+        )}
+      </div>
     </div>
   );
 };

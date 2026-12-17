@@ -114,7 +114,7 @@ fn highlight_block(code: &str, lang: &str) -> Vec<Line<'static>> {
         return plain(&code);
     }
     let hl = &*HIGHLIGHTER;
-    let theme = &hl.themes.themes["base16-eighties.dark"];
+    let theme = active_theme(&hl.themes);
 
     let syntax = lang_syntax(&hl.syntaxes, lang);
     let syntax = match syntax {
@@ -183,7 +183,7 @@ fn highlight_single(code: &str, lang: &str) -> Vec<Span<'static>> {
         )];
     }
     let hl = &*HIGHLIGHTER;
-    let theme = &hl.themes.themes["base16-eighties.dark"];
+    let theme = active_theme(&hl.themes);
     let syntax = match lang_syntax(&hl.syntaxes, lang) {
         Some(s) => s,
         None => {
@@ -225,6 +225,31 @@ fn plain(code: &str) -> Vec<Line<'static>> {
             ))
         })
         .collect()
+}
+
+fn active_theme(themes: &ThemeSet) -> &syntect::highlighting::Theme {
+    let name = syntect_theme_name(super::theme::Palette::BG());
+    themes
+        .themes
+        .get(name)
+        .unwrap_or_else(|| &themes.themes["base16-eighties.dark"])
+}
+
+fn syntect_theme_name(bg: Color) -> &'static str {
+    if is_light_bg(bg) {
+        "InspiredGitHub"
+    } else {
+        "base16-eighties.dark"
+    }
+}
+
+fn is_light_bg(bg: Color) -> bool {
+    match bg {
+        Color::Rgb(r, g, b) => {
+            u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114 >= 128_000
+        }
+        _ => false,
+    }
 }
 
 fn syntect_color(c: syntect::highlighting::Color) -> Color {
@@ -288,6 +313,40 @@ mod tests {
             assert_eq!(
                 highlight(&format!("{raw}\n\t{clean}"), lang),
                 highlight(&format!("{clean}\n\t{clean}"), lang)
+            );
+        }
+    }
+
+    #[test]
+    fn light_and_dark_themes_select_matching_syntect_themes() {
+        let hl = &*HIGHLIGHTER;
+        assert!(hl.themes.themes.contains_key("InspiredGitHub"));
+        assert!(hl.themes.themes.contains_key("base16-eighties.dark"));
+        for name in [
+            "light",
+            "catppuccin-latte",
+            "solarized-light",
+            "github-light",
+        ] {
+            assert_eq!(
+                syntect_theme_name(super::super::theme::Theme::by_name(name).bg),
+                "InspiredGitHub",
+                "{name}"
+            );
+        }
+        for name in [
+            "dark",
+            "catppuccin",
+            "catppuccin-macchiato",
+            "catppuccin-frappe",
+            "base16-dark",
+            "solarized-dark",
+            "github-dark",
+        ] {
+            assert_eq!(
+                syntect_theme_name(super::super::theme::Theme::by_name(name).bg),
+                "base16-eighties.dark",
+                "{name}"
             );
         }
     }

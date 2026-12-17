@@ -1,7 +1,7 @@
 //! Transport-agnostic RPC protocol and framing shared by `bob daemon`, `bob-p2p`,
 //! and thin clients (`apps/mobile`, future daemon-backed Desktop/TUI).
 //!
-//! Deliberately stays free of `bob-kernel` and `rusqlite` so mobile clients stay
+//! Deliberately stays free of `bob::kernel` and `rusqlite` so mobile clients stay
 //! small while speaking the exact JSON DTO shapes consumed by `packages/ui`.
 
 use anyhow::{bail, Context, Result};

@@ -880,7 +880,6 @@ pub(super) fn parse_retry_after_ms(message: &str) -> Option<u64> {
     Some(ms.min(120_000))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn retry_model(
     tx: &rusqlite::Transaction<'_>,
     operation: &OperationId,

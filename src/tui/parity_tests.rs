@@ -90,7 +90,7 @@ fn find_row(buffer: &Buffer, needle: &str) -> u16 {
 }
 
 fn assert_band(buffer: &Buffer, y: u16, main_width: u16) {
-    // Production paints the band with Block + Paragraph (cli/tui/draw.rs:734).
+    // Production paints the band with Block + Paragraph (src/tui/render.rs).
     // TestBackend resets wide-glyph continuation cells; compare the same widget output.
     let mut reference = Terminal::new(TestBackend::new(main_width, 1)).unwrap();
     reference
@@ -1030,4 +1030,72 @@ fn exploration_groups_use_compact_flat_production_headers_and_group_hits() {
     assert!(!expanded
         .iter()
         .any(|row| row.line.to_string().contains("hidden")));
+
+    // Failed tool inside an exploration group: collapsed stays compact with group hit,
+    // expanded reveals error details and keeps the failed tool's own HitAction::Tool.
+    let mut failed_entries = Vec::new();
+    for (sequence, name, input, state, text) in [
+        (
+            1,
+            "read_file",
+            json!({"path":"src/a.rs"}),
+            OperationState::Done,
+            "ok",
+        ),
+        (
+            2,
+            "read_file",
+            json!({"path":"src/missing.rs"}),
+            OperationState::Failed,
+            "file not found",
+        ),
+        (
+            3,
+            "list_dir",
+            json!({"path":"src"}),
+            OperationState::Done,
+            "ok",
+        ),
+    ] {
+        let mut item = entry(
+            sequence,
+            if state == OperationState::Failed {
+                EntryKind::ToolError
+            } else {
+                EntryKind::ToolResult
+            },
+            text,
+        );
+        let id = OperationId(format!("op-{sequence}"));
+        item.operation = Some(id.clone());
+        item.tool = Some(ToolSummary {
+            id,
+            name: name.into(),
+            state,
+            input_preview: input,
+            result: None,
+            presentation: None,
+        });
+        failed_entries.push(item);
+    }
+    let mut failed_app = self::app(failed_entries);
+    let collapsed = render::transcript(failed_app.pane().unwrap(), true, 80);
+    assert!(!collapsed
+        .iter()
+        .any(|row| row.line.to_string().contains("file not found")));
+    assert!(collapsed
+        .iter()
+        .all(|row| matches!(&row.hit, HitAction::Tool(id) if id.0 == "op-1")));
+
+    failed_app
+        .pane_mut()
+        .unwrap()
+        .expanded
+        .insert(OperationId("op-1".into()));
+    let expanded = render::transcript(failed_app.pane().unwrap(), true, 80);
+    let error_row = expanded
+        .iter()
+        .find(|row| row.line.to_string().contains("file not found"))
+        .expect("expanded failed tool inside group should show error body");
+    assert!(matches!(&error_row.hit, HitAction::Tool(id) if id.0 == "op-2"));
 }

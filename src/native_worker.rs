@@ -906,10 +906,7 @@ async fn run_owned(
         _ = &mut stop => return Ok(not_started()),
         _ = std::future::ready(()) => {}
     }
-    if kind == ShellKind::Pwsh
-        && !request.pwsh_verified
-        && !pwsh_verified(&request.executable, &request.executable_sha256)
-    {
+    if kind == ShellKind::Pwsh && !request.pwsh_verified {
         let mut command = executable.command()?;
         let args = invocation_args(
             Path::new(command.as_std().get_program()),
@@ -949,7 +946,6 @@ async fn run_owned(
             output.status,
             output.stderr.text()
         );
-        mark_pwsh_verified(&request.executable, &request.executable_sha256);
     }
     tokio::select! {
         biased;
@@ -1021,9 +1017,13 @@ async fn run_owned(
         Ok(ToolOutcome {
             text: shell_text(&output.stdout, &output.stderr, &output.status, reason),
             is_error: reason != "exited" || !output.status.success(),
-            interrupted: reason != "exited",
+            interrupted: !matches!(reason, "exited" | "timed_out"),
             presentation: Some(ToolResultPresentation {
-                summary: (reason != "exited").then(|| format!("Shell {reason}; outcome uncertain")),
+                summary: match reason {
+                    "exited" => None,
+                    "timed_out" => Some("Shell timed out; inspect state before retrying".into()),
+                    _ => Some(format!("Shell {reason}; outcome uncertain")),
+                },
                 body_preview: Some(shell_preview(&output.stdout, &output.stderr)),
                 exit_code: output.status.code(),
             }),
@@ -1105,28 +1105,6 @@ fn temp_script_args(kind: ShellKind, path: &Path) -> Vec<std::ffi::OsString> {
             path.as_os_str().to_os_string(),
         ],
     }
-}
-
-fn verified_pwsh_cache() -> &'static std::sync::Mutex<std::collections::HashSet<(PathBuf, String)>>
-{
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashSet<(PathBuf, String)>>,
-    > = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
-}
-
-fn pwsh_verified(executable: &Path, sha256: &str) -> bool {
-    verified_pwsh_cache()
-        .lock()
-        .unwrap()
-        .contains(&(executable.to_path_buf(), sha256.to_owned()))
-}
-
-fn mark_pwsh_verified(executable: &Path, sha256: &str) {
-    verified_pwsh_cache()
-        .lock()
-        .unwrap()
-        .insert((executable.to_path_buf(), sha256.to_owned()));
 }
 
 fn can_prefix_pwsh_utf8(command: &str) -> bool {

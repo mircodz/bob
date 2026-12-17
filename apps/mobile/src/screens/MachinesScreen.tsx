@@ -165,6 +165,15 @@ export const MachinesScreen: React.FC<MachinesScreenProps> = ({
     }
   };
 
+  const handleRemove = async (endpointId: string) => {
+    setError(null);
+    try {
+      await onRemove(endpointId);
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
   const activeError = error || connection.error;
 
   return (
@@ -249,7 +258,7 @@ export const MachinesScreen: React.FC<MachinesScreenProps> = ({
                     type="button"
                     className="mobile-icon-btn"
                     title="Forget computer"
-                    onClick={() => onRemove(m.endpoint_id)}
+                    onClick={() => void handleRemove(m.endpoint_id)}
                   >
                     <Trash2 size={16} />
                   </button>
@@ -274,7 +283,7 @@ export const MachinesScreen: React.FC<MachinesScreenProps> = ({
               <span>Pair a computer</span>
             </div>
             <div className="mobile-code-hint">
-              On your computer, open the <strong>Phone icon</strong> in bob Desktop
+              On your computer, open <strong>Settings → Remote Control</strong> in bob Desktop
               (or run <strong>bob pair</strong>) and scan the QR code.
             </div>
 

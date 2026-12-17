@@ -156,6 +156,16 @@ fn navigation_search_letters_and_empty_results_do_not_accept_wrong_session() {
         ),
         None
     );
+    state.key(
+        KeyEvent::new_with_kind(KeyCode::Down, KeyModifiers::NONE, KeyEventKind::Repeat),
+        &[0, 1],
+    );
+    assert_eq!(state.selected, 1);
+    state.key(
+        KeyEvent::new_with_kind(KeyCode::Up, KeyModifiers::NONE, KeyEventKind::Repeat),
+        &[0, 1],
+    );
+    assert_eq!(state.selected, 0);
 }
 
 #[test]

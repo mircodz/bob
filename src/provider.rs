@@ -134,7 +134,15 @@ impl ProviderService {
                     catalog.models.push(binding);
                 }
             }
-            catalog.defaults.extend(discovered.defaults);
+            for (kind, default_id) in discovered.defaults {
+                if let Some((_, existing_id)) =
+                    catalog.defaults.iter_mut().find(|(k, _)| *k == kind)
+                {
+                    *existing_id = default_id;
+                } else {
+                    catalog.defaults.push((kind, default_id));
+                }
+            }
             Ok(id)
         })
         .await

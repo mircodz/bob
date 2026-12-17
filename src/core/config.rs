@@ -130,7 +130,7 @@ pub struct VoiceConfig {
     pub model: Option<String>,
 }
 
-/// Model requests a turn may make before it stops, unless the config sets `max_turns`.
+/// Default value for the legacy `max_turns` config field (turns are no longer stopped by a request cap).
 pub const DEFAULT_MAX_TURNS: u32 = 200;
 
 impl Default for BobConfig {

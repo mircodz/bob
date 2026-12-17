@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { Check, Download, Loader2, Mic, X } from "lucide-react";
+import { Check, Download, Loader2, Mic } from "lucide-react";
 import { api } from "../api/tauri";
 import type { VoiceInstallProgressDto, VoiceStatusDto } from "../types/bob";
 import { formatBytes } from "../utils/format";
@@ -9,8 +9,6 @@ interface VoiceModalProps {
   progress: VoiceInstallProgressDto | null;
   workspace?: string | null;
   onStatusChange: (status: VoiceStatusDto) => void;
-  onClose?: () => void;
-  embedded?: boolean;
 }
 
 export const VoiceModal: React.FC<VoiceModalProps> = ({
@@ -18,8 +16,6 @@ export const VoiceModal: React.FC<VoiceModalProps> = ({
   progress,
   workspace,
   onStatusChange,
-  onClose,
-  embedded = false,
 }) => {
   const [busyModel, setBusyModel] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -63,23 +59,13 @@ export const VoiceModal: React.FC<VoiceModalProps> = ({
       ? Math.min(100, Math.round((progress.done_bytes / progress.total_bytes) * 100))
       : 0;
 
-  const content = (
-    <div className={embedded ? "settings-panel-stack" : "modal-card"} style={embedded ? undefined : { maxWidth: 520 }} onClick={embedded ? undefined : (e) => e.stopPropagation()}>
+  return (
+    <div className="settings-panel-stack">
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
         <h2 className="modal-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <Mic size={15} color="var(--accent)" />
           Local Voice Dictation
         </h2>
-        {!embedded && onClose && (
-          <button
-            type="button"
-            className="btn-ghost"
-            style={{ width: 26, height: 26, padding: 0 }}
-            onClick={onClose}
-          >
-            <X size={15} />
-          </button>
-        )}
       </div>
 
         <p style={{ margin: 0, fontSize: 12.5, color: "var(--text-2)", lineHeight: 1.5 }}>
@@ -207,21 +193,6 @@ export const VoiceModal: React.FC<VoiceModalProps> = ({
             {error || progress?.message}
           </div>
         )}
-
-        {!embedded && onClose && (
-          <div style={{ display: "flex", justifyContent: "flex-end" }}>
-            <button type="button" className="btn-secondary" onClick={onClose}>
-              Done
-            </button>
-          </div>
-        )}
       </div>
-  );
-
-  if (embedded) return content;
-  return (
-    <div className="modal-backdrop" onClick={onClose}>
-      {content}
-    </div>
   );
 };

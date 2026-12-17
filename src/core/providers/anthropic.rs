@@ -552,15 +552,10 @@ fn map_stop_reason(reason: &str) -> StopReason {
 }
 
 fn to_api_message(m: &Message) -> Value {
-    let role = if m.role == Role::Tool {
-        "user"
-    } else {
-        match m.role {
-            Role::System => "system",
-            Role::User => "user",
-            Role::Assistant => "assistant",
-            Role::Tool => "user",
-        }
+    let role = match m.role {
+        Role::System => "system",
+        Role::User | Role::Tool => "user",
+        Role::Assistant => "assistant",
     };
     let content: Vec<Value> = m
         .content

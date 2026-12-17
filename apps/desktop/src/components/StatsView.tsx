@@ -460,6 +460,7 @@ export const StatsView: React.FC = () => {
                 className={`mode-btn ${days === r.days ? "active" : ""}`}
                 onClick={() => {
                   setDays(r.days);
+                  setIsolatedModel(null);
                   setHoveredBucket(null);
                 }}
               >

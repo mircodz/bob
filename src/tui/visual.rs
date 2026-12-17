@@ -117,10 +117,32 @@ pub(super) fn reply_urgency(reply: &Reply) -> Urgency {
 }
 
 impl App {
+    pub(super) fn lsp_stamp(&self) -> Option<u64> {
+        let services = self.services.as_ref()?;
+        let mut hash = DefaultHasher::new();
+        for (name, health) in services.lsp_statuses() {
+            name.hash(&mut hash);
+            match health {
+                bob::core::lsp::Health::Starting => 0u8.hash(&mut hash),
+                bob::core::lsp::Health::Indexing(percent) => {
+                    1u8.hash(&mut hash);
+                    percent.hash(&mut hash);
+                }
+                bob::core::lsp::Health::Ready => 2u8.hash(&mut hash),
+                bob::core::lsp::Health::Failed(_) => 3u8.hash(&mut hash),
+            }
+        }
+        Some(hash.finish())
+    }
+
     pub(super) fn refresh_visual(&mut self, jobs: &mut tokio::task::JoinSet<Reply>) -> bool {
         let before = self.visual_stamp();
         self.refresh(jobs);
-        self.visual_stamp() != before
+        let after = self.visual_stamp();
+        let lsp_changed = self
+            .lsp_stamp()
+            .is_some_and(|stamp| self.last_lsp_stamp != Some(stamp));
+        after != before || lsp_changed
     }
 
     pub(super) fn reply_visual(&mut self, reply: Reply) -> bool {
@@ -146,6 +168,7 @@ impl App {
             picker.query.hash(&mut hash);
         }
         let mut has_child_agents = false;
+        let mut waiting_agents = 0usize;
         for thread in &self.threads {
             let selected = self.selected.as_ref() == Some(&thread.id);
             if thread.parent_thread.is_some() {
@@ -167,15 +190,22 @@ impl App {
                 if let Some(ThreadActivity::Tool { name }) = &thread.activity {
                     name.hash(&mut hash);
                 }
-            } else if self.sidebar {
-                thread.id.hash(&mut hash);
-                thread.parent_thread.hash(&mut hash);
-                thread.name.hash(&mut hash);
-                thread.state.hash(&mut hash);
-                thread.needs_approval.hash(&mut hash);
+            } else {
+                if thread.needs_approval || thread.activity == Some(ThreadActivity::Approval) {
+                    waiting_agents += 1;
+                }
+                if self.sidebar {
+                    thread.id.hash(&mut hash);
+                    thread.parent_thread.hash(&mut hash);
+                    thread.name.hash(&mut hash);
+                    thread.state.hash(&mut hash);
+                    thread.needs_approval.hash(&mut hash);
+                }
             }
         }
         has_child_agents.hash(&mut hash);
+        waiting_agents.hash(&mut hash);
+        self.lsp_stamp().hash(&mut hash);
         if self.sidebar {
             for details in &self.thread_details {
                 details.thread.hash(&mut hash);
@@ -263,6 +293,8 @@ impl App {
             if let Some(session) = &pane.session {
                 session.title.hash(&mut hash);
                 session.title_revision.hash(&mut hash);
+                std::mem::discriminant(&session.permissions.mode).hash(&mut hash);
+                session.policy.yolo.hash(&mut hash);
             }
             if let Some(controls) = &pane.controls {
                 controls.todos.len().hash(&mut hash);

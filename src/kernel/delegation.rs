@@ -24,13 +24,7 @@ pub(crate) fn allowed(role: &str, name: &str) -> bool {
         || matches!(role, "task" | "explore" | "workflow")
             && matches!(
                 name,
-                "task"
-                    | "explore"
-                    | "spawn_agent"
-                    | "launch_agent"
-                    | "workflow"
-                    | "read_agent"
-                    | "ask_user"
+                "task" | "explore" | "spawn_agent" | "launch_agent" | "read_agent" | "ask_user"
             )
         || role == "explore"
             && matches!(
@@ -334,8 +328,34 @@ pub(crate) fn has_pending(db: &Connection, operation: &OperationId) -> anyhow::R
     Ok(stmt.query_row([operation], |r| r.get(0))?)
 }
 
+pub(crate) fn has_interrupted_children(db: &Connection, operation: &str) -> anyhow::Result<bool> {
+    let mut stmt = db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM agents a JOIN threads t ON t.id=a.thread WHERE a.operation=?1 AND a.state IN ('queued','running') AND t.held=1 AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.thread=t.id AND r.state='stopping'))",
+    )?;
+    Ok(stmt.query_row([operation], |r| r.get(0))?)
+}
+
+pub(crate) fn interrupted_children(
+    db: &Connection,
+    operation: &OperationId,
+) -> anyhow::Result<Vec<(String, String, bool)>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT a.thread,t.name,EXISTS(SELECT 1 FROM coordination c WHERE c.destination=a.thread AND c.kind='user_stop') FROM agents a JOIN threads t ON t.id=a.thread WHERE a.operation=?1 AND a.state IN ('queued','running') AND t.held=1 AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.thread=t.id AND r.state='stopping') ORDER BY t.rowid",
+    )?;
+    let rows = stmt
+        .query_map([operation], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, bool>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 pub(crate) fn reports(db: &Connection, operation: &OperationId) -> anyhow::Result<(bool, Value)> {
-    let mut stmt = db.prepare_cached("SELECT a.thread,t.name,a.state,a.outcome FROM agents a JOIN threads t ON t.id=a.thread WHERE a.operation=?1 ORDER BY t.rowid")?;
+    let mut stmt = db.prepare_cached("SELECT a.thread,t.name,a.state,a.outcome,t.held,EXISTS(SELECT 1 FROM runs r WHERE r.thread=t.id AND r.state='stopping') FROM agents a JOIN threads t ON t.id=a.thread WHERE a.operation=?1 ORDER BY t.rowid")?;
     let rows = stmt
         .query_map([operation], |r| {
             Ok((
@@ -343,6 +363,8 @@ pub(crate) fn reports(db: &Connection, operation: &OperationId) -> anyhow::Resul
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, Option<String>>(3)?,
+                r.get::<_, bool>(4)?,
+                r.get::<_, bool>(5)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -351,8 +373,15 @@ pub(crate) fn reports(db: &Connection, operation: &OperationId) -> anyhow::Resul
     let mut remaining = MAX_ARTIFACT / 8;
     let mut failed = false;
     let mut stopped = false;
-    for (thread, name, state, outcome) in rows {
-        pending |= matches!(state.as_str(), "queued" | "running");
+    for (thread, name, state, outcome, held, stopping) in rows {
+        let is_pending = matches!(state.as_str(), "queued" | "running");
+        let is_interrupted = is_pending && held && !stopping;
+        let display_state = if is_interrupted {
+            "interrupted"
+        } else {
+            state.as_str()
+        };
+        pending |= is_pending;
         failed |= matches!(state.as_str(), "failed" | "unknown");
         stopped |= state == "cancelled";
         let output = if let Some(id) = &outcome {
@@ -370,7 +399,14 @@ pub(crate) fn reports(db: &Connection, operation: &OperationId) -> anyhow::Resul
             None
         };
         let omitted = outcome.is_some() && output.is_none();
-        agents.push(json!({"thread_id":thread,"name":name,"status":state,"output":output,"result_artifact":outcome,"output_omitted":omitted,"note":if omitted {Some("Aggregate output budget exceeded; read_agent with agent=thread_id returns this agent's full report in pages.")}else{None}}));
+        let note = if omitted {
+            Some("Aggregate output budget exceeded; read_agent with agent=thread_id returns this agent's full report in pages.")
+        } else if is_interrupted {
+            Some("Interrupted and held for recovery; inspect progress with read_history if needed and resume with send_message (or stop with stop_agent).")
+        } else {
+            None
+        };
+        agents.push(json!({"thread_id":thread,"name":name,"status":display_state,"output":output,"result_artifact":outcome,"output_omitted":omitted,"note":note}));
     }
     Ok((
         pending,
@@ -405,6 +441,29 @@ pub(crate) fn launch_group(
     )?;
     if exists {
         if has_pending(tx, operation)? {
+            let interrupted = interrupted_children(tx, operation)?;
+            if !interrupted.is_empty() {
+                let job = yield_group(tx, operation)?;
+                let (_, snapshot) = reports(tx, operation)?;
+                let interrupted_agents: Vec<Value> = interrupted
+                    .into_iter()
+                    .map(|(thread_id, name, user_stopped)| {
+                        json!({
+                            "thread_id": thread_id,
+                            "name": name,
+                            "user_stopped": user_stopped,
+                            "can_resume_with_send_message": !user_stopped,
+                        })
+                    })
+                    .collect();
+                return Ok(Some(encode(&json!({
+                    "status": "interrupted",
+                    "job_id": job,
+                    "interrupted_agents": interrupted_agents,
+                    "agents": snapshot["agents"],
+                    "message": "One or more child agents were interrupted and held for recovery. Inspect progress with read_history if needed, resume resumable children with send_message (or stop them with stop_agent); remaining running siblings continue in the background and their reports arrive automatically."
+                }))?));
+            }
             return Ok(None);
         }
         let (_, reports) = reports(tx, operation)?;

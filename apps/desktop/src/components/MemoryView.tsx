@@ -48,17 +48,25 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ workspace }) => {
   // Instant delete undo toast
   const [deletedItem, setDeletedItem] = useState<MemoryItemDto | null>(null);
   const undoTimerRef = useRef<number | null>(null);
+  const loadReqIdRef = useRef(0);
 
   const loadMemories = useCallback(async () => {
+    const reqId = ++loadReqIdRef.current;
     setLoading(true);
     setError(null);
     try {
       const res = await api.listMemories(workspace);
-      setSnapshot(res);
+      if (loadReqIdRef.current === reqId) {
+        setSnapshot(res);
+      }
     } catch (e) {
-      setError(String(e));
+      if (loadReqIdRef.current === reqId) {
+        setError(String(e));
+      }
     } finally {
-      setLoading(false);
+      if (loadReqIdRef.current === reqId) {
+        setLoading(false);
+      }
     }
   }, [workspace]);
 
@@ -99,6 +107,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ workspace }) => {
 
   const activeRepo = snapshot?.active_repo ?? null;
   const maxEntryChars = snapshot?.max_entry_chars ?? 2048;
+  const limitChars = snapshot?.context_limit_chars ?? 8000;
 
   const { repoEntries, globalEntries, allGroups, activeInPromptCount, overflowedCount } =
     useMemo(() => {
@@ -202,6 +211,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ workspace }) => {
         content: trimmed,
         activeWorkspace: workspace,
       });
+      loadReqIdRef.current += 1;
       setSnapshot(next);
       setAddText("");
       setAdding(false);
@@ -228,6 +238,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ workspace }) => {
     setError(null);
     try {
       const next = await api.updateMemory(id, trimmed, workspace);
+      loadReqIdRef.current += 1;
       setSnapshot(next);
       setEditingId(null);
       setEditText("");
@@ -244,6 +255,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ workspace }) => {
     setError(null);
     try {
       const next = await api.setMemoryPinned(item.id, !item.pinned, workspace);
+      loadReqIdRef.current += 1;
       setSnapshot(next);
     } catch (e) {
       setError(String(e));
@@ -258,6 +270,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ workspace }) => {
     setError(null);
     try {
       const next = await api.setMemoryEnabled(item.id, !item.enabled, workspace);
+      loadReqIdRef.current += 1;
       setSnapshot(next);
     } catch (e) {
       setError(String(e));
@@ -279,6 +292,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ workspace }) => {
         targetScope === "repo" ? activeRepo : null,
         workspace
       );
+      loadReqIdRef.current += 1;
       setSnapshot(next);
     } catch (e) {
       setError(String(e));
@@ -293,6 +307,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ workspace }) => {
     setError(null);
     try {
       const next = await api.deleteMemory(item.id, workspace);
+      loadReqIdRef.current += 1;
       setSnapshot(next);
       if (editingId === item.id) {
         setEditingId(null);
@@ -328,13 +343,14 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ workspace }) => {
         enabled: item.enabled,
         activeWorkspace: workspace,
       });
+      loadReqIdRef.current += 1;
       setSnapshot(next);
     } catch (e) {
       setError(String(e));
     }
   };
 
-  const renderCard = (item: MemoryItemDto, showScopeBadge = false) => {
+  const renderCard = (item: MemoryItemDto) => {
     const isEditing = editingId === item.id;
     const isBusy = busyId === item.id;
     const isRelevantScope =
@@ -353,21 +369,6 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ workspace }) => {
       >
         <div className="memory-card-top">
           <div className="memory-card-meta">
-            {showScopeBadge && (
-              <span className="badge badge-neutral">
-                {item.scope === "global" ? (
-                  <>
-                    <Globe size={10} />
-                    Global
-                  </>
-                ) : (
-                  <>
-                    <FolderGit2 size={10} />
-                    {workspaceName(item.directory ?? "")}
-                  </>
-                )}
-              </span>
-            )}
             {item.pinned && (
               <span className="badge badge-accent">
                 <Pin size={10} />
@@ -378,7 +379,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ workspace }) => {
             {isOverflowed && (
               <span
                 className="badge badge-warn"
-                title="Past the 8,000-character prompt budget for this workspace. Pin it or remove older memories to include it."
+                title={`Past the ${limitChars.toLocaleString()}-character prompt budget for this workspace. Pin it or remove older memories to include it.`}
               >
                 Overflowed
               </span>
@@ -528,7 +529,6 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ workspace }) => {
 
   const totalCount = snapshot?.entries.length ?? 0;
   const usedChars = snapshot?.context_used_chars ?? 0;
-  const limitChars = snapshot?.context_limit_chars ?? 8000;
   const budgetPct = Math.min(100, Math.round((usedChars / Math.max(1, limitChars)) * 100));
   const budgetTone = budgetPct >= 95 ? "danger" : budgetPct >= 80 ? "warn" : "";
 
@@ -610,7 +610,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ workspace }) => {
 
           <div
             className="memory-budget-strip"
-            title="bob injects enabled pinned memories first, then newest repo and global memories up to 8,000 characters."
+            title={`bob injects enabled pinned memories first, then newest repo and global memories up to ${limitChars.toLocaleString()} characters.`}
           >
             <span className="memory-budget-label">Prompt budget</span>
             <div className="budget-bar" style={{ width: 68 }}>
@@ -715,7 +715,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ workspace }) => {
                 </button>
               </div>
             ) : (
-              repoEntries.map((item) => renderCard(item, false))
+              repoEntries.map((item) => renderCard(item))
             )}
           </div>
         )}
@@ -734,7 +734,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ workspace }) => {
                 </button>
               </div>
             ) : (
-              globalEntries.map((item) => renderCard(item, false))
+              globalEntries.map((item) => renderCard(item))
             )}
           </div>
         )}
@@ -770,7 +770,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ workspace }) => {
                     )}
                   </div>
                   <div className="memory-list">
-                    {group.items.map((item) => renderCard(item, false))}
+                    {group.items.map((item) => renderCard(item))}
                   </div>
                 </section>
               ))

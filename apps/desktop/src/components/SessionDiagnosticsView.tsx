@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   ChevronDown,
@@ -44,7 +44,15 @@ export const SessionDiagnosticsView: React.FC<SessionDiagnosticsViewProps> = ({
   embedded = false,
   onExpandFull,
 }) => {
-  const [threadId, setThreadId] = useState<string | null>(initialThreadId ?? null);
+  const [threadOverride, setThreadOverride] = useState<{
+    sessionId: string | null;
+    threadId: string;
+  } | null>(null);
+  const effectiveThreadId =
+    threadOverride && threadOverride.sessionId === sessionId
+      ? threadOverride.threadId
+      : (initialThreadId ?? null);
+
   const [trace, setTrace] = useState<SessionTrace | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -54,25 +62,30 @@ export const SessionDiagnosticsView: React.FC<SessionDiagnosticsViewProps> = ({
     turnIndex: number;
     span: TraceSpan;
   } | null>(null);
+  const selectedSpanRef = useRef(selectedSpan);
+  selectedSpanRef.current = selectedSpan;
   const [manifest, setManifest] = useState<TraceManifestDto | null>(null);
   const [manifestLoading, setManifestLoading] = useState(false);
   const [manifestError, setManifestError] = useState<string | null>(null);
   const [showManifest, setShowManifest] = useState(false);
 
-  useEffect(() => {
-    setThreadId(initialThreadId ?? null);
-  }, [sessionId, initialThreadId]);
+  const traceReqIdRef = useRef(0);
+  const manifestReqIdRef = useRef(0);
 
   const loadTrace = useCallback(async () => {
+    const reqId = ++traceReqIdRef.current;
+    manifestReqIdRef.current += 1;
     if (!sessionId) {
       setTrace(null);
       setError(null);
+      setLoading(false);
       return;
     }
     setLoading(true);
     setError(null);
     try {
-      const next = await api.getSessionTrace(sessionId, threadId);
+      const next = await api.getSessionTrace(sessionId, effectiveThreadId);
+      if (traceReqIdRef.current !== reqId) return;
       setTrace(next);
       setExpandedTurns(new Set());
       // Auto-select latest model span so the inspector starts populated.
@@ -93,43 +106,65 @@ export const SessionDiagnosticsView: React.FC<SessionDiagnosticsViewProps> = ({
       setShowManifest(false);
       setManifest(null);
       setManifestError(null);
+      setManifestLoading(false);
     } catch (e) {
-      setError(String(e));
+      if (traceReqIdRef.current === reqId) {
+        setError(String(e));
+      }
     } finally {
-      setLoading(false);
+      if (traceReqIdRef.current === reqId) {
+        setLoading(false);
+      }
     }
-  }, [sessionId, threadId]);
+  }, [effectiveThreadId, sessionId]);
 
   useEffect(() => {
     void loadTrace();
   }, [loadTrace]);
 
   const handleSelectSpan = useCallback((turnIndex: number, span: TraceSpan) => {
+    manifestReqIdRef.current += 1;
     setSelectedSpan({ turnIndex, span });
     setShowManifest(false);
     setManifest(null);
     setManifestError(null);
+    setManifestLoading(false);
   }, []);
 
   const handleToggleManifest = useCallback(async () => {
-    if (!selectedSpan?.span.manifest_artifact) return;
+    const artifactId = selectedSpan?.span.manifest_artifact;
+    if (!artifactId) return;
     if (showManifest) {
       setShowManifest(false);
       return;
     }
     setShowManifest(true);
-    if (manifest && manifest.artifact_id === selectedSpan.span.manifest_artifact) {
+    if (manifest && manifest.artifact_id === artifactId) {
       return;
     }
+    const reqId = ++manifestReqIdRef.current;
     setManifestLoading(true);
     setManifestError(null);
     try {
-      const data = await api.getTraceManifest(selectedSpan.span.manifest_artifact);
-      setManifest(data);
+      const data = await api.getTraceManifest(artifactId);
+      if (
+        manifestReqIdRef.current === reqId &&
+        selectedSpanRef.current?.span.manifest_artifact === artifactId &&
+        data.artifact_id === artifactId
+      ) {
+        setManifest(data);
+      }
     } catch (e) {
-      setManifestError(String(e));
+      if (
+        manifestReqIdRef.current === reqId &&
+        selectedSpanRef.current?.span.manifest_artifact === artifactId
+      ) {
+        setManifestError(String(e));
+      }
     } finally {
-      setManifestLoading(false);
+      if (manifestReqIdRef.current === reqId) {
+        setManifestLoading(false);
+      }
     }
   }, [manifest, selectedSpan, showManifest]);
 
@@ -334,7 +369,7 @@ export const SessionDiagnosticsView: React.FC<SessionDiagnosticsViewProps> = ({
             <select
               className="diag-thread-select mono"
               value={trace.thread_id}
-              onChange={(e) => setThreadId(e.target.value)}
+              onChange={(e) => setThreadOverride({ sessionId, threadId: e.target.value })}
               title="Switch inspected thread (root or subagent)"
             >
               {trace.threads.map((t) => (

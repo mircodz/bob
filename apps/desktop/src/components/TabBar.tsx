@@ -94,10 +94,18 @@ export const TabBar: React.FC<TabBarProps> = ({
             <div
               key={tab.sessionId}
               role="tab"
+              tabIndex={0}
               aria-selected={active}
               className={`session-tab ${active ? "active" : ""} ${tab.unread && !active ? "unread" : ""}`}
               title={`${label} · ${ws} · ${statusTitle}${shortcutHint}`}
               onClick={() => onSelectTab(tab.sessionId)}
+              onKeyDown={(e) => {
+                if (e.target !== e.currentTarget) return;
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  onSelectTab(tab.sessionId);
+                }
+              }}
               onMouseDown={(e) => {
                 if (e.button === 1) {
                   e.preventDefault();
@@ -174,7 +182,7 @@ export const TabBar: React.FC<TabBarProps> = ({
             type="button"
             className={`btn-ghost titlebar-agents-btn ${agentsOpen ? "active" : ""}`}
             onClick={onToggleAgents}
-            title="Toggle Agents sidebar (Ctrl+T)"
+            title="Toggle side panel (Ctrl+T)"
           >
             <PanelRight size={14} />
             {(activeAgentsCount > 0 || waitingAgentsCount > 0) && (

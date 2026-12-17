@@ -106,6 +106,7 @@ function useFullEntryText(entry: Entry, threadId: string): string {
 }
 
 const EMPTY_THREADS: ThreadSummary[] = [];
+const EMPTY_STRING_SET = new Set<string>();
 
 type FindFilter = "all" | "text" | "tools" | "errors";
 
@@ -427,9 +428,16 @@ const AgentAlertRow: React.FC<{
                 onInspect(fullTitle, alert.body, true);
               }}
               onKeyDown={(e) => {
-                if (e.key === "Enter") {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
                   e.stopPropagation();
                   onInspect(fullTitle, alert.body, true);
+                }
+              }}
+              onKeyUp={(e) => {
+                if (e.key === " ") {
+                  e.preventDefault();
+                  e.stopPropagation();
                 }
               }}
             >
@@ -1186,22 +1194,29 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
     };
   }, []);
 
-  // Persist expand/collapse state across virtual row unmounts within the active thread.
-  const expandedStateRef = useRef<Set<string>>(new Set());
-  const setExpandedFlag = useCallback((key: string, open: boolean) => {
-    if (open) {
-      expandedStateRef.current.add(key);
-    } else {
-      expandedStateRef.current.delete(key);
-    }
-  }, []);
-
   const resetKey = `${sessionId}:${threadId}`;
-  const prevResetKeyRef = useRef(resetKey);
-  if (prevResetKeyRef.current !== resetKey) {
-    prevResetKeyRef.current = resetKey;
-    expandedStateRef.current.clear();
-  }
+  // Persist expand/collapse state across virtual row unmounts within the active thread.
+  const expandedStateRef = useRef<{ resetKey: string; keys: Set<string> }>({
+    resetKey,
+    keys: new Set(),
+  });
+  const setExpandedFlag = useCallback(
+    (key: string, open: boolean) => {
+      if (expandedStateRef.current.resetKey !== resetKey) {
+        expandedStateRef.current = { resetKey, keys: new Set() };
+      }
+      if (open) {
+        expandedStateRef.current.keys.add(key);
+      } else {
+        expandedStateRef.current.keys.delete(key);
+      }
+    },
+    [resetKey]
+  );
+  const expandedKeys =
+    expandedStateRef.current.resetKey === resetKey
+      ? expandedStateRef.current.keys
+      : EMPTY_STRING_SET;
 
   const hasLiveAttempt = Boolean(liveAttempt);
 
@@ -1503,7 +1518,7 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
     const targetItem = items[idx];
     const key = getDisplayItemKey(targetItem);
     if (targetItem.kind === "tool_group") {
-      expandedStateRef.current.add(key);
+      setExpandedFlag(key, true);
     }
     setStickToBottom(false);
     setPulseKey(key);
@@ -1515,7 +1530,7 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
       pulseTimerRef.current = null;
       setPulseKey((cur) => (cur === key ? null : cur));
     }, 2400);
-  }, [highlightAlign, highlightSequence, highlightToken, items, scrollToIndex]);
+  }, [highlightAlign, highlightSequence, highlightToken, items, scrollToIndex, setExpandedFlag]);
 
   // Merge full server turn list with any freshly submitted entries not yet in the server snapshot.
   // While turns === null (initial load for an uncached thread), stay empty so the rail doesn't
@@ -1639,9 +1654,18 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
 
   useEffect(() => {
     return () => {
-      if (scrollFadeTimerRef.current !== null) window.clearTimeout(scrollFadeTimerRef.current);
-      if (activeTurnRafRef.current !== null) cancelAnimationFrame(activeTurnRafRef.current);
-      if (pulseTimerRef.current !== null) window.clearTimeout(pulseTimerRef.current);
+      if (scrollFadeTimerRef.current !== null) {
+        window.clearTimeout(scrollFadeTimerRef.current);
+        scrollFadeTimerRef.current = null;
+      }
+      if (activeTurnRafRef.current !== null) {
+        cancelAnimationFrame(activeTurnRafRef.current);
+        activeTurnRafRef.current = null;
+      }
+      if (pulseTimerRef.current !== null) {
+        window.clearTimeout(pulseTimerRef.current);
+        pulseTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -1793,23 +1817,20 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
     return () => window.clearTimeout(timer);
   }, [loadingMore, stickToBottom]);
 
-  const scrollToBottom = useCallback(
-    (smooth = true) => {
-      if (hasMoreAfter && onJumpToLatest) {
-        onJumpToLatest();
-        setStickToBottom(true);
-        return;
-      }
-      const el = scrollRef.current;
-      if (!el) return;
-      el.scrollTo({
-        top: el.scrollHeight,
-        behavior: smooth ? "smooth" : "auto",
-      });
+  const scrollToBottom = useCallback(() => {
+    if (hasMoreAfter && onJumpToLatest) {
+      onJumpToLatest();
       setStickToBottom(true);
-    },
-    [hasMoreAfter, onJumpToLatest]
-  );
+      return;
+    }
+    const el = scrollRef.current;
+    if (!el) return;
+    const target = Math.max(0, el.scrollHeight - el.clientHeight);
+    noteProgrammaticScroll(target);
+    el.scrollTop = el.scrollHeight;
+    noteProgrammaticScroll(el.scrollTop);
+    setStickToBottom(true);
+  }, [hasMoreAfter, noteProgrammaticScroll, onJumpToLatest]);
 
   const liveReasoningLen = liveAttempt
     ? liveAttempt.reasoning.reduce((acc, r) => acc + r.text.length, 0)
@@ -1837,9 +1858,23 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
   ]);
 
   useLayoutEffect(() => {
+    if (expandedStateRef.current.resetKey !== resetKey) {
+      expandedStateRef.current = { resetKey, keys: new Set() };
+    }
+    if (pulseTimerRef.current !== null) {
+      window.clearTimeout(pulseTimerRef.current);
+      pulseTimerRef.current = null;
+    }
+    setPulseKey(null);
+    setFindCursor(0);
+    setEarlierMatches([]);
     setLiveThinkingOpen(false);
     setShowTopLoader(false);
-    if (highlightSequence !== null && highlightToken > 0) {
+    if (
+      highlightSequence !== null &&
+      highlightToken > 0 &&
+      handledJumpTokenRef.current !== highlightToken
+    ) {
       setStickToBottom(false);
       return;
     }
@@ -2029,8 +2064,8 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
                 isJumpPulse={isJumpPulse}
                 hasFindTerms={findTerms.length > 0}
                 matchInThinkingOnly={matchInThinkingOnly}
-                initialOpen={expandedStateRef.current.has(vKey)}
-                initialThinkingOpen={expandedStateRef.current.has(`${vKey}:think`)}
+                initialOpen={expandedKeys.has(vKey)}
+                initialThinkingOpen={expandedKeys.has(`${vKey}:think`)}
                 setExpandedFlag={setExpandedFlag}
                 onInspect={onInspect}
                 onInspectImage={onInspectImage}
@@ -2126,7 +2161,7 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
           <button
             type="button"
             className="scroll-jump-btn"
-            onClick={() => scrollToBottom(true)}
+            onClick={() => scrollToBottom()}
           >
             <ArrowDown size={13} />
             Jump to latest

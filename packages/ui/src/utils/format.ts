@@ -40,7 +40,7 @@ const AGENT_REPORT_RE =
 const CHILD_ALERT_RE =
   /^Agent\s+[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\s+(failed|cancelled|unknown):\s*([\s\S]*)$/i;
 const BG_JOB_ALERT_RE =
-  /^(Task|Workflow)\s+job\s+\S+\s+(failed|unknown):\s*([\s\S]*)$/i;
+  /^Task\s+job\s+\S+\s+(failed|unknown):\s*([\s\S]*)$/i;
 
 export interface ChildReportAlert {
   state: "failed" | "cancelled" | "unknown";
@@ -71,15 +71,14 @@ export function parseChildReportAlert(entry: Entry): ChildReportAlert | null {
   }
   const jm = BG_JOB_ALERT_RE.exec(entry.text);
   if (jm) {
-    const kindLabel = jm[1];
-    const state = jm[2].toLowerCase() as "failed" | "unknown";
-    let body = jm[3].trim();
+    const state = jm[1].toLowerCase() as "failed" | "unknown";
+    let body = jm[2].trim();
     body = body.replace(/\nUse job_output with id=\S+[\s\S]*$/i, "").trim();
-    const formatted = formatDelegationMarkdown(kindLabel.toLowerCase(), body);
+    const formatted = formatDelegationMarkdown("task", body);
     return {
       state,
       body: formatted || body,
-      senderName: `${kindLabel} batch`,
+      senderName: "Task batch",
     };
   }
   return null;
@@ -98,20 +97,17 @@ export function resolveAgentThread(
 ): ThreadSummary | null {
   if (!threads.length) return null;
 
-  // 1. Direct sender match (e.g. coordination entries from a child or peer)
   if (entry.sender?.thread) {
     const bySender = threads.find((t) => t.id === entry.sender?.thread);
     if (bySender) return bySender;
   }
 
-  // 2. Explicit UUID inside result text (e.g. "Started agent <uuid>." or "Agent <uuid> ...")
   const idMatch = STARTED_AGENT_ID_RE.exec(entry.text);
   if (idMatch) {
     const byId = threads.find((t) => t.id === idMatch[1]);
     if (byId) return byId;
   }
 
-  // 3. Tool input target / name match (spawn_agent, send_message, read_agent, stop_agent)
   const input = entry.tool?.input_preview;
   if (input) {
     for (const key of ["thread_id", "to", "agent", "name"]) {
@@ -127,7 +123,6 @@ export function resolveAgentThread(
     }
   }
 
-  // 4. Notice text match ("Started agent: <name>" or "Started agent <name>")
   const noticeMatch = /^Started agent:?\s+(.+)$/i.exec(entry.text.trim());
   if (noticeMatch) {
     const needle = noticeMatch[1].trim().toLowerCase();
@@ -272,7 +267,6 @@ function truncateInline(text: string, max = 90): string {
 export interface HumanToolDisplay {
   verb: string;
   target: string;
-  category: "read" | "write" | "shell" | "search" | "agent" | "web" | "other";
 }
 
 export function formatToolTitle(tool: ToolSummary): HumanToolDisplay {
@@ -283,47 +277,43 @@ export function formatToolTitle(tool: ToolSummary): HumanToolDisplay {
 
   switch (tool.name) {
     case "read_file":
-      return { verb: "Read", target: path, category: "read" };
+      return { verb: "Read", target: path };
     case "edit_file":
     case "multi_edit":
-      return { verb: "Edit", target: path, category: "write" };
+      return { verb: "Edit", target: path };
     case "write_file":
-      return { verb: "Write", target: path, category: "write" };
+      return { verb: "Write", target: path };
     case "create_file":
-      return { verb: "Create", target: path, category: "write" };
+      return { verb: "Create", target: path };
     case "bash":
-      return { verb: "Run", target: truncateInline(cmd, 88), category: "shell" };
+      return { verb: "Run", target: truncateInline(cmd, 88) };
     case "grep":
       return {
         verb: "Search",
         target: pattern ? `${truncateInline(pattern, 50)}${path ? ` in ${path}` : ""}` : path,
-        category: "search",
       };
     case "glob":
-      return { verb: "Find", target: pattern || path, category: "search" };
+      return { verb: "Find", target: pattern || path };
     case "list_dir":
-      return { verb: "List", target: path || ".", category: "read" };
+      return { verb: "List", target: path || "." };
     case "lsp": {
       const op = strField(input, "operation");
       return {
         verb: op ? `LSP ${op}` : "LSP",
         target: path || strField(input, "query"),
-        category: "search",
       };
     }
     case "rename_symbol":
       return {
         verb: "Rename",
         target: strField(input, "newName") || path,
-        category: "write",
       };
     case "code_action":
-      return { verb: "Code action", target: path, category: "write" };
+      return { verb: "Code action", target: path };
     case "explore":
       return {
         verb: "Explore",
         target: truncateInline(strField(input, "description", "query"), 72),
-        category: "agent",
       };
     case "task": {
       const tasks = Array.isArray(input.tasks) ? input.tasks : [];
@@ -333,32 +323,28 @@ export function formatToolTitle(tool: ToolSummary): HumanToolDisplay {
           : tasks.length > 1
             ? `${tasks.length} tasks`
             : "";
-      return { verb: "Run task", target: truncateInline(first, 72), category: "agent" };
+      return { verb: "Run task", target: truncateInline(first, 72) };
     }
     case "spawn_agent":
     case "launch_agent":
       return {
         verb: "Spawn agent",
         target: truncateInline(strField(input, "name"), 60),
-        category: "agent",
       };
     case "send_message":
       return {
         verb: "Message",
         target: truncateInline(strField(input, "to", "thread_id"), 60),
-        category: "agent",
       };
     case "wait_message":
       return {
         verb: "Wait for reply",
         target: truncateInline(strField(input, "from"), 60),
-        category: "agent",
       };
     case "wait_agent":
       return {
         verb: "Wait for agent",
         target: truncateInline(strField(input, "thread_id", "agent", "name"), 60),
-        category: "agent",
       };
     case "read_agent":
       return {
@@ -366,70 +352,58 @@ export function formatToolTitle(tool: ToolSummary): HumanToolDisplay {
         target:
           strField(input, "agent") ||
           (Array.isArray(input.agents) ? `${input.agents.length} agents` : ""),
-        category: "agent",
       };
     case "stop_agent":
-      return { verb: "Stop agent", target: strField(input, "name"), category: "agent" };
+      return { verb: "Stop agent", target: strField(input, "name") };
     case "list_agents":
-      return { verb: "List agents", target: "", category: "agent" };
-    case "workflow":
-      return {
-        verb: "Workflow",
-        target: truncateInline(strField(input, "title", "shape"), 64),
-        category: "agent",
-      };
+      return { verb: "List agents", target: "" };
     case "web_search":
       return {
         verb: "Web search",
         target: truncateInline(strField(input, "query"), 72),
-        category: "web",
       };
     case "web_fetch":
       return {
         verb: "Fetch",
         target: truncateInline(strField(input, "url"), 72),
-        category: "web",
       };
     case "memory":
       return {
         verb: `Memory ${strField(input, "action") || "update"}`,
         target: strField(input, "scope"),
-        category: "other",
       };
     case "project_instructions":
-      return { verb: "Project instructions", target: path || ".", category: "read" };
+      return { verb: "Project instructions", target: path || "." };
     case "ask_user":
       return {
         verb: "Ask user",
         target: truncateInline(strField(input, "question"), 72),
-        category: "other",
       };
     case "enter_plan":
-      return { verb: "Enter plan mode", target: "", category: "other" };
+      return { verb: "Enter plan mode", target: "" };
     case "exit_plan":
-      return { verb: "Submit plan", target: "", category: "other" };
+      return { verb: "Submit plan", target: "" };
     case "read_history": {
       const view = strField(input, "view").replace(/_/g, " ");
       const seq = typeof input.sequence === "number" ? `#${input.sequence}` : "";
       const target = [view, seq].filter(Boolean).join(" ");
-      return { verb: "Read history", target, category: "read" };
+      return { verb: "Read history", target };
     }
     case "search_conversation":
       return {
         verb: "Search archive",
         target: truncateInline(strField(input, "query"), 64),
-        category: "search",
       };
     case "read_conversation": {
       const view = strField(input, "view").replace(/_/g, " ");
       const seq = typeof input.sequence === "number" ? `#${input.sequence}` : "";
       const target = [view, seq].filter(Boolean).join(" ");
-      return { verb: "Read archive", target, category: "read" };
+      return { verb: "Read archive", target };
     }
     default: {
       const clean = tool.name.replace(/_/g, " ");
       const verb = clean.charAt(0).toUpperCase() + clean.slice(1);
-      return { verb, target: path || pattern || cmd, category: "other" };
+      return { verb, target: path || pattern || cmd };
     }
   }
 }
@@ -483,7 +457,6 @@ const MARKDOWN_RENDER_TOOLS = new Set([
   "task",
   "explore",
   "read_agent",
-  "workflow",
   "web_fetch",
 ]);
 
@@ -550,59 +523,6 @@ function formatDelegationMarkdown(toolName: string, raw: string): string | null 
     }
   }
 
-  if (toolName === "workflow") {
-    if (!trimmed.startsWith("{")) return trimmed;
-    try {
-      const obj = JSON.parse(trimmed) as {
-        status?: string;
-        error?: string | null;
-        output?: unknown;
-        agents?: Array<{
-          name?: string;
-          status?: string;
-          output?: unknown;
-          note?: string | null;
-        }>;
-      };
-      const parts: string[] = [];
-      if (obj.error) {
-        parts.push(`**Error:** ${obj.error}`);
-      }
-      if (obj.output !== null && obj.output !== undefined) {
-        if (typeof obj.output === "string") {
-          parts.push(obj.output.trim());
-        } else if (
-          typeof obj.output === "object" &&
-          !Array.isArray(obj.output) &&
-          typeof (obj.output as Record<string, unknown>).reduced === "string"
-        ) {
-          parts.push(String((obj.output as Record<string, unknown>).reduced).trim());
-        } else {
-          parts.push(`\`\`\`json\n${JSON.stringify(obj.output, null, 2)}\n\`\`\``);
-        }
-      }
-      if (Array.isArray(obj.agents)) {
-        const failedAgents = obj.agents.filter(
-          (a) => a.status === "failed" || a.status === "cancelled" || a.status === "unknown"
-        );
-        for (const a of failedAgents) {
-          const body =
-            typeof a.output === "string" && a.output.trim()
-              ? a.output.trim()
-              : a.note || "";
-          parts.push(
-            body
-              ? `### ${a.name || "Step"} · ${a.status}\n\n${body}`
-              : `### ${a.name || "Step"} · ${a.status}`
-          );
-        }
-      }
-      if (parts.length > 0) return parts.join("\n\n");
-    } catch {
-      return null;
-    }
-  }
-
   return null;
 }
 
@@ -612,8 +532,7 @@ export function formatToolBody(toolName: string, raw: string, isError: boolean):
   if (
     toolName === "task" ||
     toolName === "explore" ||
-    toolName === "read_agent" ||
-    toolName === "workflow"
+    toolName === "read_agent"
   ) {
     const md = formatDelegationMarkdown(toolName, raw);
     if (md !== null) return md;
@@ -1119,10 +1038,4 @@ export function isFullContrastNotice(entry: Entry): boolean {
     );
   }
   return false;
-}
-
-export function percentile(sorted: number[], p: number): number | null {
-  if (sorted.length === 0) return null;
-  const idx = Math.min(sorted.length - 1, Math.floor((sorted.length - 1) * p));
-  return sorted[idx];
 }

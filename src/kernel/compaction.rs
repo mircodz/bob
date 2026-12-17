@@ -216,13 +216,22 @@ pub(super) fn protected_context(db: &Connection, thread: &ThreadId) -> anyhow::R
         [thread],
         |r| r.get(0),
     )?;
-    let task: Option<(i64,String,String,Option<String>)> = db.query_row(
-        "SELECT s.rowid,s.text,s.source,s.sender FROM submissions s JOIN runs r ON r.id=s.run JOIN contexts c ON c.thread=s.thread WHERE s.thread=?1 AND r.epoch=c.epoch AND s.state IN ('in_use','settled') AND s.source=?2 ORDER BY s.rowid DESC LIMIT 1",
-        params![thread,if parent.is_some(){"coordination"}else{"human"}],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
-    let task = if parent.is_some() {
-        db.query_row("SELECT s.rowid,s.text,s.source,s.sender FROM submissions s JOIN runs r ON r.id=s.run JOIN contexts c ON c.thread=s.thread WHERE s.thread=?1 AND r.epoch=c.epoch AND s.sender=?2 AND s.source='coordination' AND s.state IN ('in_use','settled') ORDER BY s.rowid LIMIT 1",params![thread,parent],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?
+    let task: Option<(i64, String, String, Option<String>)> = if let Some(parent) =
+        parent.as_deref()
+    {
+        db.query_row(
+                "SELECT s.rowid,s.text,s.source,s.sender FROM submissions s JOIN runs r ON r.id=s.run JOIN contexts c ON c.thread=s.thread WHERE s.thread=?1 AND r.epoch=c.epoch AND s.sender=?2 AND s.source='coordination' AND s.state IN ('in_use','settled') ORDER BY s.rowid LIMIT 1",
+                params![thread, parent],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?
     } else {
-        task
+        db.query_row(
+                "SELECT s.rowid,s.text,s.source,s.sender FROM submissions s JOIN runs r ON r.id=s.run JOIN contexts c ON c.thread=s.thread WHERE s.thread=?1 AND r.epoch=c.epoch AND s.state IN ('in_use','settled') AND s.source='human' ORDER BY s.rowid DESC LIMIT 1",
+                [thread],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?
     };
     let mut protected = String::new();
     let mut append = |text: &str, source: &str, sender: Option<&str>, task: bool| {

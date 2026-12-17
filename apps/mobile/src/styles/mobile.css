@@ -1,4 +1,4 @@
-/* Mobile shell layout layered over @bob/ui Studio Fog / D1 Studio Slate tokens */
+/* Mobile shell layout layered over @bob/ui theme tokens */
 
 html,
 body,
@@ -488,10 +488,6 @@ body,
 .mobile-chat-transcript .transcript-inner {
   max-width: 100%;
   min-width: 0;
-}
-
-.mobile-chat-transcript .prompt-deck {
-  padding: 6px 10px 4px;
 }
 
 /* Compact mobile composer */

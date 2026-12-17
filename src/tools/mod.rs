@@ -362,9 +362,21 @@ impl ToolService {
                 .find(&format!("\n\n{}", crate::project_instructions::CONTRACT))
                 .map(|end| outcome.text[..end].to_owned())),
             // The model only needs the short receipt; people see what was written.
-            "create_file" if !outcome.is_error => Ok(tool.invocation.input["content"]
-                .as_str()
-                .map(|content| presentation::diff_preview("", content, 256 * 1024))),
+            "create_file" | "write_file"
+                if !outcome.is_error
+                    && (tool.invocation.name == "create_file"
+                        || matches!(
+                            serde_json::from_value::<Bound>(tool.specification.clone()),
+                            Ok(Bound {
+                                action: Action::Create { .. },
+                                ..
+                            })
+                        )) =>
+            {
+                Ok(tool.invocation.input["content"]
+                    .as_str()
+                    .map(|content| presentation::diff_preview("", content, 256 * 1024)))
+            }
             _ => Ok(None),
         }
     }
@@ -496,11 +508,9 @@ impl ToolService {
         let root = effect_root(&invocation, &workspace)?;
         let root_identity = path_identity(&root)?;
         let action = match invocation.name.as_str() {
-            "create_file" => create::prepare(
-                &root,
-                &serde_json::from_value(invocation.input.clone())?,
-                true,
-            )?,
+            "create_file" => {
+                create::prepare(&root, &serde_json::from_value(invocation.input.clone())?)?
+            }
             "list_dir" | "glob" | "grep" => {
                 let context = crate::project_instructions::DiscoveryContext::from_workspace(
                     &workspace,
@@ -534,7 +544,7 @@ impl ToolService {
                 let absent = matches!(fs::symlink_metadata(&target), Err(error) if error.kind() == std::io::ErrorKind::NotFound);
                 if invocation.name == "write_file" && absent {
                     let input = serde_json::from_value(invocation.input.clone())?;
-                    let action = create::prepare(&root, &input, true)?;
+                    let action = create::prepare(&root, &input)?;
                     return self.finish_prepare(invocation, root, root_identity, action);
                 }
                 let path = workspace_file(&root, &requested)?;

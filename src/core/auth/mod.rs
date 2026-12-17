@@ -363,37 +363,94 @@ pub fn authorize_url(cfg: &AuthCodeConfig, pkce: &Pkce, state: &str) -> String {
 
 /// Receive the authorization code on loopback, validating `state`.
 pub async fn wait_for_callback(port: u16, expected_state: &str) -> anyhow::Result<String> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
-    let (mut sock, _) =
-        tokio::time::timeout(std::time::Duration::from_secs(300), listener.accept())
+    wait_for_callback_on(listener, expected_state).await
+}
+
+async fn wait_for_callback_on(
+    listener: tokio::net::TcpListener,
+    expected_state: &str,
+) -> anyhow::Result<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const MAX_IGNORED_REQUESTS: usize = 8;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
+    let mut ignored = 0usize;
+
+    loop {
+        let (mut sock, _) = tokio::time::timeout_at(deadline, listener.accept())
             .await
             .map_err(|_| anyhow::anyhow!("login timed out waiting for browser redirect"))??;
 
-    let mut buf = vec![0u8; 8192];
-    let n = tokio::time::timeout(std::time::Duration::from_secs(10), sock.read(&mut buf))
-        .await
-        .map_err(|_| anyhow::anyhow!("timed out reading browser login callback"))??;
-    let req = String::from_utf8_lossy(&buf[..n]);
-    let result = callback_code(&req, expected_state);
+        let mut buf = vec![0u8; 8192];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(10), sock.read(&mut buf))
+            .await
+            .map_err(|_| anyhow::anyhow!("timed out reading browser login callback"))??;
+        let req = String::from_utf8_lossy(&buf[..n]);
+        let target = request_target(&req);
+        let route = target.split_once('?').map(|(p, _)| p).unwrap_or(target);
 
-    let body = "<html><body style='font-family:sans-serif'><h2>bob is authorized ✓</h2><p>You can close this tab and return to bob.</p></body></html>";
-    let resp = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        body.len(),
-        body
-    );
-    let _ = sock.write_all(resp.as_bytes()).await;
-    result
+        if n == 0 || route == "/favicon.ico" {
+            if route == "/favicon.ico" {
+                let resp =
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+            ignored += 1;
+            if ignored >= MAX_IGNORED_REQUESTS {
+                anyhow::bail!("too many non-callback requests while waiting for login redirect");
+            }
+            continue;
+        }
+
+        let result = callback_code(&req, expected_state);
+        let (status, body) = match &result {
+            Ok(_) => (
+                "200 OK",
+                "<html><body style='font-family:sans-serif'><h2>bob is authorized ✓</h2><p>You can close this tab and return to bob.</p></body></html>".to_string(),
+            ),
+            Err(err) => (
+                "400 Bad Request",
+                format!(
+                    "<html><body style='font-family:sans-serif'><h2>Authorization failed</h2><p>{}</p><p>You can close this tab and try again in bob.</p></body></html>",
+                    escape_html(&err.to_string()),
+                ),
+            ),
+        };
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = sock.write_all(resp.as_bytes()).await;
+        return result;
+    }
+}
+
+fn request_target(req: &str) -> &str {
+    req.lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .unwrap_or("")
+}
+
+fn escape_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn callback_code(req: &str, expected_state: &str) -> anyhow::Result<String> {
     // First line: GET /callback?code=...&state=... HTTP/1.1
-    let path = req
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .unwrap_or("");
+    let path = request_target(req);
     let query = path.split_once('?').map(|(_, q)| q).unwrap_or("");
     let params: HashMap<String, String> = query
         .split('&')
@@ -865,5 +922,64 @@ mod tests {
         for malformed in [json!({}), json!({"token": null}), json!({"token": 42})] {
             assert!(serde_json::from_value::<Credential>(malformed).is_err());
         }
+    }
+
+    async fn send_http(addr: std::net::SocketAddr, request: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        response
+    }
+
+    #[tokio::test]
+    async fn wait_for_callback_ignores_favicon_and_returns_200_on_valid_callback() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(wait_for_callback_on(listener, "expected-state"));
+
+        let favicon = send_http(addr, "GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(
+            favicon.starts_with("HTTP/1.1 404 Not Found\r\n"),
+            "{favicon}"
+        );
+
+        let callback = send_http(
+            addr,
+            "GET /callback?code=auth-code&state=expected-state HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(callback.starts_with("HTTP/1.1 200 OK\r\n"), "{callback}");
+        assert!(callback.contains("bob is authorized ✓"), "{callback}");
+        assert_eq!(server.await.unwrap().unwrap(), "auth-code");
+    }
+
+    #[tokio::test]
+    async fn wait_for_callback_returns_400_and_escaped_error_html_on_failure() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(wait_for_callback_on(listener, "expected-state"));
+
+        let callback = send_http(
+            addr,
+            "GET /callback?error=%3Cscript%3Ex%3C%2Fscript%3E&state=expected-state HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(
+            callback.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+            "{callback}"
+        );
+        assert!(!callback.contains("bob is authorized"), "{callback}");
+        assert!(!callback.contains("<script>"), "{callback}");
+        assert!(
+            callback.contains("&lt;script&gt;x&lt;/script&gt;"),
+            "{callback}"
+        );
+        assert!(server.await.unwrap().is_err());
     }
 }

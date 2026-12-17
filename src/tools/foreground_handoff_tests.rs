@@ -421,30 +421,58 @@ async fn interrupted_handoff(fixture: &Fixture, stop: bool) {
             },
         )
         .await;
-    }
-    fixture.terminal(&job, JobState::Unknown).await;
-    let held = until(&fixture.handle, &fixture.root.thread, |v| {
-        v.operations.iter().any(|operation| {
-            operation.id == decision.operation && operation.state == OperationState::Unknown
+        fixture.terminal(&job, JobState::Unknown).await;
+        let held = until(&fixture.handle, &fixture.root.thread, |v| {
+            v.operations.iter().any(|operation| {
+                operation.id == decision.operation && operation.state == OperationState::Unknown
+            })
         })
-    })
-    .await;
-    let error = bounded(fixture.handle.command(Command::Resume {
-        id: CommandId::new(),
-        thread: fixture.root.thread.clone(),
-    }))
-    .await
-    .unwrap_err();
-    assert!(error.to_string().contains("resolve unknown operations"));
-    assert_eq!(
-        held.operations
-            .iter()
-            .find(|op| op.id == decision.operation)
-            .unwrap()
-            .state,
-        OperationState::Unknown,
-    );
-    assert!(held.decisions.is_empty());
+        .await;
+        assert_eq!(
+            held.operations
+                .iter()
+                .find(|op| op.id == decision.operation)
+                .unwrap()
+                .state,
+            OperationState::Unknown,
+        );
+        assert!(held.decisions.is_empty());
+        command(
+            &fixture.handle,
+            Command::Resume {
+                id: CommandId::new(),
+                thread: fixture.root.thread.clone(),
+            },
+        )
+        .await;
+        let resolved = until(&fixture.handle, &fixture.root.thread, |v| {
+            v.operations.iter().any(|operation| {
+                operation.id == decision.operation && operation.state == OperationState::Resolved
+            })
+        })
+        .await;
+        assert!(resolved.decisions.is_empty());
+        assert_eq!(
+            bounded(fixture.handle.jobs(fixture.root.session.clone()))
+                .await
+                .unwrap()[0]
+                .state,
+            JobState::Cancelled,
+        );
+    } else {
+        fixture.terminal(&job, JobState::Failed).await;
+        let snapshot = view(&fixture.handle, &fixture.root.thread).await;
+        assert_eq!(
+            snapshot
+                .operations
+                .iter()
+                .find(|op| op.id == decision.operation)
+                .unwrap()
+                .state,
+            OperationState::Done,
+        );
+        assert!(snapshot.decisions.is_empty());
+    }
     let output: Value = serde_json::from_str(&fixture.output(&job.id).await).unwrap();
     assert_eq!(
         output["outcome"],
@@ -462,7 +490,8 @@ async fn interrupted_handoff(fixture: &Fixture, stop: bool) {
     fixture.assert_single_handoff(&decision, &job).await;
     let observed = fixture.executor.observed.lock().unwrap();
     assert_eq!(observed.outcomes.len(), 1);
-    assert!(observed.outcomes[0].is_error && observed.outcomes[0].interrupted);
+    assert!(observed.outcomes[0].is_error);
+    assert_eq!(observed.outcomes[0].interrupted, stop);
 }
 
 #[tokio::test]

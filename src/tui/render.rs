@@ -15,6 +15,7 @@ pub(super) struct InspectorCache {
 pub(super) struct RenderCache {
     pub key: u64,
     pub rows: Vec<Row>,
+    pub durable_len: usize,
     pub more_above: bool,
     pub more_below: bool,
     layouts: Layouts,
@@ -125,7 +126,7 @@ pub(super) struct Row {
     pub hit: HitAction,
 }
 /// Collapsible reasoning shown above an assistant reply; click toggles it.
-/// Collapsed it is one line: the header followed by the start of the reasoning.
+/// Collapsed it shows only the header.
 fn thinking_rows(rows: &mut Vec<Row>, sequence: i64, thinking: &str, expanded: bool, width: u16) {
     thinking_rows_with_indent(rows, sequence, thinking, expanded, width, 0, true);
 }
@@ -1016,8 +1017,6 @@ fn entry_rows_with_attempt(
                 Vec::new()
             }
         }
-        EntryKind::Assistant if entry.text.trim().is_empty() && !entry.is_preview => return rows,
-        EntryKind::Assistant => markdown::markdown(&entry.text),
         EntryKind::Submission => {
             append(
                 &mut rows,
@@ -1229,6 +1228,7 @@ fn error_rows(error: &str, width: u16) -> Vec<Row> {
 }
 
 pub(super) fn draw(frame: &mut Frame, app: &mut App) {
+    app.last_lsp_stamp = app.lsp_stamp();
     app.focus_active_prompt();
     let area = frame.area();
     app.size = area;
@@ -1517,7 +1517,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
                         };
                         match style.filter(|_| !inspector.pending) {
                             Some(style) => {
-                                lines.extend(output_style::lines(&style, &safe(&inspector.text)))
+                                lines.extend(output_style::lines(&style, &inspector.text))
                             }
                             None => lines.extend(
                                 safe(&inspector.text)
@@ -1585,7 +1585,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
         let mut layouts = None;
         let mut builds = 0u32;
         let top = loop {
-            let current = match cache.take() {
+            let mut current = match cache.take() {
                 Some(current) => current,
                 None => {
                     let scale = 1usize << builds.min(10);
@@ -1607,6 +1607,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
                         &mut layouts,
                     );
                     pane.viewport.rows = rows.iter().map(|row| row.anchor.clone()).collect();
+                    let durable_len = rows.len();
                     #[cfg(test)]
                     {
                         pane.render_builds += 1;
@@ -1614,6 +1615,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
                     RenderCache {
                         key,
                         rows,
+                        durable_len,
                         more_above,
                         more_below,
                         layouts,
@@ -1633,6 +1635,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
             } else {
                 activity_rows.as_slice()
             };
+            pane.viewport.rows.truncate(current.durable_len);
             if pane.viewport.rows.len() > durable_rows.len() {
                 pane.viewport.rows.truncate(durable_rows.len());
             } else if pane.viewport.rows.len() < durable_rows.len() {
@@ -1641,6 +1644,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
                     .rows
                     .extend(durable_rows[start..].iter().map(|row| row.anchor.clone()));
             }
+            current.durable_len = durable_rows.len();
             pane.viewport.rows.extend(
                 live_rows
                     .iter()
@@ -1706,7 +1710,8 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
         pane.rendered = Some(cache);
         if pane.viewport.anchor.is_some() && transcript_area.height > 0 {
             let label = " Reading · Shift+↓ to follow ";
-            let width = (label.len() as u16).min(transcript_area.width);
+            let width =
+                (unicode_width::UnicodeWidthStr::width(label) as u16).min(transcript_area.width);
             frame.render_widget(
                 Paragraph::new(label).style(text().fg(Palette::DIM()).bg(Palette::INPUT_BG())),
                 Rect::new(

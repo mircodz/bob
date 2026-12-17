@@ -69,10 +69,10 @@ impl LspService {
              json!({"operation":{"type":"string","enum":["diagnostics","definition","references","hover","implementation","document_symbols","workspace_symbols"]},"filePath":file,"path":file,"line":position,"character":position,"query":{"type":"string"},"severity":{"type":"string","enum":["error","warning","all"]}}), vec!["operation"]),
             ("rename_symbol", EffectClass::Write,
              "Rename a symbol across the workspace via a configured language server. Give any occurrence using 1-based line and column, plus newName. Prepares exact validated file changes for approval; rejects stale snapshots, unsupported resource operations, and external targets. Returns changed-file diffs.",
-             json!({"filePath":file,"line":position,"character":position,"newName":{"type":"string","minLength":1}}), vec!["filePath","line","character","newName"]),
+             json!({"filePath":file,"path":file,"line":position,"character":position,"newName":{"type":"string","minLength":1}}), vec!["line","character","newName"]),
             ("code_action", EffectClass::Write,
              "List or apply configured language-server code actions at a 1-based position or range. Omit apply to list titles and kinds; set apply to an exact unique title to prepare validated file edits. End positions default to the start. Server commands and disabled actions are rejected; only direct workspace edits can be applied.",
-             json!({"filePath":file,"line":position,"character":position,"endLine":position,"endCharacter":position,"apply":{"type":"string"}}), vec!["filePath","line","character"]),
+             json!({"filePath":file,"path":file,"line":position,"character":position,"endLine":position,"endCharacter":position,"apply":{"type":"string"}}), vec!["line","character"]),
         ].into_iter().map(|(name,effect,description,properties,required)| ToolDescriptor {
             spec: ToolSpec { name:name.into(), description:description.into(), input_schema:json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}) }, effect,
         }).collect()
@@ -1286,6 +1286,32 @@ mod tests {
             &json!({"filePath":"a.rs","line":1,"character":1}),
         )
         .unwrap();
+        validate_input(
+            "code_action",
+            &json!({"path":"a.rs","line":1,"character":1}),
+        )
+        .unwrap();
+        validate_input(
+            "rename_symbol",
+            &json!({"path":"a.rs","line":1,"character":1,"newName":"b"}),
+        )
+        .unwrap();
+        assert!(validate_input("code_action", &json!({"line":1,"character":1})).is_err());
+        assert!(validate_input(
+            "rename_symbol",
+            &json!({"line":1,"character":1,"newName":"b"})
+        )
+        .is_err());
+        for descriptor in &descriptors[1..] {
+            assert!(descriptor.spec.input_schema["properties"]
+                .get("path")
+                .is_some());
+            assert!(!descriptor.spec.input_schema["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "filePath"));
+        }
     }
 
     #[tokio::test]

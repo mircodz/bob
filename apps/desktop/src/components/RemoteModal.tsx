@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Check,
   Copy,
@@ -10,7 +10,6 @@ import {
   ShieldCheck,
   Smartphone,
   Trash2,
-  X,
 } from "lucide-react";
 import {
   api,
@@ -22,8 +21,6 @@ import { formatRelativeTime } from "../utils/format";
 
 interface RemoteModalProps {
   onStatusChange?: (status: RemoteStatusDto) => void;
-  onClose?: () => void;
-  embedded?: boolean;
 }
 
 function shortId(id: string): string {
@@ -36,11 +33,7 @@ function formatCountdown(secs: number): string {
   return `${m}:${s.toString().padStart(2, "0")}`;
 }
 
-export const RemoteModal: React.FC<RemoteModalProps> = ({
-  onStatusChange,
-  onClose,
-  embedded = false,
-}) => {
+export const RemoteModal: React.FC<RemoteModalProps> = ({ onStatusChange }) => {
   const [status, setStatus] = useState<RemoteStatusDto | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
@@ -51,26 +44,40 @@ export const RemoteModal: React.FC<RemoteModalProps> = ({
   const [copied, setCopied] = useState(false);
   const [justPaired, setJustPaired] = useState<RemoteDeviceDto | null>(null);
 
+  const onStatusChangeRef = useRef(onStatusChange);
+  onStatusChangeRef.current = onStatusChange;
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
   const refresh = useCallback(async () => {
     try {
       const s = await api.remoteStatus();
       setStatus(s);
-      onStatusChange?.(s);
+      onStatusChangeRef.current?.(s);
     } catch (err) {
       setError(String(err));
     } finally {
       setLoading(false);
     }
-  }, [onStatusChange]);
+  }, []);
 
   useEffect(() => {
     void refresh();
   }, [refresh]);
 
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | null = null;
     api
       .onRemotePairEvent((ev) => {
+        if (disposed) return;
         if (ev.kind === "paired") {
           setTicket(null);
           setRemainingSecs(0);
@@ -88,9 +95,12 @@ export const RemoteModal: React.FC<RemoteModalProps> = ({
         }
       })
       .then((fn) => {
-        unlisten = fn;
-      });
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
     return () => {
+      disposed = true;
       unlisten?.();
       void api.remoteCancelPair().catch(() => {});
     };
@@ -113,7 +123,7 @@ export const RemoteModal: React.FC<RemoteModalProps> = ({
         ? await api.remoteStop()
         : await api.remoteStart();
       setStatus(next);
-      onStatusChange?.(next);
+      onStatusChangeRef.current?.(next);
       if (!next.running) {
         setTicket(null);
         setRemainingSecs(0);
@@ -154,7 +164,13 @@ export const RemoteModal: React.FC<RemoteModalProps> = ({
     try {
       await navigator.clipboard.writeText(ticket.url);
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 2000);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 2000);
     } catch {
       setError("Could not copy to clipboard — select the link below manually.");
     }
@@ -167,7 +183,7 @@ export const RemoteModal: React.FC<RemoteModalProps> = ({
     try {
       const next = await api.remoteRevokeDevice(dev.endpoint_id);
       setStatus(next);
-      onStatusChange?.(next);
+      onStatusChangeRef.current?.(next);
     } catch (err) {
       setError(String(err));
     } finally {
@@ -182,7 +198,7 @@ export const RemoteModal: React.FC<RemoteModalProps> = ({
     try {
       const next = await api.remoteSetService(!status.service_installed);
       setStatus(next);
-      onStatusChange?.(next);
+      onStatusChangeRef.current?.(next);
     } catch (err) {
       setError(String(err));
     } finally {
@@ -190,12 +206,8 @@ export const RemoteModal: React.FC<RemoteModalProps> = ({
     }
   };
 
-  const content = (
-    <div
-      className={embedded ? "settings-panel-stack" : "modal-card"}
-      style={embedded ? undefined : { maxWidth: 540, maxHeight: "86vh", overflowY: "auto" }}
-      onClick={embedded ? undefined : (e) => e.stopPropagation()}
-    >
+  return (
+    <div className="settings-panel-stack">
       <div
         style={{
           display: "flex",
@@ -210,16 +222,6 @@ export const RemoteModal: React.FC<RemoteModalProps> = ({
           <Smartphone size={15} color="var(--accent)" />
           Remote Control &amp; Phone Pairing
         </h2>
-        {!embedded && onClose && (
-          <button
-            type="button"
-            className="btn-ghost"
-            style={{ width: 26, height: 26, padding: 0 }}
-            onClick={onClose}
-          >
-            <X size={15} />
-          </button>
-        )}
       </div>
 
         <p
@@ -636,12 +638,5 @@ export const RemoteModal: React.FC<RemoteModalProps> = ({
           </>
         )}
       </div>
-  );
-
-  if (embedded) return content;
-  return (
-    <div className="modal-backdrop" onClick={onClose}>
-      {content}
-    </div>
   );
 };

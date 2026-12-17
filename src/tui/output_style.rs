@@ -35,6 +35,8 @@ pub(super) fn kind(tool: &str, input: &Value, page: &str) -> Kind {
 }
 
 pub(super) fn lines(kind: &Kind, page: &str) -> Vec<Line<'static>> {
+    let clean = bob::ui::sanitize::safe_display_text(page);
+    let page = clean.as_ref();
     if page.len() > STYLED_BYTES {
         return plain(page);
     }
@@ -151,6 +153,14 @@ mod tests {
             lines[1]
         );
         assert!(shown(&lines).ends_with("limit to read further]"));
+        assert_eq!(lines[0].spans[0].style.fg, Some(Palette::FAINT()));
+
+        let dirty = "\x1b[31m     1\t\x1b]0;title\x07fn main() {\x1b[0m\n     2\t    let x = 1;";
+        let sanitized = super::lines(&kind, dirty);
+        assert_eq!(sanitized.len(), 2);
+        assert_eq!(sanitized[0].spans[0].style.fg, Some(Palette::FAINT()));
+        assert!(sanitized[0].to_string().starts_with("     1  fn main() {"));
+        assert!(!shown(&sanitized).contains('\x1b'));
     }
 
     #[test]

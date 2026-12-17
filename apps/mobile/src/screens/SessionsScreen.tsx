@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   BarChart3,
   ChevronDown,
@@ -84,15 +84,23 @@ export const SessionsScreen: React.FC<SessionsScreenProps> = ({
     return buckets.size > 1 ? Array.from(buckets.values()) : null;
   }, [bootstrap?.workspace_groups, search, sessions]);
 
+  const statsReqIdRef = useRef(0);
+  const sessionsReqIdRef = useRef(0);
+
   const loadStats = useCallback(async (days: number | null) => {
+    const reqId = ++statsReqIdRef.current;
     setStatsLoading(true);
     try {
       const s = await remoteApi.getStats(days);
-      setStats(s);
+      if (statsReqIdRef.current === reqId) {
+        setStats(s);
+      }
     } catch {
       // ignore transient errors
     } finally {
-      setStatsLoading(false);
+      if (statsReqIdRef.current === reqId) {
+        setStatsLoading(false);
+      }
     }
   }, []);
 
@@ -103,28 +111,42 @@ export const SessionsScreen: React.FC<SessionsScreenProps> = ({
   }, [statsOpen, statsDays, connection.state, loadStats]);
 
   const loadSessions = useCallback(async (query?: string) => {
+    const reqId = ++sessionsReqIdRef.current;
     setLoading(true);
     setError(null);
     try {
       if (!query?.trim()) {
         const boot = await remoteApi.getBootstrap();
+        if (sessionsReqIdRef.current !== reqId) return;
         setBootstrap(boot);
         setSessions(boot.sessions.sessions);
         setActiveIds(new Set(boot.active_session_ids));
         setNewWorkspace((prev) => prev || boot.default_workspace || boot.workspaces[0] || "");
       } else {
         const list = await remoteApi.listSessions({ search: query.trim(), limit: 50 });
+        if (sessionsReqIdRef.current !== reqId) return;
         setSessions(list.page.sessions);
         setActiveIds(new Set(list.active_session_ids));
       }
     } catch (err) {
-      setError(String(err));
+      if (sessionsReqIdRef.current === reqId) {
+        setError(String(err));
+      }
     } finally {
-      setLoading(false);
+      if (sessionsReqIdRef.current === reqId) {
+        setLoading(false);
+      }
     }
   }, []);
 
-  const initialLoadDone = React.useRef(false);
+  const initialLoadDone = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      statsReqIdRef.current += 1;
+      sessionsReqIdRef.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     if (connection.state !== "connected") return;
@@ -220,7 +242,14 @@ export const SessionsScreen: React.FC<SessionsScreenProps> = ({
                 type="button"
                 className="mobile-btn subtle"
                 style={{ height: 30, padding: "0 10px", fontSize: 12 }}
-                onClick={() => onReconnect()}
+                onClick={async () => {
+                  setError(null);
+                  try {
+                    await onReconnect();
+                  } catch (err) {
+                    setError(String(err));
+                  }
+                }}
               >
                 Reconnect
               </button>

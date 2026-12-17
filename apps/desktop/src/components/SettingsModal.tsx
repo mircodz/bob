@@ -38,7 +38,6 @@ interface SettingsModalProps {
   sessionId?: string | null;
   sessionTitle?: string | null;
   threadId?: string | null;
-  isLive: boolean;
   onOpenFullDiagnostics?: () => void;
   voiceStatus: VoiceStatusDto | null;
   voiceInstallProgress: VoiceInstallProgressDto | null;
@@ -138,9 +137,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     [`${mod},`, "Open Settings"],
     [`${mod}K`, "Command Palette"],
     [`${mod}N`, "New Session"],
+    [`${mod}W`, "Close Active Tab"],
+    [`${mod}1–9`, "Switch Session Tab"],
     [`${mod}B`, "Toggle Sessions Sidebar"],
     [`${mod}F`, "Find in Thread"],
-    ["Ctrl+T", "Toggle Agents Sidebar"],
+    ["Ctrl+T", "Toggle Side Panel"],
     ["Ctrl+R", "Start / Stop Voice Dictation"],
     [isMac ? "⌘↵ / ⌥↵" : "Ctrl+↵ / Alt+↵", "Steer Model Immediately"],
     ["Esc", "Close Overlay / Stop Active Turn"],
@@ -284,7 +285,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <McpModal
                 workspace={workspace}
                 sessionId={sessionId}
-                embedded
               />
             )}
 
@@ -294,14 +294,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 progress={voiceInstallProgress}
                 workspace={workspace}
                 onStatusChange={onVoiceStatusChange}
-                embedded
               />
             )}
 
             {tab === "remote" && (
               <RemoteModal
                 onStatusChange={onRemoteStatusChange}
-                embedded
               />
             )}
 

@@ -411,8 +411,9 @@ impl Theme {
         }
     }
 
-    pub fn by_name(name: &str) -> Theme {
-        match name.to_ascii_lowercase().as_str() {
+    pub fn parse(name: &str) -> Option<Theme> {
+        Some(match name.to_ascii_lowercase().as_str() {
+            "dark" => Theme::dark(),
             "light" => Theme::light(),
             "catppuccin" | "catppuccin-mocha" | "mocha" => Theme::catppuccin(),
             "catppuccin-macchiato" | "macchiato" => Theme::catppuccin_macchiato(),
@@ -423,8 +424,12 @@ impl Theme {
             "solarized-light" => Theme::solarized_light(),
             "github" | "github-dark" => Theme::github_dark(),
             "github-light" => Theme::github_light(),
-            _ => Theme::dark(),
-        }
+            _ => return None,
+        })
+    }
+
+    pub fn by_name(name: &str) -> Theme {
+        Self::parse(name).unwrap_or_else(Theme::dark)
     }
 
     pub const NAMES: &'static [&'static str] = &[

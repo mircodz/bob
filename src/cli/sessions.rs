@@ -204,7 +204,7 @@ impl PickerState {
     }
 
     fn key(&mut self, key: KeyEvent, filtered: &[usize]) -> Option<Action> {
-        if key.kind != KeyEventKind::Press {
+        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
             return None;
         }
         match (key.code, key.modifiers) {

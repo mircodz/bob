@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -76,6 +76,9 @@ export const JobsModal: React.FC<JobsModalProps> = ({
     () => sortedJobs.find((j) => j.id === selectedId) ?? sortedJobs[0] ?? null,
     [selectedId, sortedJobs]
   );
+  const selectedJobRef = useRef<JobSummary | null>(selectedJob);
+  selectedJobRef.current = selectedJob;
+  const outputReqIdRef = useRef(0);
 
   useEffect(() => {
     if (initialJobId) {
@@ -85,39 +88,53 @@ export const JobsModal: React.FC<JobsModalProps> = ({
 
   const loadOutput = useCallback(
     async (job: JobSummary | null, silent = false) => {
+      const reqId = ++outputReqIdRef.current;
       if (!job) {
         setOutput("");
+        setLoadingOutput(false);
         return;
       }
       if (mode !== "live") {
         setOutput(job.result || "(Attach live session to read retained job output)");
+        setLoadingOutput(false);
         return;
       }
       if (!silent) setLoadingOutput(true);
       try {
         const text = await api.getJobOutput(job.id, sessionId);
-        setOutput(text || job.result || "(No output yet)");
+        if (outputReqIdRef.current === reqId) {
+          setOutput(text || job.result || "(No output yet)");
+        }
       } catch (e) {
-        setOutput(job.result || `Unable to fetch job output: ${String(e)}`);
+        if (outputReqIdRef.current === reqId) {
+          setOutput(job.result || `Unable to fetch job output: ${String(e)}`);
+        }
       } finally {
-        if (!silent) setLoadingOutput(false);
+        if (!silent && outputReqIdRef.current === reqId) {
+          setLoadingOutput(false);
+        }
       }
     },
     [mode, sessionId]
   );
 
+  const selectedJobId = selectedJob?.id ?? null;
+  const selectedJobState = selectedJob?.state ?? null;
+
   useEffect(() => {
-    void loadOutput(selectedJob, false);
-  }, [loadOutput, selectedJob?.id, selectedJob?.state]);
+    void loadOutput(selectedJobRef.current, false);
+  }, [loadOutput, selectedJobId, selectedJobState]);
 
   // Poll output smoothly while the selected job is still active.
   useEffect(() => {
-    if (!selectedJob || !isJobActive(selectedJob.state) || mode !== "live") return;
+    if (!selectedJobId || !selectedJobState || !isJobActive(selectedJobState) || mode !== "live") {
+      return;
+    }
     const timer = window.setInterval(() => {
-      void loadOutput(selectedJob, true);
+      void loadOutput(selectedJobRef.current, true);
     }, 1500);
     return () => window.clearInterval(timer);
-  }, [loadOutput, mode, selectedJob]);
+  }, [loadOutput, mode, selectedJobId, selectedJobState]);
 
   return (
     <div className="modal-backdrop" onClick={onClose}>

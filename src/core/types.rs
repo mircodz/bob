@@ -1,3 +1,3 @@
-//! Shared provider-agnostic types from `bob-types`.
+//! Shared provider-agnostic types from `crate::types`.
 
 pub use crate::types::*;

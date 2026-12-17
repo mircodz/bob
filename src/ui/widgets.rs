@@ -89,57 +89,6 @@ pub fn keep_visible(scroll: usize, selected: usize, height: usize, len: usize) -
     scroll.min(len.saturating_sub(height))
 }
 
-#[derive(Clone, Copy)]
-pub enum SelectionMove {
-    Previous,
-    Next,
-    First,
-    Last,
-    Nearest,
-}
-
-pub fn eligible_selection(
-    current: Option<usize>,
-    eligible: &[usize],
-    movement: SelectionMove,
-) -> Option<usize> {
-    let first = *eligible.first()?;
-    let last = *eligible.last()?;
-    let Some(current) = current else {
-        return Some(if matches!(movement, SelectionMove::Last) {
-            last
-        } else {
-            first
-        });
-    };
-    Some(match movement {
-        SelectionMove::First => first,
-        SelectionMove::Last => last,
-        SelectionMove::Previous => eligible
-            .iter()
-            .rev()
-            .copied()
-            .find(|row| *row < current)
-            .unwrap_or(first),
-        SelectionMove::Next => eligible
-            .iter()
-            .copied()
-            .find(|row| *row > current)
-            .unwrap_or(last),
-        SelectionMove::Nearest => eligible
-            .iter()
-            .copied()
-            .min_by_key(|row| row.abs_diff(current))
-            .unwrap_or(first),
-    })
-}
-
-pub fn scroll_offset(scroll: usize, delta: isize, len: usize, height: usize) -> usize {
-    scroll
-        .saturating_add_signed(delta)
-        .min(len.saturating_sub(height))
-}
-
 pub fn fit_text(text: &str, width: usize) -> String {
     use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
     if text.width() <= width {

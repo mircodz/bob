@@ -2,6 +2,7 @@
 
 mod bridge;
 mod dto;
+mod pty;
 
 use bob::kernel::{
     ApprovalOptions, AttachmentData, ContentSearchPage, Diagnosis, MetadataSnapshot,
@@ -17,7 +18,9 @@ use dto::{
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tauri::{window::Color, AppHandle, Manager, State, Theme, WebviewWindow, WindowEvent};
+use tauri::{
+    window::Color, AppHandle, Manager, RunEvent, State, Theme, WebviewWindow, WindowEvent,
+};
 
 type CmdResult<T> = Result<T, String>;
 
@@ -904,6 +907,58 @@ async fn write_config_file(
 }
 
 #[tauri::command]
+async fn pty_spawn(
+    app: AppHandle,
+    pty: State<'_, Arc<pty::PtyManager>>,
+    id: String,
+    workspace: String,
+    cols: u16,
+    rows: u16,
+) -> CmdResult<pty::PtySpawnDto> {
+    let pty = Arc::clone(pty.inner());
+    tokio::task::spawn_blocking(move || pty.spawn(app, id, &workspace, cols, rows))
+        .await
+        .map_err(|e| format!("pty spawn task failed: {e}"))?
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn pty_write(
+    pty: State<'_, Arc<pty::PtyManager>>,
+    id: String,
+    data: String,
+) -> CmdResult<()> {
+    let pty = Arc::clone(pty.inner());
+    tokio::task::spawn_blocking(move || pty.write(&id, &data))
+        .await
+        .map_err(|e| format!("pty write task failed: {e}"))?
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn pty_resize(
+    pty: State<'_, Arc<pty::PtyManager>>,
+    id: String,
+    cols: u16,
+    rows: u16,
+) -> CmdResult<()> {
+    let pty = Arc::clone(pty.inner());
+    tokio::task::spawn_blocking(move || pty.resize(&id, cols, rows))
+        .await
+        .map_err(|e| format!("pty resize task failed: {e}"))?
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn pty_kill(pty: State<'_, Arc<pty::PtyManager>>, id: String) -> CmdResult<()> {
+    let pty = Arc::clone(pty.inner());
+    tokio::task::spawn_blocking(move || pty.kill(&id))
+        .await
+        .map_err(|e| format!("pty kill task failed: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
 fn sync_window_theme(window: WebviewWindow, theme: String) -> CmdResult<()> {
     let (tauri_theme, bg) = if theme == "light" {
         (Theme::Light, Color(239, 241, 245, 255))
@@ -982,11 +1037,15 @@ fn ensure_helper_env() {
 fn main() {
     ensure_helper_env();
     let state = Arc::new(DesktopState::new().expect("initialize bob desktop state"));
+    let pty_manager = Arc::new(pty::PtyManager::new());
     let state_for_close = state.clone();
+    let pty_for_close = pty_manager.clone();
+    let pty_for_exit = pty_manager.clone();
 
     let closing = Arc::new(AtomicBool::new(false));
     tauri::Builder::default()
         .manage(state)
+        .manage(pty_manager)
         .setup(|app| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_background_color(Some(Color(23, 27, 34, 255)));
@@ -1003,8 +1062,10 @@ fn main() {
                 if !closing.swap(true, Ordering::SeqCst) {
                     api.prevent_close();
                     let state = state_for_close.clone();
+                    let pty = pty_for_close.clone();
                     let handle = window.app_handle().clone();
                     tauri::async_runtime::spawn(async move {
+                        let _ = tokio::task::spawn_blocking(move || pty.kill_all()).await;
                         state.shutdown().await;
                         handle.exit(0);
                     });
@@ -1087,6 +1148,10 @@ fn main() {
             reload_mcp_servers,
             read_config_file,
             write_config_file,
+            pty_spawn,
+            pty_write,
+            pty_resize,
+            pty_kill,
             send_notification,
             sync_window_theme,
             window_minimize,
@@ -1094,6 +1159,11 @@ fn main() {
             window_is_maximized,
             window_close,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running bob desktop");
+        .build(tauri::generate_context!())
+        .expect("error while building bob desktop")
+        .run(move |_app_handle, event| {
+            if let RunEvent::Exit = event {
+                pty_for_exit.kill_all();
+            }
+        });
 }

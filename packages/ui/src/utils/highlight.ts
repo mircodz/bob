@@ -167,7 +167,6 @@ function span(cls: string, raw: string): string {
 }
 
 function highlightDoubleQuoted(raw: string): string {
-  // raw includes surrounding "..."
   let out = '<span class="hljs-string">';
   let i = 0;
   let buf = "";
@@ -223,7 +222,6 @@ function highlightShell(code: string, depth = 0): string {
   while (i < n) {
     const ch = code[i];
 
-    // Whitespace
     if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
       let j = i + 1;
       while (j < n && (code[j] === " " || code[j] === "\t" || code[j] === "\r" || code[j] === "\n")) {
@@ -240,7 +238,6 @@ function highlightShell(code: string, depth = 0): string {
       continue;
     }
 
-    // Comment at token boundary
     if (ch === "#") {
       const nl = code.indexOf("\n", i);
       const end = nl === -1 ? n : nl;
@@ -249,7 +246,6 @@ function highlightShell(code: string, depth = 0): string {
       continue;
     }
 
-    // Operators & control punctuation
     if (
       (ch === "&" && code[i + 1] === "&") ||
       (ch === "|" && code[i + 1] === "|") ||
@@ -285,7 +281,6 @@ function highlightShell(code: string, depth = 0): string {
       continue;
     }
 
-    // Single-quoted string
     if (ch === "'") {
       const end = code.indexOf("'", i + 1);
       const stop = end === -1 ? n : end + 1;
@@ -302,7 +297,6 @@ function highlightShell(code: string, depth = 0): string {
       continue;
     }
 
-    // Double-quoted string
     if (ch === '"') {
       let j = i + 1;
       while (j < n) {
@@ -329,7 +323,6 @@ function highlightShell(code: string, depth = 0): string {
       continue;
     }
 
-    // Variable expansion outside quotes ($HOME, ${FOO})
     if (ch === "$" && i + 1 < n) {
       if (code[i + 1] === "{") {
         const end = code.indexOf("}", i + 2);
@@ -351,13 +344,12 @@ function highlightShell(code: string, depth = 0): string {
       }
     }
 
-    // Env var assignment (NAME=value) when expecting a command (or after export/local/env)
     if (expectCommand || currentCmd === "export" || currentCmd === "local" || currentCmd === "env") {
       const envMatch = /^([A-Za-z_][A-Za-z0-9_]*)=/.exec(code.slice(i));
       if (envMatch) {
         out += span("sh-env", envMatch[1]) + span("sh-op", "=");
         i += envMatch[0].length;
-        // Parse the right-hand value (quoted or unquoted word) while keeping expectCommand = true
+        // Keep expectCommand unchanged so leading NAME=val prefixes still highlight the command
         if (i < n && code[i] === '"') {
           let j = i + 1;
           while (j < n) {
@@ -393,7 +385,6 @@ function highlightShell(code: string, depth = 0): string {
       }
     }
 
-    // Bare word (command, keyword, flag, number, or path/arg)
     let j = i;
     while (j < n && !/[\s|;&()<>'"]/.test(code[j])) {
       if (code[j] === "\\" && j + 1 < n) {

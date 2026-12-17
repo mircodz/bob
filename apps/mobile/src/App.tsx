@@ -74,30 +74,38 @@ export const App: React.FC = () => {
 
   // Initial load: fetch paired machines and auto-connect to the last used one
   useEffect(() => {
+    let disposed = false;
     let unlistenConn: (() => void) | null = null;
     let unlistenStatus: (() => void) | null = null;
 
     remoteApi
       .onConnectionState((ev) => {
-        setConnection(ev);
+        if (!disposed) setConnection(ev);
       })
       .then((fn) => {
-        unlistenConn = fn;
-      });
+        if (disposed) fn();
+        else unlistenConn = fn;
+      })
+      .catch(() => {});
 
     remoteApi
       .onSessionStatus((ev) => {
-        setSessionStatuses((prev) => ({ ...prev, [ev.session_id]: ev }));
+        if (!disposed) {
+          setSessionStatuses((prev) => ({ ...prev, [ev.session_id]: ev }));
+        }
       })
       .then((fn) => {
-        unlistenStatus = fn;
-      });
+        if (disposed) fn();
+        else unlistenStatus = fn;
+      })
+      .catch(() => {});
 
     (async () => {
       const [list, status] = await Promise.all([
         refreshMachines(),
         remoteApi.connectionStatus().catch(() => null),
       ]);
+      if (disposed) return;
       if (status && status.state === "connected") {
         setConnection(status);
         setRoute({ kind: "sessions" });
@@ -111,13 +119,14 @@ export const App: React.FC = () => {
         } catch {}
         const target =
           list.find((m) => m.endpoint_id === preferred) ?? list[0];
-        if (target) {
+        if (target && !disposed) {
           connectToMachine(target.endpoint_id).catch(() => {});
         }
       }
     })();
 
     return () => {
+      disposed = true;
       unlistenConn?.();
       unlistenStatus?.();
     };

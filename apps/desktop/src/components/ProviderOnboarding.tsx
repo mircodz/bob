@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
   Check,
@@ -120,6 +120,26 @@ export const ProviderOnboarding: React.FC<ProviderOnboardingProps> = ({
   const [savingKey, setSavingKey] = useState(false);
 
   const isMac = navigator.platform.toLowerCase().includes("mac");
+  const onAuthenticatedRef = useRef(onAuthenticated);
+  onAuthenticatedRef.current = onAuthenticated;
+  const mountedRef = useRef(true);
+  const authTimerRef = useRef<number | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (authTimerRef.current !== null) {
+        window.clearTimeout(authTimerRef.current);
+        authTimerRef.current = null;
+      }
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -130,9 +150,13 @@ export const ProviderOnboarding: React.FC<ProviderOnboardingProps> = ({
         if (event.kind === "completed") {
           setError(null);
           setConnectedProvider(event.provider);
-          window.setTimeout(() => {
-            if (active) {
-              onAuthenticated(event.status);
+          if (authTimerRef.current !== null) {
+            window.clearTimeout(authTimerRef.current);
+          }
+          authTimerRef.current = window.setTimeout(() => {
+            authTimerRef.current = null;
+            if (active && mountedRef.current) {
+              onAuthenticatedRef.current(event.status);
             }
           }, 420);
         } else if (event.kind === "error") {
@@ -150,7 +174,7 @@ export const ProviderOnboarding: React.FC<ProviderOnboardingProps> = ({
       if (unlisten) unlisten();
       void api.providerCancelLogin().catch(() => {});
     };
-  }, [onAuthenticated]);
+  }, []);
 
   const startOAuth = useCallback(async (provider: OAuthProviderId) => {
     setSelectedProvider(provider);
@@ -188,8 +212,15 @@ export const ProviderOnboarding: React.FC<ProviderOnboardingProps> = ({
     navigator.clipboard
       ?.writeText(login.user_code)
       .then(() => {
+        if (!mountedRef.current) return;
         setCopiedCode(true);
-        window.setTimeout(() => setCopiedCode(false), 1600);
+        if (copyTimerRef.current !== null) {
+          window.clearTimeout(copyTimerRef.current);
+        }
+        copyTimerRef.current = window.setTimeout(() => {
+          copyTimerRef.current = null;
+          if (mountedRef.current) setCopiedCode(false);
+        }, 1600);
       })
       .catch(() => {});
   }, [login?.user_code]);
@@ -213,17 +244,24 @@ export const ProviderOnboarding: React.FC<ProviderOnboardingProps> = ({
           apiKey.trim(),
           apiProvider === "openai" ? baseUrl.trim() || null : null
         );
+        if (!mountedRef.current) return;
         setConnectedProvider(apiProvider);
-        window.setTimeout(() => {
-          onAuthenticated(status);
+        if (authTimerRef.current !== null) {
+          window.clearTimeout(authTimerRef.current);
+        }
+        authTimerRef.current = window.setTimeout(() => {
+          authTimerRef.current = null;
+          if (mountedRef.current) {
+            onAuthenticatedRef.current(status);
+          }
         }, 320);
       } catch (err) {
-        setError(String(err));
+        if (mountedRef.current) setError(String(err));
       } finally {
-        setSavingKey(false);
+        if (mountedRef.current) setSavingKey(false);
       }
     },
-    [apiKey, apiProvider, baseUrl, onAuthenticated, savingKey]
+    [apiKey, apiProvider, baseUrl, savingKey]
   );
 
   return (
@@ -433,7 +471,11 @@ export const ProviderOnboarding: React.FC<ProviderOnboardingProps> = ({
               </div>
 
               <form className="onboarding-key-form" onSubmit={(e) => void handleSaveApiKey(e)}>
-                <div className="settings-seg onboarding-key-seg" role="radiogroup">
+                <div
+                  className="settings-seg onboarding-key-seg"
+                  role="radiogroup"
+                  aria-label="API key provider"
+                >
                   {(
                     [
                       ["anthropic", "Anthropic"],
@@ -444,6 +486,8 @@ export const ProviderOnboarding: React.FC<ProviderOnboardingProps> = ({
                     <button
                       key={id}
                       type="button"
+                      role="radio"
+                      aria-checked={apiProvider === id}
                       className={`settings-seg-btn ${apiProvider === id ? "active" : ""}`}
                       onClick={() => {
                         setApiProvider(id);

@@ -255,16 +255,55 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
       };
     }, [expanded, fallbackPreview, fullOutput, toolHasResult, toolId, transport]);
 
-    if (!tool) return null;
-
-    const display = useMemo(() => formatToolTitle(tool), [tool]);
-    const fileDelta = useMemo(() => extractFileEditDelta(entry), [entry]);
+    const toolName = tool?.name ?? "";
+    const toolInputPreview = tool?.input_preview;
+    const pres = tool?.presentation;
     const isError =
       entry.kind === "tool_error" ||
-      tool.state === "failed" ||
-      tool.state === "unknown";
+      tool?.state === "failed" ||
+      tool?.state === "unknown";
+    const rawBody = fullOutput ?? pres?.body_preview ?? entry.text;
+
+    const display = useMemo(() => (tool ? formatToolTitle(tool) : null), [tool]);
+    const fileDelta = useMemo(() => extractFileEditDelta(entry), [entry]);
+
+    const diffPreview = useMemo(
+      () =>
+        tool && expanded && !isError
+          ? renderInlineDiff(toolInputPreview || {}, toolName, rawBody)
+          : null,
+      [expanded, isError, rawBody, tool, toolInputPreview, toolName]
+    );
+
+    const formattedBody = useMemo(() => {
+      if (!tool || !expanded || diffPreview) return "";
+      return formatToolBody(toolName, rawBody, isError);
+    }, [diffPreview, expanded, isError, rawBody, tool, toolName]);
+
+    const isBashTool = toolName === "bash" || toolName === "shell";
+    const bashCommand = useMemo(() => {
+      if (!isBashTool) return null;
+      const cmd = toolInputPreview?.command;
+      return typeof cmd === "string" && cmd.trim().length > 0 ? cmd : null;
+    }, [isBashTool, toolInputPreview]);
+
+    const bashCommandHtml = useMemo(() => {
+      if (!expanded || !bashCommand) return null;
+      return highlightCode(bashCommand, "bash");
+    }, [bashCommand, expanded]);
+
+    const readPreview = useMemo(() => {
+      if (!expanded || isError || toolName !== "read_file" || !formattedBody) {
+        return null;
+      }
+      const path =
+        typeof toolInputPreview?.path === "string" ? toolInputPreview.path : null;
+      return renderReadCode(formattedBody, path);
+    }, [expanded, formattedBody, isError, toolInputPreview, toolName]);
+
+    if (!tool || !display) return null;
+
     const bClass = bulletClass(tool.state, isError);
-    const pres = tool.presentation;
     const rawSummary = pres?.summary ?? (isError ? entry.text : null);
     const showSummary =
       rawSummary && (isError || !isRedundantToolSummary(tool.name, rawSummary));
@@ -278,42 +317,6 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
       typeof pres?.exit_code === "number" && pres.exit_code !== 0
         ? `exit ${pres.exit_code}`
         : null;
-
-    const rawBody = fullOutput ?? pres?.body_preview ?? entry.text;
-
-    const diffPreview = useMemo(
-      () =>
-        expanded && !isError
-          ? renderInlineDiff(tool.input_preview || {}, tool.name, rawBody)
-          : null,
-      [expanded, isError, rawBody, tool.input_preview, tool.name]
-    );
-
-    const formattedBody = useMemo(() => {
-      if (!expanded || diffPreview) return "";
-      return formatToolBody(tool.name, rawBody, isError);
-    }, [diffPreview, expanded, isError, rawBody, tool.name]);
-
-    const isBashTool = tool.name === "bash" || tool.name === "shell";
-    const bashCommand = useMemo(() => {
-      if (!isBashTool) return null;
-      const cmd = tool.input_preview?.command;
-      return typeof cmd === "string" && cmd.trim().length > 0 ? cmd : null;
-    }, [isBashTool, tool.input_preview]);
-
-    const bashCommandHtml = useMemo(() => {
-      if (!expanded || !bashCommand) return null;
-      return highlightCode(bashCommand, "bash");
-    }, [bashCommand, expanded]);
-
-    const readPreview = useMemo(() => {
-      if (!expanded || isError || tool.name !== "read_file" || !formattedBody) {
-        return null;
-      }
-      const path =
-        typeof tool.input_preview?.path === "string" ? tool.input_preview.path : null;
-      return renderReadCode(formattedBody, path);
-    }, [expanded, formattedBody, isError, tool.input_preview, tool.name]);
 
     const hasExpandable = Boolean(
       FILE_DIFF_TOOLS.has(tool.name) ||
@@ -356,7 +359,7 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
       onExpandedChange?.(next);
     };
 
-    const handleInspect = async (e: React.MouseEvent) => {
+    const handleInspect = async (e: React.SyntheticEvent) => {
       e.stopPropagation();
       if (!onInspect) return;
       const label = display.target ? `${display.verb} ${display.target}` : display.verb;
@@ -430,7 +433,17 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
                 tabIndex={0}
                 onClick={handleInspect}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter") handleInspect(e as unknown as React.MouseEvent);
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    void handleInspect(e);
+                  }
+                }}
+                onKeyUp={(e) => {
+                  if (e.key === " ") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                  }
                 }}
                 className="btn-ghost"
                 style={{ height: 22, padding: "0 5px" }}

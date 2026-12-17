@@ -1256,3 +1256,174 @@ async fn continuing_after_a_restart_cancels_unstarted_calls_and_keeps_queued_wor
     assert!(handle.queue(root.thread.clone()).await.unwrap().is_empty());
     handle.shutdown().await.unwrap();
 }
+
+fn gate_contains(gate: &ModelGate, needle: &str) -> bool {
+    gate.spec.messages.iter().any(|m| m.text().contains(needle))
+}
+
+#[tokio::test]
+async fn blocking_task_yields_on_interrupted_child_so_parent_can_resume_it() {
+    let (dir, mut store, root, models) = fixture();
+    allow_writes(&mut store, &root, &models);
+    drop(store);
+    let path = dir.0.join("lab.db");
+    let (executor, mut requests, mut tools) = executor(models);
+    let handle = Runtime::open(&path, executor).await.unwrap();
+    handle
+        .activate_session(root.session.clone(), Vec::new())
+        .await
+        .unwrap();
+    handle
+        .command(human(&root.thread, "parent-task-recovery"))
+        .await
+        .unwrap();
+    requests
+        .next("parent-task-recovery")
+        .await
+        .finish(tool_call(
+            "task",
+            json!({
+                "tasks": [
+                    {"description": "worker-a", "prompt": "child-task-interrupted"}
+                ]
+            }),
+        ));
+    requests
+        .next("child-task-interrupted")
+        .await
+        .finish(tool_call("edit_file", json!({})));
+    let tool = tokio::time::timeout(Duration::from_secs(5), tools.recv())
+        .await
+        .unwrap()
+        .expect("child tool must execute");
+    let child_thread = tool.invocation.thread_id.clone();
+    tool.reply
+        .send(ToolOutcome {
+            text: "interrupted during sleep".into(),
+            is_error: true,
+            interrupted: true,
+            presentation: None,
+        })
+        .unwrap();
+
+    // Parent must wake up automatically from the blocking `task` call instead of deadlocking.
+    let parent_woke = requests.next("parent-task-recovery").await;
+    let task_result = parent_woke
+        .spec
+        .messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|b| match b {
+            ContentBlock::ToolResult { content, .. } => Some(content.model_text().into_owned()),
+            _ => None,
+        })
+        .next_back()
+        .expect("parent should receive yielded task result");
+    let payload: Value = serde_json::from_str(&task_result).unwrap();
+    assert_eq!(payload["status"], "interrupted", "{payload}");
+    assert_eq!(
+        payload["interrupted_agents"][0]["thread_id"],
+        json!(child_thread.0)
+    );
+    assert_eq!(
+        payload["interrupted_agents"][0]["can_resume_with_send_message"],
+        json!(true)
+    );
+
+    // Parent resumes the interrupted child via send_message and completes cleanly.
+    parent_woke.finish(tool_call(
+        "send_message",
+        json!({"to": child_thread.0, "message": "resume after interruption"}),
+    ));
+    let resumed_child = requests.next("child-task-interrupted").await;
+    assert!(gate_contains(&resumed_child, "resume after interruption"));
+    let after_send = requests.next("parent-task-recovery").await;
+    after_send.finish(answer("waiting for resumed worker"));
+    resumed_child.finish(answer("worker finished after recovery"));
+    let final_parent = requests.next("parent-task-recovery").await;
+    assert!(gate_contains(
+        &final_parent,
+        "worker finished after recovery"
+    ));
+    final_parent.finish(answer("all recovered"));
+    wait_view(&handle, &root.thread, |view| {
+        view.threads
+            .iter()
+            .all(|t| t.state == ThreadState::Completed)
+    })
+    .await;
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn joining_parent_wakes_on_interrupted_child_instead_of_freezing() {
+    let (dir, mut store, root, models) = fixture();
+    allow_writes(&mut store, &root, &models);
+    drop(store);
+    let path = dir.0.join("lab.db");
+    let (executor, mut requests, mut tools) = executor(models);
+    let handle = Runtime::open(&path, executor).await.unwrap();
+    handle
+        .activate_session(root.session.clone(), Vec::new())
+        .await
+        .unwrap();
+    handle
+        .command(human(&root.thread, "parent-join-recovery"))
+        .await
+        .unwrap();
+    requests
+        .next("parent-join-recovery")
+        .await
+        .finish(tool_call(
+            "spawn_agent",
+            json!({"name": "bg-worker", "task": "child-join-interrupted"}),
+        ));
+    let child_first = requests.next("child-join-interrupted").await;
+    // Parent stops issuing tools and waits in joining mode for bg-worker.
+    requests
+        .next("parent-join-recovery")
+        .await
+        .finish(answer("waiting for bg-worker"));
+    child_first.finish(tool_call("edit_file", json!({})));
+    let tool = tokio::time::timeout(Duration::from_secs(5), tools.recv())
+        .await
+        .unwrap()
+        .expect("child tool must execute");
+    let child_thread = tool.invocation.thread_id.clone();
+    tool.reply
+        .send(ToolOutcome {
+            text: "interrupted during sleep".into(),
+            is_error: true,
+            interrupted: true,
+            presentation: None,
+        })
+        .unwrap();
+
+    // Joining parent must receive an automatic recovery notice instead of freezing in hold_join.
+    let parent_alert = requests.next("parent-join-recovery").await;
+    assert!(
+        gate_contains(&parent_alert, "was interrupted and held for recovery"),
+        "expected recovery notice in parent prompt"
+    );
+    parent_alert.finish(tool_call(
+        "send_message",
+        json!({"to": child_thread.0, "message": "please continue"}),
+    ));
+    let resumed_child = requests.next("child-join-interrupted").await;
+    assert!(gate_contains(&resumed_child, "please continue"));
+    requests
+        .next("parent-join-recovery")
+        .await
+        .finish(answer("waiting after resume"));
+    resumed_child.finish(answer("bg-worker done"));
+    let collected = requests.next("parent-join-recovery").await;
+    assert!(gate_contains(&collected, "bg-worker done"));
+    collected.finish(answer("parent complete"));
+    wait_view(&handle, &root.thread, |view| {
+        view.threads
+            .iter()
+            .all(|t| t.state == ThreadState::Completed)
+    })
+    .await;
+    handle.shutdown().await.unwrap();
+}

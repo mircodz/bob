@@ -36,7 +36,11 @@ import {
 } from "lucide-react";
 import { api } from "./api/tauri";
 import { ActivityBar } from "./components/ActivityBar";
-import { AgentsSidebar } from "./components/AgentsSidebar";
+import {
+  RightWorkbench,
+  type WorkbenchKind,
+  type WorkbenchTab,
+} from "./components/RightWorkbench";
 import {
   CommandPalette,
   type PaletteAction,
@@ -48,10 +52,6 @@ import {
   type SlashArgOption,
   type SlashSuggestion,
 } from "./components/ComposerPopover";
-import {
-  GitChangesDrawer,
-  type WorkspaceDrawerTab,
-} from "./components/GitChangesDrawer";
 import { JobsModal } from "./components/JobsModal";
 import { MemoryView } from "./components/MemoryView";
 import { InspectorModal, NewSessionModal } from "./components/Modals";
@@ -343,15 +343,88 @@ export const App: React.FC = () => {
   const [sending, setSending] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [agentsOpen, setAgentsOpen] = useState(false);
+  const [workbenchTabs, setWorkbenchTabs] = useState<WorkbenchTab[]>([]);
+  const [activeWorkbenchTabId, setActiveWorkbenchTabId] = useState<string | null>(null);
+  const workbenchTabsRef = useRef<WorkbenchTab[]>(workbenchTabs);
+  workbenchTabsRef.current = workbenchTabs;
+  const nextTerminalNumberRef = useRef(1);
   const [newSessionOpen, setNewSessionOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [gitDrawerOpen, setGitDrawerOpen] = useState(false);
-  const [gitDrawerTab, setGitDrawerTab] = useState<WorkspaceDrawerTab>("changes");
-  const [gitDrawerInitialPath, setGitDrawerInitialPath] = useState<string | null | undefined>(
-    undefined
-  );
   const [gitStatus, setGitStatus] = useState<GitStatusDto | null>(null);
   const [jobsModalOpen, setJobsModalOpen] = useState(false);
+
+  const openWorkbenchKind = useCallback(
+    (kind: WorkbenchKind, initialPath?: string | null) => {
+      setNav("sessions");
+      setAgentsOpen(true);
+      const current = workbenchTabsRef.current;
+      if (kind !== "terminal") {
+        const existing = current.find((t) => t.kind === kind);
+        if (existing) {
+          setActiveWorkbenchTabId(existing.id);
+          if (initialPath !== undefined) {
+            setWorkbenchTabs((prev) =>
+              prev.map((t) => (t.id === existing.id ? { ...t, initialPath } : t))
+            );
+          }
+          return;
+        }
+        const title =
+          kind === "agents" ? "Agents" : kind === "files" ? "Files" : "Diffs";
+        const id = `${kind}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const nextTab: WorkbenchTab = { id, kind, title, initialPath };
+        setWorkbenchTabs((prev) =>
+          prev.some((t) => t.kind === kind) ? prev : [...prev, nextTab]
+        );
+        setActiveWorkbenchTabId(id);
+        return;
+      }
+      const num = nextTerminalNumberRef.current++;
+      const id = `terminal-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const title = num > 1 ? `Terminal ${num}` : "Terminal";
+      const nextTab: WorkbenchTab = {
+        id,
+        kind: "terminal",
+        title,
+        workspace: openedRef.current?.session.workspace ?? bootstrap?.default_workspace ?? "",
+        terminalNumber: num,
+      };
+      setWorkbenchTabs((prev) => [...prev, nextTab]);
+      setActiveWorkbenchTabId(id);
+    },
+    [bootstrap?.default_workspace]
+  );
+
+  const closeWorkbenchTab = useCallback((id: string) => {
+    const current = workbenchTabsRef.current;
+    const idx = current.findIndex((t) => t.id === id);
+    if (idx < 0) return;
+    const next = current.filter((t) => t.id !== id);
+    if (!next.some((t) => t.kind === "terminal")) {
+      nextTerminalNumberRef.current = 1;
+    }
+    setWorkbenchTabs(next);
+    setActiveWorkbenchTabId((cur) => {
+      if (cur !== id) return cur;
+      if (next.length === 0) return null;
+      return next[Math.min(idx, next.length - 1)].id;
+    });
+  }, []);
+
+  const renameWorkbenchTab = useCallback((id: string, title: string) => {
+    setWorkbenchTabs((prev) =>
+      prev.map((t) => (t.id === id && t.title !== title ? { ...t, title } : t))
+    );
+  }, []);
+
+  const activeSessionWorkspace = opened?.session.workspace ?? "";
+  useEffect(() => {
+    setWorkbenchTabs((prev) =>
+      prev.some((t) => t.initialPath !== undefined)
+        ? prev.map((t) => (t.initialPath !== undefined ? { ...t, initialPath: undefined } : t))
+        : prev
+    );
+  }, [activeSessionWorkspace]);
   const [jobsModalInitialId, setJobsModalInitialId] = useState<string | null>(null);
   const [inspector, setInspector] = useState<InspectorState | null>(null);
 
@@ -534,6 +607,7 @@ export const App: React.FC = () => {
     setNewerEntries(state.newerEntries);
     setHasMoreBefore(state.hasMoreBefore);
     setHasMoreAfter(state.hasMoreAfter);
+    setHighlightSequence(null);
     setMetadata(state.metadata);
     if (state.models.length > 0) setModels(state.models);
     setLive(state.live);
@@ -611,6 +685,7 @@ export const App: React.FC = () => {
         setNewerEntries(nextState.newerEntries);
         setHasMoreBefore(nextState.hasMoreBefore);
         setHasMoreAfter(nextState.hasMoreAfter);
+        setHighlightSequence(null);
         setMetadata(nextState.metadata);
         if (nextState.models.length > 0) setModels(nextState.models);
         setLive(nextState.live);
@@ -773,7 +848,12 @@ export const App: React.FC = () => {
           setSelectedThreadId("");
           setView(null);
           setOlderEntries([]);
+          setNewerEntries([]);
           setHasMoreBefore(false);
+          setHasMoreAfter(false);
+          setHighlightSequence(null);
+          setFindOpen(false);
+          setJobsModalOpen(false);
           setMetadata(null);
           setLive(null);
           setDraft("");
@@ -995,6 +1075,7 @@ export const App: React.FC = () => {
 
   // Live streaming, per-session status/notifications, read-only tick, and voice listeners
   useEffect(() => {
+    let disposed = false;
     let unlistenLive: (() => void) | null = null;
     let unlistenTick: (() => void) | null = null;
     let unlistenStatus: (() => void) | null = null;
@@ -1003,6 +1084,7 @@ export const App: React.FC = () => {
 
     api
       .onLiveSnapshot((snap) => {
+        if (disposed) return;
         const cached = tabStateRef.current.get(snap.session_id);
         if (cached) {
           cached.live = snap;
@@ -1015,21 +1097,25 @@ export const App: React.FC = () => {
         }
       })
       .then((fn) => {
-        unlistenLive = fn;
+        if (disposed) fn();
+        else unlistenLive = fn;
       });
 
     api
       .onReadonlyTick((tick) => {
+        if (disposed) return;
         if (activeTabIdRef.current === tick.session_id) {
           scheduleRefresh();
         }
       })
       .then((fn) => {
-        unlistenTick = fn;
+        if (disposed) fn();
+        else unlistenTick = fn;
       });
 
     api
       .onSessionStatus((ev) => {
+        if (disposed) return;
         const prevStatus = tabStatusRef.current.get(ev.session_id);
         tabStatusRef.current.set(ev.session_id, ev.status);
 
@@ -1080,11 +1166,13 @@ export const App: React.FC = () => {
         }
       })
       .then((fn) => {
-        unlistenStatus = fn;
+        if (disposed) fn();
+        else unlistenStatus = fn;
       });
 
     api
       .onVoiceEvent((ev) => {
+        if (disposed) return;
         switch (ev.kind) {
           case "loading":
             setVoiceState("loading");
@@ -1137,11 +1225,13 @@ export const App: React.FC = () => {
         }
       })
       .then((fn) => {
-        unlistenVoice = fn;
+        if (disposed) fn();
+        else unlistenVoice = fn;
       });
 
     api
       .onVoiceInstallProgress((progress) => {
+        if (disposed) return;
         setVoiceInstallProgress(progress);
         if (progress.phase === "done") {
           void api
@@ -1151,10 +1241,12 @@ export const App: React.FC = () => {
         }
       })
       .then((fn) => {
-        unlistenVoiceInstall = fn;
+        if (disposed) fn();
+        else unlistenVoiceInstall = fn;
       });
 
     return () => {
+      disposed = true;
       unlistenLive?.();
       unlistenTick?.();
       unlistenStatus?.();
@@ -1641,17 +1733,23 @@ export const App: React.FC = () => {
     return ordered;
   }, [combinedEntries, metadata?.queue, selectedThreadId]);
 
+  const rootThreadId = opened?.session.thread ?? "";
   const waitingAgentsCount = useMemo(
     () =>
       threads.filter(
-        (t) => t.needs_approval || t.state === "held" || t.state === "interrupted"
+        (t) =>
+          t.id !== rootThreadId &&
+          (t.needs_approval || t.state === "held" || t.state === "interrupted")
       ).length,
-    [threads]
+    [rootThreadId, threads]
   );
 
   const activeAgentsCount = useMemo(
-    () => threads.filter((t) => t.state === "active" || t.state === "stopping").length,
-    [threads]
+    () =>
+      threads.filter(
+        (t) => t.id !== rootThreadId && (t.state === "active" || t.state === "stopping")
+      ).length,
+    [rootThreadId, threads]
   );
 
   const currentProfile = metadata?.context.profile ?? opened?.session.profile ?? null;
@@ -1738,6 +1836,12 @@ export const App: React.FC = () => {
     try {
       await api.clearThread(selectedThreadId, opened.session.id);
       setOlderEntries([]);
+      setNewerEntries([]);
+      setHasMoreBefore(false);
+      setHasMoreAfter(false);
+      setHighlightSequence(null);
+      setFindOpen(false);
+      setJobsModalOpen(false);
       await refreshActiveThread();
     } catch (e) {
       setBannerError(String(e));
@@ -1934,9 +2038,11 @@ export const App: React.FC = () => {
 
   // Tauri v2 native OS drag-and-drop (Finder / Explorer / Linux file managers)
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | null = null;
     api
       .onDragDrop((ev) => {
+        if (disposed) return;
         if (ev.type === "enter" || ev.type === "over") {
           if (openedRef.current?.mode === "live") {
             setDragActive(true);
@@ -1951,18 +2057,22 @@ export const App: React.FC = () => {
           api
             .readImageFiles(imgPaths)
             .then((imgs) => {
-              if (imgs.length > 0) handleAddClipboardImages(imgs);
+              if (!disposed && imgs.length > 0) handleAddClipboardImages(imgs);
             })
-            .catch((err) => setBannerError(String(err)));
+            .catch((err) => {
+              if (!disposed) setBannerError(String(err));
+            });
         }
       })
       .then((fn) => {
-        unlisten = fn;
+        if (disposed) fn();
+        else unlisten = fn;
       })
       .catch(() => {
         // Running outside Tauri webview (e.g. plain browser dev)
       });
     return () => {
+      disposed = true;
       unlisten?.();
     };
   }, [handleAddClipboardImages]);
@@ -2133,12 +2243,10 @@ export const App: React.FC = () => {
               gitStatus?.files.find((f) => f.path === q)?.path ??
               gitStatus?.files.find((f) => f.path.toLowerCase().includes(q.toLowerCase()))?.path ??
               q;
-            setGitDrawerInitialPath(match);
+            openWorkbenchKind("diffs", match);
           } else {
-            setGitDrawerInitialPath(q.toLowerCase() === "all" ? null : undefined);
+            openWorkbenchKind("diffs", q.toLowerCase() === "all" ? null : undefined);
           }
-          setGitDrawerTab("changes");
-          setGitDrawerOpen(true);
         },
       },
       {
@@ -2150,9 +2258,18 @@ export const App: React.FC = () => {
         keywords: ["files", "explorer", "tree", "browse", "code"],
         run: () => {
           void refreshGitStatus();
-          setGitDrawerTab("files");
-          setGitDrawerInitialPath(undefined);
-          setGitDrawerOpen(true);
+          openWorkbenchKind("files");
+        },
+      },
+      {
+        id: "terminal",
+        label: "Open Terminal",
+        description: "Open an interactive shell in the session workspace",
+        category: "View",
+        disabled: !opened?.session.workspace,
+        keywords: ["terminal", "shell", "pty", "bash", "zsh"],
+        run: () => {
+          openWorkbenchKind("terminal");
         },
       },
       {
@@ -2410,11 +2527,11 @@ export const App: React.FC = () => {
       },
       {
         id: "agents",
-        label: agentsOpen ? "Hide Agents Sidebar" : "Show Agents Sidebar",
-        description: "Toggle the right-hand agents inspector sidebar",
+        label: agentsOpen ? "Hide Side Panel" : "Show Side Panel",
+        description: "Toggle the right-hand workspace panel (Agents, Files, Diffs, Terminal)",
         category: "View",
         shortcut: "Ctrl+T",
-        keywords: ["sidebar", "subagents", "threads"],
+        keywords: ["sidebar", "panel", "agents", "files", "diffs", "terminal", "threads"],
         run: () => setAgentsOpen((v) => !v),
       },
     ];
@@ -2469,6 +2586,7 @@ export const App: React.FC = () => {
     metadata?.jobs,
     modelOptions,
     opened,
+    openWorkbenchKind,
     refreshGitStatus,
     setThemeExplicit,
     sidebarOpen,
@@ -2805,9 +2923,7 @@ export const App: React.FC = () => {
           run: () => {
             finish();
             void refreshGitStatus();
-            setGitDrawerTab("changes");
-            setGitDrawerInitialPath(null);
-            setGitDrawerOpen(true);
+            openWorkbenchKind("diffs", null);
           },
         },
         ...files.slice(0, 20).map<SlashArgOption>((f) => {
@@ -2823,9 +2939,7 @@ export const App: React.FC = () => {
             run: () => {
               finish();
               void refreshGitStatus();
-              setGitDrawerTab("changes");
-              setGitDrawerInitialPath(f.path);
-              setGitDrawerOpen(true);
+              openWorkbenchKind("diffs", f.path);
             },
           };
         }),
@@ -3242,15 +3356,23 @@ export const App: React.FC = () => {
     [opened, refreshActiveThread]
   );
 
+  const onboardingActive = Boolean(bootstrap && authStatus && !authStatus.has_any_auth);
+
   // Global keyboard shortcuts:
   // Cmd/Ctrl+F (Find in thread), Cmd/Ctrl+K (Palette), Cmd/Ctrl+N (New Session),
   // Cmd/Ctrl+B (Toggle Left Sidebar), Cmd/Ctrl+W (Close Tab), Cmd/Ctrl+1..9 (Switch Tab),
-  // Ctrl+T (Agents sidebar — no Ctrl+G), Ctrl+R (Voice dictation), Ctrl+V (native clipboard paste),
+  // Ctrl+T (Side panel — no Ctrl+G), Ctrl+R (Voice dictation), Cmd/Ctrl+V (native clipboard paste),
   // Esc (cancel voice -> close overlay/find/popover -> stop active turn).
   useEffect(() => {
+    if (onboardingActive) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const key = e.key.toLowerCase();
-      if ((e.metaKey || e.ctrlKey) && !e.altKey && key === "f") {
+      const targetEl = e.target as HTMLElement | null;
+      const inTerminal = Boolean(targetEl?.closest?.(".wb-terminal-host, .xterm"));
+      const primaryMod = IS_MAC ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+      const allowPrimaryShortcuts = primaryMod && !e.altKey && (!inTerminal || IS_MAC);
+
+      if (allowPrimaryShortcuts && key === "f") {
         if (openedRef.current && nav === "sessions") {
           e.preventDefault();
           setFindOpen(true);
@@ -3258,35 +3380,35 @@ export const App: React.FC = () => {
           return;
         }
       }
-      if ((e.metaKey || e.ctrlKey) && !e.altKey && key === ",") {
+      if (allowPrimaryShortcuts && key === ",") {
         e.preventDefault();
         setSettingsTab((prev) => (prev ? null : "general"));
         return;
       }
-      if ((e.metaKey || e.ctrlKey) && !e.altKey && key === "k") {
+      if (allowPrimaryShortcuts && key === "k") {
         e.preventDefault();
         setPaletteOpen((v) => !v);
         return;
       }
-      if ((e.metaKey || e.ctrlKey) && !e.altKey && key === "b") {
+      if (allowPrimaryShortcuts && key === "b") {
         e.preventDefault();
         toggleSidebar();
         return;
       }
-      if ((e.metaKey || e.ctrlKey) && !e.altKey && key === "n") {
+      if (allowPrimaryShortcuts && key === "n") {
         e.preventDefault();
         setPaletteOpen(false);
         setNewSessionOpen(true);
         return;
       }
-      if ((e.metaKey || e.ctrlKey) && !e.altKey && key === "w") {
+      if (allowPrimaryShortcuts && key === "w") {
         if (activeTabIdRef.current) {
           e.preventDefault();
           void closeTab(activeTabIdRef.current);
           return;
         }
       }
-      if ((e.metaKey || e.ctrlKey) && !e.altKey && /^[1-9]$/.test(e.key)) {
+      if (allowPrimaryShortcuts && /^[1-9]$/.test(e.key)) {
         const tabs = openTabsRef.current;
         if (tabs.length > 0) {
           e.preventDefault();
@@ -3298,7 +3420,7 @@ export const App: React.FC = () => {
           return;
         }
       }
-      if ((e.metaKey || e.ctrlKey) && !e.altKey && key === "v") {
+      if (!inTerminal && (e.metaKey || e.ctrlKey) && !e.altKey && key === "v") {
         const active = document.activeElement;
         const inComposer = active === textareaRef.current;
         const inOtherInput =
@@ -3317,19 +3439,19 @@ export const App: React.FC = () => {
           }
         }
       }
-      if (e.ctrlKey && !e.metaKey && !e.altKey && key === "t") {
+      if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && key === "t") {
         e.preventDefault();
         setAgentsOpen((v) => !v);
         return;
       }
-      if (e.ctrlKey && !e.metaKey && !e.altKey && key === "r") {
+      if (!inTerminal && e.ctrlKey && !e.metaKey && !e.altKey && key === "r") {
         if (isLive || voiceState !== "idle") {
           e.preventDefault();
           void handleToggleVoice();
           return;
         }
       }
-      if (e.key === "Escape") {
+      if (!inTerminal && e.key === "Escape") {
         if (voiceState === "listening" || voiceState === "loading") {
           e.preventDefault();
           void handleCancelVoice();
@@ -3351,9 +3473,6 @@ export const App: React.FC = () => {
         } else if (jobsModalOpen) {
           e.preventDefault();
           setJobsModalOpen(false);
-        } else if (gitDrawerOpen) {
-          e.preventDefault();
-          setGitDrawerOpen(false);
         } else if (newSessionOpen) {
           e.preventDefault();
           setNewSessionOpen(false);
@@ -3370,7 +3489,14 @@ export const App: React.FC = () => {
       }
     };
     const onWindowPaste = (e: ClipboardEvent) => {
+      const targetEl = e.target as HTMLElement | null;
       const active = document.activeElement;
+      if (
+        targetEl?.closest?.(".wb-terminal-host, .xterm") ||
+        (active instanceof HTMLElement && active.closest(".wb-terminal-host, .xterm"))
+      ) {
+        return;
+      }
       if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) {
         return;
       }
@@ -3399,7 +3525,6 @@ export const App: React.FC = () => {
     closeTab,
     filePopoverOpen,
     findOpen,
-    gitDrawerOpen,
     handleAddImageFiles,
     handleCancelVoice,
     handleNativeClipboardPaste,
@@ -3410,6 +3535,7 @@ export const App: React.FC = () => {
     jobsModalOpen,
     nav,
     newSessionOpen,
+    onboardingActive,
     openSession,
     paletteOpen,
     policyMenuOpen,
@@ -3566,7 +3692,7 @@ export const App: React.FC = () => {
     return groups;
   }, [activeIds, openTabs, opened?.session.id, sessions, workspaceGroups]);
 
-  if (bootstrap && authStatus && !authStatus.has_any_auth) {
+  if (onboardingActive) {
     return <ProviderOnboarding onAuthenticated={handleOnboardingComplete} />;
   }
 
@@ -3614,9 +3740,7 @@ export const App: React.FC = () => {
           onNewSession={() => setNewSessionOpen(true)}
           onOpenGit={() => {
             void refreshGitStatus();
-            setGitDrawerTab((gitStatus?.dirty ?? 0) > 0 ? "changes" : "files");
-            setGitDrawerInitialPath(undefined);
-            setGitDrawerOpen(true);
+            openWorkbenchKind((gitStatus?.dirty ?? 0) > 0 ? "diffs" : "files");
           }}
           onOpenJobs={() => handleOpenJobs()}
           onClickDiagnostics={() =>
@@ -3920,9 +4044,7 @@ export const App: React.FC = () => {
                       className="badge badge-neutral badge-btn"
                       onClick={() => {
                         void refreshGitStatus();
-                        setGitDrawerTab("files");
-                        setGitDrawerInitialPath(undefined);
-                        setGitDrawerOpen(true);
+                        openWorkbenchKind("files");
                       }}
                       title={`${opened.session.workspace} — click to browse workspace files`}
                     >
@@ -3935,9 +4057,7 @@ export const App: React.FC = () => {
                         className={`git-chip ${gitStatus.dirty > 0 ? "dirty" : ""}`}
                         onClick={() => {
                           void refreshGitStatus();
-                          setGitDrawerTab("changes");
-                          setGitDrawerInitialPath(undefined);
-                          setGitDrawerOpen(true);
+                          openWorkbenchKind("diffs");
                         }}
                         title={`Git branch ${gitStatus.branch}${
                           gitStatus.dirty > 0 ? ` · ${gitStatus.dirty} uncommitted changes` : " · clean"
@@ -4174,9 +4294,9 @@ export const App: React.FC = () => {
                                 <button
                                   type="button"
                                   className="btn-ghost child-att-btn"
-                                  onClick={() => setAgentsOpen(true)}
+                                  onClick={() => openWorkbenchKind("agents")}
                                 >
-                                  Open sidebar
+                                  Open Agents
                                 </button>
                                 {opened.mode === "live" &&
                                   otherWaitingChildren.some(
@@ -4292,6 +4412,7 @@ export const App: React.FC = () => {
                         }}
                       >
                         <TodoShelf
+                          key={opened.session.id}
                           todos={
                             metadata?.controls?.todos && metadata.controls.todos.length > 0
                               ? metadata.controls.todos
@@ -5013,28 +5134,40 @@ export const App: React.FC = () => {
         )}
       </main>
 
-      {/* Right Agents Sidebar */}
-      {nav === "sessions" && opened && agentsOpen && (
-        <AgentsSidebar
+      {/* Right Multi-Purpose Tabbed Workbench */}
+      {opened && (
+        <RightWorkbench
+          visible={nav === "sessions" && agentsOpen}
+          workspace={opened.session.workspace}
+          theme={theme}
+          tabs={workbenchTabs}
+          activeTabId={activeWorkbenchTabId}
+          onSelectTab={setActiveWorkbenchTabId}
+          onOpenKind={openWorkbenchKind}
+          onCloseTab={closeWorkbenchTab}
+          onRenameTab={renameWorkbenchTab}
+          onCollapse={() => setAgentsOpen(false)}
           threads={threads}
           threadDetails={metadata?.threads ?? []}
           rootThreadId={opened.session.thread}
           selectedThreadId={selectedThreadId}
           mode={opened.mode}
-          onSelect={handleSelectThread}
-          onStop={(tid) => {
+          onSelectThread={handleSelectThread}
+          onStopThread={(tid) => {
             api
               .stopThread(tid, opened.session.id)
               .then(() => refreshActiveThread())
               .catch((e) => setBannerError(String(e)));
           }}
-          onResume={(tid) => {
+          onResumeThread={(tid) => {
             api
               .resumeThread(tid, opened.session.id)
               .then(() => refreshActiveThread())
               .catch((e) => setBannerError(String(e)));
           }}
-          onClose={() => setAgentsOpen(false)}
+          gitStatus={gitStatus}
+          onRefreshGitStatus={() => refreshGitStatus(opened.session.workspace)}
+          onInsertMention={isLive ? insertMentionAtCaret : undefined}
         />
       )}
 
@@ -5068,7 +5201,6 @@ export const App: React.FC = () => {
           sessionId={opened?.session.id ?? null}
           sessionTitle={opened?.session.title ?? null}
           threadId={selectedThreadId}
-          isLive={isLive}
           onOpenFullDiagnostics={() => setNav("diagnostics")}
           voiceStatus={voiceStatus}
           voiceInstallProgress={voiceInstallProgress}
@@ -5094,21 +5226,6 @@ export const App: React.FC = () => {
             void handleJumpToSequenceInThread(sid, tid, seq)
           }
           onClose={() => setPaletteOpen(false)}
-        />
-      )}
-
-      {gitDrawerOpen && opened?.session.workspace && (
-        <GitChangesDrawer
-          workspace={opened.session.workspace}
-          status={gitStatus}
-          initialTab={gitDrawerTab}
-          initialPath={gitDrawerInitialPath}
-          onRefreshStatus={() => refreshGitStatus(opened.session.workspace)}
-          onInsertMention={isLive ? insertMentionAtCaret : undefined}
-          onClose={() => {
-            setGitDrawerOpen(false);
-            setGitDrawerInitialPath(undefined);
-          }}
         />
       )}
 

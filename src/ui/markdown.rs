@@ -5,6 +5,7 @@ use super::theme::Palette;
 use pulldown_cmark::{Alignment, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthStr;
 
 pub fn render_markdown(md: &str) -> Vec<Line<'static>> {
     render_markdown_continued(md, false, true)
@@ -50,7 +51,6 @@ struct Renderer {
     table_rows: Vec<Vec<String>>,
     cur_row: Vec<String>,
     cell_buf: String,
-    in_header: bool,
 }
 
 impl Renderer {
@@ -191,9 +191,6 @@ impl Renderer {
                 self.aligns = aligns;
                 self.table_rows.clear();
             }
-            Tag::TableHead => {
-                self.in_header = true;
-            }
             Tag::TableRow => {
                 self.cur_row.clear();
             }
@@ -256,7 +253,6 @@ impl Renderer {
                 self.in_table = false;
             }
             TagEnd::TableHead => {
-                self.in_header = false;
                 self.table_rows.push(std::mem::take(&mut self.cur_row));
             }
             TagEnd::TableRow => {
@@ -279,7 +275,7 @@ impl Renderer {
         let mut widths = vec![0usize; cols];
         for r in &rows {
             for (i, c) in r.iter().enumerate() {
-                widths[i] = widths[i].max(c.chars().count());
+                widths[i] = widths[i].max(c.width());
             }
         }
 
@@ -335,7 +331,7 @@ impl Renderer {
 }
 
 fn pad_cell(text: &str, width: usize, align: Alignment) -> String {
-    let len = text.chars().count();
+    let len = text.width();
     if len >= width {
         return text.to_string();
     }
@@ -400,6 +396,14 @@ mod tests {
             assert_eq!(pad_cell("ab", 5, alignment), expected);
             assert_eq!(pad_cell("already long", 3, alignment), "already long");
         }
+        assert_eq!(pad_cell("日本語", 7, Alignment::Left), "日本語 ");
+        let table = render_markdown("| h |\n| --- |\n| 日本語 |");
+        let widths: Vec<usize> = table
+            .iter()
+            .map(|line| line.to_string().width())
+            .filter(|&w| w > 0)
+            .collect();
+        assert_eq!(widths, vec![10, 10, 10, 10, 10]);
     }
 
     #[test]

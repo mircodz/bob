@@ -14,6 +14,73 @@ pub(crate) fn blocked(db: &Connection, run: &RunId) -> anyhow::Result<bool> {
     Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM threads t JOIN agents a ON a.thread=t.id WHERE t.parent_run=?1 AND NOT EXISTS(SELECT 1 FROM runs stopping WHERE stopping.thread=t.id AND stopping.state='stopping') AND ((a.state='unknown' AND a.reported=0) OR (t.held=1 AND (a.state IN ('queued','running') OR EXISTS(SELECT 1 FROM runs r WHERE r.thread=t.id AND r.state='interrupted'))))) OR EXISTS(SELECT 1 FROM jobs WHERE run=?1 AND kind='task' AND state='unknown' AND delivered=0)", [run], |r| r.get(0))?)
 }
 
+/// Alerts an active joining parent once when owned children are interrupted and
+/// recoverable by the parent via `send_message`, so the parent can inspect and
+/// resume or stop them itself instead of freezing in `hold_join`. Returns true
+/// when at least one recovery notice was queued for the parent's current run.
+pub(crate) fn notify_interrupted_children(
+    tx: &Transaction<'_>,
+    run: &RunId,
+    parent: &ThreadId,
+) -> anyhow::Result<bool> {
+    let role = crate::kernel::delegation::role(tx, parent)?;
+    if !crate::kernel::delegation::allowed(&role, "send_message") {
+        return Ok(false);
+    }
+    let (workspace, policy, profile): (String, String, String) = tx.query_row(
+        "SELECT s.workspace,s.policy,t.profile FROM threads t JOIN sessions s ON s.id=t.session WHERE t.id=?1",
+        [parent],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let policy: Policy = decode(policy)?;
+    let profile: Profile = decode(profile)?;
+    let permissions = crate::kernel::policy::permissions(tx, parent)?;
+    let decision = crate::kernel::policy::evaluate_in_workspace(
+        &policy,
+        &permissions,
+        &profile,
+        "send_message",
+        &serde_json::json!({}),
+        &crate::kernel::policy::internal_capabilities("send_message")
+            .expect("send_message capability"),
+        &workspace,
+    );
+    if decision == crate::kernel::contracts::RuleDecision::Deny {
+        return Ok(false);
+    }
+    let children: Vec<(String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT t.id,t.name FROM threads t JOIN agents a ON a.thread=t.id \
+             WHERE t.parent_run=?1 \
+             AND NOT EXISTS(SELECT 1 FROM runs stopping WHERE stopping.thread=t.id AND stopping.state='stopping') \
+             AND NOT EXISTS(SELECT 1 FROM coordination us WHERE us.destination=t.id AND us.kind='user_stop') \
+             AND ((a.state='unknown' AND a.reported=0) OR (t.held=1 AND (a.state IN ('queued','running') OR EXISTS(SELECT 1 FROM runs r WHERE r.thread=t.id AND r.state='interrupted')))) \
+             AND NOT EXISTS(SELECT 1 FROM coordination n WHERE n.source=t.id AND n.destination=?2 AND n.kind='interrupted_notice' AND n.text=?1) \
+             ORDER BY t.rowid",
+        )?;
+        let rows = stmt.query_map(params![run, parent], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        rows.collect::<Result<_, _>>()?
+    };
+    if children.is_empty() {
+        return Ok(false);
+    }
+    for (child_id, child_name) in children {
+        let child = ThreadId(child_id);
+        let text = format!(
+            "Agent {child_name} ({child}) was interrupted and held for recovery. Inspect its progress with read_history if needed, resume it with send_message, or stop it with stop_agent before finishing."
+        );
+        let submission = CommandId::new();
+        submit(tx, &submission, parent, "coordination", Some(&child), &text)?;
+        tx.execute(
+            "INSERT INTO coordination(id,source,destination,submission,kind,text) VALUES(?1,?2,?3,?1,'interrupted_notice',?4)",
+            params![submission, child, parent, run.0],
+        )?;
+    }
+    Ok(true)
+}
+
 pub(crate) fn hold_join(
     tx: &Transaction<'_>,
     run: &RunId,
@@ -376,6 +443,10 @@ pub(crate) fn resume_tree(tx: &Transaction<'_>, root: &ThreadId) -> anyhow::Resu
         )?;
         tx.execute("UPDATE agents SET state='running' WHERE thread=?1 AND state='unknown' AND reported=0 AND EXISTS(SELECT 1 FROM runs WHERE thread=?1 AND state='active')", [&thread])?;
         tx.execute("UPDATE jobs SET state='running' WHERE thread=?1 AND kind='task' AND state='unknown' AND delivered=0", [&thread])?;
+        tx.execute(
+            "DELETE FROM coordination WHERE source=?1 AND kind='interrupted_notice'",
+            [&thread],
+        )?;
         tx.execute("UPDATE threads SET held=0 WHERE id=?1", [&thread])?;
         change(tx, Some(&thread), "thread_resumed", &thread.0)?;
     }

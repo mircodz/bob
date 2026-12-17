@@ -178,7 +178,9 @@ pub struct LoginHandle {
 pub fn begin_login(server: &str, oauth: &McpOAuthConfig) -> LoginHandle {
     let cfg = auth_config(oauth);
     let pkce = pkce();
-    let state = super::base64_url(&std::process::id().to_le_bytes());
+    let mut state_bytes = [0u8; 32];
+    getrandom::getrandom(&mut state_bytes).expect("OS RNG unavailable");
+    let state = super::base64_url(&state_bytes);
     let url = authorize_url(&cfg, &pkce, &state);
     LoginHandle {
         url,
@@ -317,5 +319,25 @@ mod tests {
         assert_eq!(cfg.redirect_uri, "http://localhost:12345/callback");
         assert_eq!(cfg.callback_port, 12345);
         assert!(cfg.extra_authorize_params.is_empty());
+    }
+
+    #[test]
+    fn begin_login_uses_random_high_entropy_state() {
+        let oauth = McpOAuthConfig {
+            authorize_url: "https://example.invalid/authorize".into(),
+            token_url: "https://example.invalid/token".into(),
+            client_id: "server-client".into(),
+            scope: "read".into(),
+            callback_port: 12345,
+        };
+        let first = begin_login("github", &oauth);
+        let second = begin_login("github", &oauth);
+        assert_eq!(first.state.len(), 43);
+        assert_eq!(second.state.len(), 43);
+        assert_ne!(first.state, second.state);
+        assert_ne!(
+            first.state,
+            super::super::base64_url(&std::process::id().to_le_bytes())
+        );
     }
 }

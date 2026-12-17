@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Check,
   Copy,
@@ -51,19 +51,30 @@ export const ProvidersPanel: React.FC<ProvidersPanelProps> = ({
   const [apiKeyDraft, setApiKeyDraft] = useState("");
   const [baseUrlDraft, setBaseUrlDraft] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const onStatusChangeRef = useRef(onStatusChange);
+  onStatusChangeRef.current = onStatusChange;
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const refresh = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
       const next = await api.providerAuthStatus();
-      onStatusChange(next);
+      onStatusChangeRef.current(next);
     } catch (e) {
       setError(String(e));
     } finally {
       setLoading(false);
     }
-  }, [onStatusChange]);
+  }, []);
 
   useEffect(() => {
     void refresh();
@@ -79,7 +90,7 @@ export const ProvidersPanel: React.FC<ProvidersPanelProps> = ({
           setActiveLogin(null);
           setBusyId(null);
           setError(null);
-          onStatusChange(event.status);
+          onStatusChangeRef.current(event.status);
         } else if (event.kind === "error") {
           setActiveLogin(null);
           setBusyId(null);
@@ -96,7 +107,7 @@ export const ProvidersPanel: React.FC<ProvidersPanelProps> = ({
       if (unlisten) unlisten();
       void api.providerCancelLogin().catch(() => {});
     };
-  }, [onStatusChange]);
+  }, []);
 
   const handleStartOAuth = async (providerId: string) => {
     setBusyId(providerId);
@@ -129,7 +140,13 @@ export const ProvidersPanel: React.FC<ProvidersPanelProps> = ({
       ?.writeText(activeLogin.user_code)
       .then(() => {
         setCopiedCode(true);
-        window.setTimeout(() => setCopiedCode(false), 1500);
+        if (copyTimerRef.current !== null) {
+          window.clearTimeout(copyTimerRef.current);
+        }
+        copyTimerRef.current = window.setTimeout(() => {
+          copyTimerRef.current = null;
+          setCopiedCode(false);
+        }, 1500);
       })
       .catch(() => {});
   };
@@ -183,10 +200,13 @@ export const ProvidersPanel: React.FC<ProvidersPanelProps> = ({
 
   return (
     <div className="settings-panel-stack">
-      <div className="modal-head" style={{ paddingRight: 32 }}>
-        <div className="modal-title-group">
-          <div className="modal-title">Providers</div>
-          <div className="modal-subtitle">
+      <div className="settings-row" style={{ paddingRight: 32 }}>
+        <div className="settings-row-copy">
+          <h2 className="modal-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <KeyRound size={15} color="var(--accent)" />
+            Providers
+          </h2>
+          <div className="settings-row-desc">
             Connect AI accounts via OAuth or API keys. New sessions use your default provider.
           </div>
         </div>

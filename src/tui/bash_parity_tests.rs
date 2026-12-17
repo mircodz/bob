@@ -57,7 +57,7 @@ fn styled_chars(line: &Line<'_>) -> Vec<(char, Style)> {
         .collect()
 }
 
-// Production cli/tui/render.rs:270,684 and cli/tui/mod.rs:2397.
+// Reference bash layout matching `tool_render::tool_with_input_state` (src/tui/tool_render.rs).
 fn production_command(command: &str, viewport: u16) -> Vec<Line<'static>> {
     let width = usize::from(viewport).saturating_sub(15).max(1);
     let mut out = Vec::new();

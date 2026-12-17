@@ -400,3 +400,79 @@ async fn disconnected_watch_is_removed_and_housekeeping_continues() {
     .unwrap();
     assert!(matches!(event, NextEvent::Tick));
 }
+
+#[test]
+fn visual_stamp_detects_closed_sidebar_waiting_child_and_session_mode_changes() {
+    let mut app = app();
+    let mut child = ThreadSummary {
+        id: ThreadId("child".into()),
+        session: SessionId("session".into()),
+        parent_run: Some(RunId("run".into())),
+        parent_thread: Some(ThreadId("root".into())),
+        needs_approval: false,
+        activity: None,
+        name: "worker".into(),
+        model: "fixture".into(),
+        state: ThreadState::Active,
+        run: Some(RunId("child-run".into())),
+    };
+    let mut with_child = view(2);
+    with_child.threads.push(child.clone());
+    assert!(app.reply_visual(Reply::View {
+        thread: ThreadId("root".into()),
+        generation: 0,
+        result: Ok(with_child),
+    }));
+    assert!(!app.sidebar);
+
+    // Waiting/approval transition on a non-selected child must redraw even with sidebar closed.
+    child.needs_approval = true;
+    let mut waiting = view(3);
+    waiting.threads.push(child);
+    assert!(app.reply_visual(Reply::View {
+        thread: ThreadId("root".into()),
+        generation: 0,
+        result: Ok(waiting),
+    }));
+
+    // Session permission mode and YOLO changes must change visual_stamp.
+    let profile = Profile {
+        model: "fixture".into(),
+        instructions: String::new(),
+        read_only: false,
+        max_requests: 1,
+        reasoning: ReasoningEffort::Off,
+    };
+    app.pane_mut().unwrap().session = Some(bob::kernel::SessionSnapshot {
+        id: SessionId("session".into()),
+        thread: ThreadId("root".into()),
+        title: String::new(),
+        title_revision: 0,
+        workspace: "/workspace".into(),
+        profile,
+        profile_revision: 0,
+        context_epoch: 0,
+        policy: Policy::default(),
+        permissions: Default::default(),
+        policy_revision: 0,
+    });
+    let normal = app.visual_stamp();
+    app.pane_mut()
+        .unwrap()
+        .session
+        .as_mut()
+        .unwrap()
+        .permissions
+        .mode = bob::kernel::PermissionMode::AutoAccept;
+    let auto_accept = app.visual_stamp();
+    assert_ne!(normal, auto_accept);
+    app.pane_mut()
+        .unwrap()
+        .session
+        .as_mut()
+        .unwrap()
+        .policy
+        .yolo = true;
+    let yolo = app.visual_stamp();
+    assert_ne!(auto_accept, yolo);
+}

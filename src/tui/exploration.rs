@@ -192,13 +192,15 @@ impl Group<'_> {
             }
             if failed {
                 let start = rows.len();
-                tool_render::tool(rows, entry, result, false, width.saturating_sub(2));
+                tool_render::tool(rows, entry, result, expanded, width.saturating_sub(2));
                 while rows.len() > start && rows.last().is_some_and(|row| row.line.width() == 0) {
                     rows.pop();
                 }
                 for row in &mut rows[start..] {
                     row.line.spans.insert(0, Span::raw("  "));
-                    row.hit = hit.clone();
+                    if !expanded {
+                        row.hit = hit.clone();
+                    }
                 }
             } else {
                 let (title, detail) = tool_render::display(&tool.name, &tool.input_preview);

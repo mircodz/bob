@@ -30,7 +30,9 @@ pub(super) fn message(previous: Phase, current: Phase) -> Option<&'static str> {
     match (previous, current) {
         (Phase::Working, Phase::Finished) => Some("Finished"),
         (Phase::Working, Phase::Failed) => Some("Stopped with an error"),
-        (Phase::Working, Phase::NeedsInput) => Some("Needs your input"),
+        (Phase::Working | Phase::Finished | Phase::Failed, Phase::NeedsInput) => {
+            Some("Needs your input")
+        }
         _ => None,
     }
 }
@@ -72,11 +74,14 @@ mod tests {
         use Phase::*;
         assert_eq!(message(Working, Finished), Some("Finished"));
         assert_eq!(message(Working, NeedsInput), Some("Needs your input"));
+        assert_eq!(message(Finished, NeedsInput), Some("Needs your input"));
+        assert_eq!(message(Failed, NeedsInput), Some("Needs your input"));
         assert_eq!(message(Working, Failed), Some("Stopped with an error"));
         for (previous, current) in [
             (Finished, Working),
             (Working, Working),
             (Finished, Finished),
+            (NeedsInput, NeedsInput),
             (NeedsInput, Working),
             (NeedsInput, Finished),
         ] {

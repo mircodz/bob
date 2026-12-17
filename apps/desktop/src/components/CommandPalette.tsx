@@ -264,15 +264,21 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   }, [query]);
 
   useEffect(() => {
+    setActiveIndex((i) => (rows.length === 0 ? 0 : Math.min(i, rows.length - 1)));
+  }, [rows.length]);
+
+  useEffect(() => {
     inputRef.current?.focus();
   }, []);
 
+  const clampedActiveIndex = rows.length === 0 ? 0 : Math.min(activeIndex, rows.length - 1);
+
   useEffect(() => {
-    const el = listRef.current?.querySelector(`[data-idx="${activeIndex}"]`);
+    const el = listRef.current?.querySelector(`[data-idx="${clampedActiveIndex}"]`);
     if (el instanceof HTMLElement) {
       el.scrollIntoView({ block: "nearest" });
     }
-  }, [activeIndex]);
+  }, [clampedActiveIndex]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "Escape") {
@@ -291,7 +297,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       }
     } else if (e.key === "Enter") {
       e.preventDefault();
-      const picked = rows[activeIndex];
+      const picked = rows[clampedActiveIndex];
       if (picked && !picked.disabled) {
         picked.onSelect();
       }
@@ -355,7 +361,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                     type="button"
                     data-idx={idx}
                     disabled={row.disabled}
-                    className={`palette-item ${idx === activeIndex ? "active" : ""} ${
+                    className={`palette-item ${idx === clampedActiveIndex ? "active" : ""} ${
                       row.disabled ? "disabled" : ""
                     }`}
                     onMouseEnter={() => setActiveIndex(idx)}

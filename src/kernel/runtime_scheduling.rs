@@ -131,7 +131,7 @@ impl Actor {
         Ok(Some(ScheduledStep::Ready(Box::new(self.load_op(run, id)?))))
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(super) fn scheduled_operation(&self, run: &RunId) -> anyhow::Result<Option<Op>> {
         let Some((id, _)) = self.select_operation(run)? else {
             return Ok(None);
@@ -142,13 +142,18 @@ impl Actor {
         let mut stmt = self.store.db.prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM agents WHERE operation=?1 AND state IN ('queued','running'))",
         )?;
-        Ok(stmt.query_row([operation], |r| r.get(0))?)
+        let pending: bool = stmt.query_row([operation], |r| r.get(0))?;
+        Ok(pending
+            && !crate::kernel::delegation::has_interrupted_children(&self.store.db, operation)?)
     }
     fn explore_ready(&self, operation: &str) -> anyhow::Result<bool> {
         let mut stmt = self.store.db.prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM agents WHERE operation=?1) AND NOT EXISTS(SELECT 1 FROM agents WHERE operation=?1 AND state IN ('queued','running'))",
         )?;
-        Ok(stmt.query_row([operation], |r| r.get(0))?)
+        if stmt.query_row([operation], |r| r.get::<_, bool>(0))? {
+            return Ok(true);
+        }
+        crate::kernel::delegation::has_interrupted_children(&self.store.db, operation)
     }
     fn read_agent_ready(&self, operation: &str) -> anyhow::Result<bool> {
         let op = OperationId(operation.to_string());

@@ -1364,6 +1364,17 @@ impl Actor {
                         if !crate::kernel::lifecycle::guidance(&tx, &run)?
                             && crate::kernel::lifecycle::blocked(&tx, &run)?
                         {
+                            if crate::kernel::lifecycle::notify_interrupted_children(
+                                &tx, &run, &thread,
+                            )? {
+                                tx.execute(
+                                    "UPDATE operations SET state='done' WHERE id=?1",
+                                    [&op.id],
+                                )?;
+                                change(&tx, Some(&thread), "operation_updated", &op.id.0)?;
+                                tx.commit()?;
+                                continue;
+                            }
                             crate::kernel::lifecycle::hold_join(&tx, &run, &thread)?;
                             tx.commit()?;
                             continue;
@@ -2496,12 +2507,19 @@ impl Actor {
                             r.get(0)
                         })
                         .optional()?;
+                    let held_interrupted: bool = tx.query_row(
+                        "SELECT t.held=1 AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.thread=t.id AND r.state='stopping') FROM threads t WHERE t.id=?1",
+                        [&target],
+                        |r| r.get(0),
+                    )?;
                     if matches!(
                         state.as_deref(),
                         Some("completed" | "failed" | "cancelled" | "unknown")
                     ) {
                         tx.execute("UPDATE agents SET reported=1 WHERE thread=?1", [&target])?;
                         crate::kernel::lifecycle::report_text(&tx, &target)
+                    } else if held_interrupted {
+                        Ok(Some(format!("Agent {target} was interrupted and held for recovery. Inspect progress with read_history if needed and resume it with send_message (unless the user stopped it) or stop it with stop_agent.")))
                     } else if crate::kernel::lifecycle::guidance(&tx, &op.run)? {
                         Ok(Some(format!("Agent {target} remains active. Wait yielded to accepted coordination; respond to guidance and wait again if needed.")))
                     } else {

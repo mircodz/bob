@@ -46,7 +46,7 @@ pub(super) struct Picker {
     pub selected: usize,
     pub searchable: bool,
     pub query: String,
-    command: &'static str,
+    pub(super) command: &'static str,
 }
 impl Picker {
     pub fn theme(current: &str) -> Self {
@@ -496,6 +496,12 @@ pub(super) async fn execute_with_defaults(
             let Some(name) = name else {
                 return Ok(Outcome::Picker(Picker::theme("dark")));
             };
+            if bob::ui::theme::Theme::parse(&name).is_none() {
+                bail!(
+                    "Unknown theme '{name}'. Available themes: {}",
+                    bob::ui::theme::Theme::NAMES.join(", ")
+                );
+            }
             let workspace = workspace.context("Workspace metadata unavailable")?;
             let saved = name.clone();
             tokio::task::spawn_blocking(move || {
@@ -511,12 +517,10 @@ pub(super) async fn execute_with_defaults(
                 let view = handle
                     .transcript(Some(thread.id.clone()), before, 200)
                     .await?;
-                if let Some(entry) = view
-                    .entries
-                    .iter()
-                    .rev()
-                    .find(|entry| entry.kind == bob::kernel::EntryKind::Assistant)
-                {
+                if let Some(entry) = view.entries.iter().rev().find(|entry| {
+                    entry.kind == bob::kernel::EntryKind::Assistant
+                        && (!entry.text.trim().is_empty() || entry.is_preview)
+                }) {
                     let mut text = String::new();
                     let mut offset = 0;
                     loop {

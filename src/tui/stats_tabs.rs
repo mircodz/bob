@@ -7,7 +7,7 @@ fn draw_tools(
 ) {
     let width = area.width as usize;
     let dim = Style::default().fg(Palette::DIM());
-    let tools = grouped_tools(&stats.tools);
+    let mut tools = grouped_tools(&stats.tools);
     if tools.is_empty() {
         frame.render_widget(
             Paragraph::new(" No tool calls recorded in this range.").style(dim),
@@ -15,17 +15,30 @@ fn draw_tools(
         );
         return;
     }
+    sort_tools(&mut tools, view.tool_sort);
 
     let max_calls = tools.iter().map(|t| t.calls).max().unwrap_or(1).max(1);
+    let wide = width >= 92;
     let name_col = 18usize.min(width / 3).max(10);
-    let bar_col = width.saturating_sub(name_col + 28).clamp(8, 34);
-    let header = format!(
-        "   {:<name_col$} {:<bar_col$} {:>8} {:>8} {:>6}",
-        "Tool", "Calls", "", "Failed", "Rate"
-    );
+    let fixed_extra = if wide { 45 } else { 36 };
+    let bar_col = width.saturating_sub(name_col + fixed_extra).clamp(6, 28);
+    let header = if wide {
+        format!(
+            "   {:<name_col$} {:<bar_col$} {:>8} {:>7} {:>8} {:>7} {:>6}",
+            "Tool", "Calls", "", "Avg", "Total", "Failed", "Rate"
+        )
+    } else {
+        format!(
+            "   {:<name_col$} {:<bar_col$} {:>8} {:>7} {:>7} {:>6}",
+            "Tool", "Calls", "", "Avg", "Failed", "Rate"
+        )
+    };
     frame.render_widget(
-        Paragraph::new(fit_text(&header, width))
-            .style(Style::default().fg(Palette::HEADING()).add_modifier(Modifier::BOLD)),
+        Paragraph::new(fit_text(&header, width)).style(
+            Style::default()
+                .fg(Palette::HEADING())
+                .add_modifier(Modifier::BOLD),
+        ),
         row(area, 0),
     );
 
@@ -55,20 +68,28 @@ fn draw_tools(
         let name_pad = " ".repeat(name_col.saturating_sub(name.width()));
         let bar = bar_eighths(item.calls, max_calls, bar_col);
         let bar_pad = " ".repeat(bar_col.saturating_sub(bar.width()));
+        let avg_str = format_opt_ms(item.avg_duration_ms);
+        let avg_color = if item.avg_duration_ms.unwrap_or(0) >= 1_500 {
+            Palette::WARN()
+        } else {
+            Palette::DIM()
+        };
+        let total_str = if item.timed_calls > 0 {
+            format_duration_ms(item.total_duration_ms)
+        } else {
+            "—".into()
+        };
         let (failed_str, rate_str, fail_color) = if item.failed == 0 {
             (String::new(), String::new(), Palette::DIM())
         } else {
             let pct = item.failed as f64 * 100.0 / item.calls.max(1) as f64;
-            let color = if pct >= 20.0 {
-                Palette::ERROR()
-            } else if pct >= 5.0 {
-                Palette::WARN()
-            } else {
-                Palette::DIM()
-            };
-            (commas(item.failed), pct_col(item.failed, item.calls), color)
+            (
+                commas(item.failed),
+                pct_col(item.failed, item.calls),
+                fail_rate_color(pct),
+            )
         };
-        let spans = vec![
+        let mut spans = vec![
             Span::styled(
                 marker,
                 Style::default()
@@ -78,7 +99,11 @@ fn draw_tools(
             ),
             Span::styled(
                 format!("{name}{name_pad} "),
-                if selected { bold().bg(bg) } else { text().bg(bg) },
+                if selected {
+                    bold().bg(bg)
+                } else {
+                    text().bg(bg)
+                },
             ),
             Span::styled(
                 format!("{bar}{bar_pad}"),
@@ -86,14 +111,23 @@ fn draw_tools(
             ),
             Span::styled(format!(" {:>8}", commas(item.calls)), text().bg(bg)),
             Span::styled(
-                format!(" {failed_str:>8}"),
+                format!(" {avg_str:>7}"),
+                Style::default().fg(avg_color).bg(bg),
+            ),
+        ];
+        if wide {
+            spans.push(Span::styled(format!(" {total_str:>8}"), dim.bg(bg)));
+        }
+        spans.extend([
+            Span::styled(
+                format!(" {failed_str:>7}"),
                 Style::default().fg(fail_color).bg(bg),
             ),
             Span::styled(
                 format!(" {rate_str:>6}"),
                 Style::default().fg(fail_color).bg(bg),
             ),
-        ];
+        ]);
         frame.render_widget(
             Paragraph::new(Line::from(spans)).style(Style::default().bg(bg)),
             row_rect,
@@ -105,9 +139,7 @@ fn draw_tools(
             .iter()
             .filter(|t| t.failed >= 2 && (t.failed * 100 / t.calls.max(1) >= 5 || t.failed >= 10))
             .collect();
-        notable.sort_by_key(|t| {
-            std::cmp::Reverse((t.failed * 1000 / t.calls.max(1), t.failed))
-        });
+        notable.sort_by_key(|t| std::cmp::Reverse((t.failed * 1000 / t.calls.max(1), t.failed)));
         notable.truncate(3);
         let footer_y = area.bottom().saturating_sub(1);
         let footer = if !notable.is_empty() {
@@ -116,25 +148,51 @@ fn draw_tools(
                 .enumerate()
                 .map(|(i, t)| {
                     if i == 0 {
-                        format!("{} failed {} of {} calls", safe(&t.name), commas(t.failed), commas(t.calls))
+                        format!(
+                            "{} failed {} of {} calls",
+                            safe(&t.name),
+                            commas(t.failed),
+                            commas(t.calls)
+                        )
                     } else {
-                        format!("{} {} of {}", safe(&t.name), commas(t.failed), commas(t.calls))
+                        format!(
+                            "{} {} of {}",
+                            safe(&t.name),
+                            commas(t.failed),
+                            commas(t.calls)
+                        )
                     }
                 })
                 .collect();
             Line::from(vec![
                 Span::styled("   Worth a look   ", Style::default().fg(Palette::WARN())),
-                Span::styled(
-                    fit_text(&parts.join(" · "), width.saturating_sub(18)),
-                    dim,
-                ),
+                Span::styled(fit_text(&parts.join(" · "), width.saturating_sub(18)), dim),
+            ])
+        } else if let Some(slowest) = tools
+            .iter()
+            .filter(|t| t.avg_duration_ms.is_some())
+            .max_by_key(|t| t.avg_duration_ms.unwrap_or(0))
+        {
+            let summary = format!(
+                "{} avg {} across {} {}",
+                safe(&slowest.name),
+                format_opt_ms(slowest.avg_duration_ms),
+                commas(slowest.timed_calls),
+                plural(slowest.timed_calls, "timed call", "timed calls")
+            );
+            Line::from(vec![
+                Span::styled("   Slowest        ", dim),
+                Span::styled(fit_text(&summary, width.saturating_sub(18)), text()),
             ])
         } else if more_below {
             Line::styled("   ↓ more", Style::default().fg(Palette::FAINT()))
         } else {
             Line::default()
         };
-        frame.render_widget(Paragraph::new(footer), Rect::new(area.x, footer_y, area.width, 1));
+        frame.render_widget(
+            Paragraph::new(footer),
+            Rect::new(area.x, footer_y, area.width, 1),
+        );
     }
 }
 
@@ -147,6 +205,7 @@ fn draw_projects(
 ) {
     let width = area.width as usize;
     let dim = Style::default().fg(Palette::DIM());
+    let faint = Style::default().fg(Palette::FAINT());
     if stats.projects.is_empty() {
         frame.render_widget(
             Paragraph::new(" No active projects in this range.").style(dim),
@@ -155,35 +214,46 @@ fn draw_projects(
         return;
     }
 
-    let total_req: u64 = stats.projects.iter().map(|p| p.requests).sum();
-    let max_req = stats
-        .projects
-        .iter()
-        .map(|p| p.requests)
-        .max()
-        .unwrap_or(1)
-        .max(1);
+    let mut projects = stats.projects.clone();
+    sort_projects(&mut projects, view.project_sort);
+
+    let total_req: u64 = projects.iter().map(|p| p.requests).sum();
+    let max_req = projects.iter().map(|p| p.requests).max().unwrap_or(1).max(1);
+    let show_avg = width >= 90;
     let bar_col = 12usize;
-    let proj_col = width.saturating_sub(bar_col + 47).clamp(16, 40);
-    let header = format!(
-        "   {:<proj_col$} {:>8} {:>9} {:<bar_col$} {:>6} {:>8}  Last active",
-        "Project", "Sessions", "Requests", "", "Share", "Tokens"
-    );
+    let fixed_cols = if show_avg { bar_col + 55 } else { bar_col + 47 };
+    let proj_col = width.saturating_sub(fixed_cols).clamp(16, 40);
+    let header = if show_avg {
+        format!(
+            "   {:<proj_col$} {:>8} {:>9} {:<bar_col$} {:>6} {:>8} {:>7}  Last active",
+            "Project", "Sessions", "Requests", "", "Share", "Tokens", "Avg"
+        )
+    } else {
+        format!(
+            "   {:<proj_col$} {:>8} {:>9} {:<bar_col$} {:>6} {:>8}  Last active",
+            "Project", "Sessions", "Requests", "", "Share", "Tokens"
+        )
+    };
     frame.render_widget(
-        Paragraph::new(fit_text(&header, width))
-            .style(Style::default().fg(Palette::HEADING()).add_modifier(Modifier::BOLD)),
+        Paragraph::new(fit_text(&header, width)).style(
+            Style::default()
+                .fg(Palette::HEADING())
+                .add_modifier(Modifier::BOLD),
+        ),
         row(area, 0),
     );
 
-    let list_h = area.height.saturating_sub(1) as usize;
-    view.projects.clamp(stats.projects.len());
-    let window = view.projects.window(stats.projects.len(), list_h.max(1));
+    let footer_rows: u16 = if area.height >= 4 { 2 } else { 0 };
+    let list_h = area.height.saturating_sub(1 + footer_rows) as usize;
+    let list_bottom = area.bottom().saturating_sub(footer_rows);
+    view.projects.clamp(projects.len());
+    let window = view.projects.window(projects.len(), list_h.max(1));
     for (row_offset, idx) in window.enumerate() {
         let y = area.y + 1 + row_offset as u16;
-        if y >= area.bottom() {
+        if y >= list_bottom {
             break;
         }
-        let item: &ProjectStats = &stats.projects[idx];
+        let item: &ProjectStats = &projects[idx];
         let selected = view.projects.selected == idx;
         let row_rect = Rect::new(area.x, y, area.width, 1);
         hits.push(Hit {
@@ -202,7 +272,7 @@ fn draw_projects(
         let bar_pad = " ".repeat(bar_col.saturating_sub(bar.width()));
         let share = share_short(item.requests, total_req);
         let active = relative_day(item.last_active, stats.today);
-        let spans = vec![
+        let mut spans = vec![
             Span::styled(
                 marker,
                 Style::default()
@@ -212,7 +282,11 @@ fn draw_projects(
             ),
             Span::styled(
                 format!("{label}{pad}"),
-                if selected { bold().bg(bg) } else { text().bg(bg) },
+                if selected {
+                    bold().bg(bg)
+                } else {
+                    text().bg(bg)
+                },
             ),
             Span::styled(format!(" {:>8}", commas(item.sessions)), text().bg(bg)),
             Span::styled(format!(" {:>9} ", commas(item.requests)), text().bg(bg)),
@@ -222,30 +296,65 @@ fn draw_projects(
             ),
             Span::styled(format!(" {share:>6}"), dim.bg(bg)),
             Span::styled(format!(" {:>8}", compact_num(item.tokens)), text().bg(bg)),
-            Span::styled(format!("  {active}"), dim.bg(bg)),
         ];
+        if show_avg {
+            spans.push(Span::styled(
+                format!(" {:>7}", format_opt_ms(item.avg_request_ms)),
+                dim.bg(bg),
+            ));
+        }
+        spans.push(Span::styled(format!("  {active}"), dim.bg(bg)));
         frame.render_widget(
             Paragraph::new(Line::from(spans)).style(Style::default().bg(bg)),
             row_rect,
         );
     }
+
+    if footer_rows >= 2 {
+        let sel = &projects[view.projects.selected.min(projects.len() - 1)];
+        let detail = format!(
+            "   {} · {} {} · avg req {} · {} tokens",
+            single_line(&sel.workspace),
+            commas(sel.sessions),
+            plural(sel.sessions, "session", "sessions"),
+            format_opt_ms(sel.avg_request_ms),
+            compact_num(sel.tokens),
+        );
+        frame.render_widget(
+            Paragraph::new(fit_text(&detail, width)).style(faint),
+            Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1),
+        );
+    }
 }
 
 fn grouped_tools(raw: &[ToolStats]) -> Vec<ToolStats> {
-    let mut map: std::collections::BTreeMap<String, (u64, u64)> = std::collections::BTreeMap::new();
+    let mut map: std::collections::BTreeMap<String, (u64, u64, u64, u64)> =
+        std::collections::BTreeMap::new();
     for tool in raw {
         let (title, _) = tool_render::display(&tool.name, &serde_json::Value::Null);
         let entry = map.entry(title).or_default();
-        entry.0 += tool.calls;
-        entry.1 += tool.failed;
+        entry.0 = entry.0.saturating_add(tool.calls);
+        entry.1 = entry.1.saturating_add(tool.failed);
+        if tool.timed_calls > 0 {
+            entry.2 = entry.2.saturating_add(tool.total_duration_ms);
+            entry.3 = entry.3.saturating_add(tool.timed_calls);
+        } else if let Some(avg) = tool.avg_duration_ms {
+            entry.2 = entry.2.saturating_add(avg.saturating_mul(tool.calls));
+            entry.3 = entry.3.saturating_add(tool.calls);
+        }
     }
     let mut list: Vec<ToolStats> = map
         .into_iter()
-        .map(|(name, (calls, failed))| ToolStats {
-            name,
-            calls,
-            failed,
-            ..Default::default()
+        .map(|(name, (calls, failed, total_duration_ms, timed_calls))| {
+            let avg_duration_ms = (timed_calls > 0).then(|| total_duration_ms / timed_calls);
+            ToolStats {
+                name,
+                calls,
+                failed,
+                avg_duration_ms,
+                total_duration_ms,
+                timed_calls,
+            }
         })
         .collect();
     list.sort_by(|a, b| {
@@ -255,6 +364,238 @@ fn grouped_tools(raw: &[ToolStats]) -> Vec<ToolStats> {
             .then_with(|| a.name.cmp(&b.name))
     });
     list
+}
+
+fn sort_models(models: &mut [ModelStats], sort: ModelSort) {
+    models.sort_by(|a, b| {
+        let ord = match sort {
+            ModelSort::Requests => b.requests.cmp(&a.requests),
+            ModelSort::Tokens => {
+                let ta = total_input(&a.usage).saturating_add(a.usage.output_tokens);
+                let tb = total_input(&b.usage).saturating_add(b.usage.output_tokens);
+                tb.cmp(&ta)
+            }
+            ModelSort::Latency => b
+                .avg_duration_ms
+                .unwrap_or(0)
+                .cmp(&a.avg_duration_ms.unwrap_or(0)),
+            ModelSort::Speed => b
+                .output_tokens_per_sec
+                .unwrap_or(0.0)
+                .total_cmp(&a.output_tokens_per_sec.unwrap_or(0.0)),
+        };
+        ord.then_with(|| b.requests.cmp(&a.requests))
+            .then_with(|| a.model.cmp(&b.model))
+    });
+}
+
+fn sort_tools(tools: &mut [ToolStats], sort: ToolSort) {
+    tools.sort_by(|a, b| {
+        let ord = match sort {
+            ToolSort::Calls => b.calls.cmp(&a.calls),
+            ToolSort::AvgTime => b
+                .avg_duration_ms
+                .unwrap_or(0)
+                .cmp(&a.avg_duration_ms.unwrap_or(0)),
+            ToolSort::TotalTime => b.total_duration_ms.cmp(&a.total_duration_ms),
+            ToolSort::Failures => b.failed.cmp(&a.failed),
+        };
+        ord.then_with(|| b.calls.cmp(&a.calls))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+}
+
+fn sort_projects(projects: &mut [ProjectStats], sort: ProjectSort) {
+    projects.sort_by(|a, b| {
+        let ord = match sort {
+            ProjectSort::Requests => b.requests.cmp(&a.requests),
+            ProjectSort::Tokens => b.tokens.cmp(&a.tokens),
+            ProjectSort::Recent => b.last_active.cmp(&a.last_active),
+            ProjectSort::AvgReq => b
+                .avg_request_ms
+                .unwrap_or(0)
+                .cmp(&a.avg_request_ms.unwrap_or(0)),
+        };
+        ord.then_with(|| b.requests.cmp(&a.requests))
+            .then_with(|| a.workspace.cmp(&b.workspace))
+    });
+}
+
+fn single_provider_prefix(models: &[ModelStats]) -> bool {
+    let mut provider: Option<&str> = None;
+    for item in models {
+        let Some((prov, _)) = item.model.split_once(':') else {
+            return false;
+        };
+        match provider {
+            None => provider = Some(prov),
+            Some(prev) if prev != prov => return false,
+            _ => {}
+        }
+    }
+    provider.is_some()
+}
+
+fn display_model_name(model: &str, hide_provider: bool) -> &str {
+    if hide_provider {
+        model.split_once(':').map_or(model, |(_, rest)| rest)
+    } else {
+        model
+    }
+}
+
+fn build_token_mix_bar(usage: &bob::types::Usage, width: usize) -> Line<'static> {
+    let faint = Style::default().fg(Palette::FAINT());
+    let parts = [
+        (usage.cache_read_input_tokens, Palette::OK()),
+        (usage.cache_creation_input_tokens, Palette::ACCENT()),
+        (usage.input_tokens, Palette::WARN()),
+        (usage.output_tokens, Palette::DIM()),
+    ];
+    let total: u64 = parts
+        .iter()
+        .fold(0u64, |acc, (v, _)| acc.saturating_add(*v));
+    if total == 0 || width == 0 {
+        return Line::from(vec![
+            Span::raw("           "),
+            Span::styled("░".repeat(width), faint),
+        ]);
+    }
+    let mut cells = [0usize; 4];
+    let mut used = 0usize;
+    for (idx, &(val, _)) in parts.iter().enumerate() {
+        if val > 0 {
+            let w = ((val as u128 * width as u128 + (total as u128 / 2)) / total as u128)
+                .max(1)
+                .min(width as u128) as usize;
+            cells[idx] = w;
+            used += w;
+        }
+    }
+    while used > width {
+        if let Some((idx, _)) = cells
+            .iter()
+            .enumerate()
+            .filter(|(_, &c)| c > 1)
+            .max_by_key(|(_, &c)| c)
+        {
+            cells[idx] -= 1;
+            used -= 1;
+        } else {
+            break;
+        }
+    }
+    if used < width {
+        if let Some((idx, _)) = parts.iter().enumerate().max_by_key(|(_, (v, _))| *v) {
+            cells[idx] += width - used;
+        }
+    }
+    let mut spans = vec![Span::raw("           ")];
+    for (idx, &(_, color)) in parts.iter().enumerate() {
+        if cells[idx] > 0 {
+            spans.push(Span::styled("█".repeat(cells[idx]), Style::default().fg(color)));
+        }
+    }
+    Line::from(spans)
+}
+
+fn build_daily_trend(
+    stats: &Stats,
+    range: Range,
+    metric: TrendMetric,
+    max_width: usize,
+) -> Option<(Line<'static>, Line<'static>)> {
+    if stats.model_activity.is_empty() || max_width < 12 {
+        return None;
+    }
+    let floor = range.days().map(|d| stats.today - i64::from(d) + 1);
+    let mut by_day: std::collections::BTreeMap<i64, u64> = std::collections::BTreeMap::new();
+    for entry in &stats.model_activity {
+        if entry.day <= stats.today && floor.is_none_or(|f| entry.day >= f) {
+            let v = match metric {
+                TrendMetric::Requests => entry.requests,
+                TrendMetric::Tokens => entry.tokens,
+            };
+            *by_day.entry(entry.day).or_default() += v;
+        }
+    }
+    if by_day.is_empty() {
+        return None;
+    }
+    let first_day = floor.unwrap_or_else(|| *by_day.keys().next().unwrap_or(&stats.today));
+    let span_days = (stats.today - first_day + 1).max(1) as usize;
+    // Reserve space for the trailing metric & peak readout so it stays visible on 80-col terminals.
+    let bar_budget = max_width.saturating_sub(32).clamp(8, 42);
+    let bucket_days = span_days.div_ceil(bar_budget).max(1);
+    let mut buckets: Vec<(i64, u64)> = Vec::new();
+    let mut cursor = first_day;
+    while cursor <= stats.today {
+        let end = (cursor + bucket_days as i64 - 1).min(stats.today);
+        let mut sum = 0u64;
+        for d in cursor..=end {
+            sum = sum.saturating_add(by_day.get(&d).copied().unwrap_or(0));
+        }
+        buckets.push((cursor, sum));
+        cursor += bucket_days as i64;
+    }
+    let max_val = buckets.iter().map(|(_, v)| *v).max().unwrap_or(0);
+    if max_val == 0 {
+        return None;
+    }
+    let (peak_day, peak_val) = buckets
+        .iter()
+        .copied()
+        .max_by_key(|(_, v)| *v)
+        .unwrap_or((stats.today, 0));
+
+    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let dim = Style::default().fg(Palette::DIM());
+    let faint = Style::default().fg(Palette::FAINT());
+    let accent = Style::default().fg(Palette::ACCENT());
+
+    let col_repeat = if buckets.len() * 2 <= bar_budget { 2 } else { 1 };
+    let mut spans = vec![Span::styled(" Trend     ", dim)];
+    for &(_, val) in &buckets {
+        if val == 0 {
+            spans.push(Span::styled("·".repeat(col_repeat), faint));
+        } else {
+            let idx = ((val * 7 + max_val / 2) / max_val).min(7) as usize;
+            let bar: String = std::iter::repeat_n(BARS[idx], col_repeat).collect();
+            spans.push(Span::styled(bar, accent));
+        }
+    }
+    let peak_label = match metric {
+        TrendMetric::Requests => format!("{} req", commas(peak_val)),
+        TrendMetric::Tokens => format!("{} tok", compact_num(peak_val)),
+    };
+    let bucket_hint = if bucket_days > 1 {
+        format!("{bucket_days}d/bar")
+    } else {
+        "daily".into()
+    };
+    spans.push(Span::styled(
+        format!(
+            "  {} · peak {peak_label} ({})",
+            metric.label(),
+            short_date(peak_day)
+        ),
+        dim,
+    ));
+
+    let chart_w = buckets.len() * col_repeat;
+    let start_label = short_date(first_day);
+    let end_label = short_date(stats.today);
+    let axis_str = if chart_w >= start_label.len() + end_label.len() + 2 {
+        let gap = chart_w - start_label.len() - end_label.len();
+        format!("{start_label}{}{end_label}  ({bucket_hint})", " ".repeat(gap))
+    } else {
+        format!("{start_label}–{end_label}  ({bucket_hint})")
+    };
+    let axis_line = Line::from(vec![
+        Span::raw("           "),
+        Span::styled(axis_str, faint),
+    ]);
+    Some((Line::from(spans), axis_line))
 }
 
 fn build_activity_grid(
@@ -273,6 +614,7 @@ fn build_activity_grid(
     let desired_weeks = match range {
         Range::Days7 => 2,
         Range::Days30 => 5,
+        Range::Days90 => 13,
         Range::AllTime => {
             let earliest = by_day.keys().next().copied().unwrap_or(stats.today);
             ((stats.today - earliest) / 7 + 1).clamp(6, max_weeks)
@@ -449,10 +791,17 @@ fn build_quick_facts(stats: &Stats, range: Range) -> Vec<(&'static str, String)>
     let tools = grouped_tools(&stats.tools);
     let top_tool = tools.first().map_or_else(
         || "—".into(),
-        |t| format!("{} ({} {})", safe(&t.name), commas(t.calls), plural(t.calls, "call", "calls")),
+        |t| {
+            format!(
+                "{} ({} {})",
+                safe(&t.name),
+                commas(t.calls),
+                plural(t.calls, "call", "calls")
+            )
+        },
     );
 
-    vec![
+    let mut facts = vec![
         ("Streak", streak_str),
         ("Active", active_str),
         ("Busiest", busiest_str),
@@ -460,7 +809,22 @@ fn build_quick_facts(stats: &Stats, range: Range) -> Vec<(&'static str, String)>
         ("Model", top_model),
         ("Project", top_project),
         ("Tool", top_tool),
-    ]
+    ];
+    if let Some(slowest) = tools
+        .iter()
+        .filter(|t| t.avg_duration_ms.is_some())
+        .max_by_key(|t| t.avg_duration_ms.unwrap_or(0))
+    {
+        facts.push((
+            "Slowest",
+            format!(
+                "{} ({} avg)",
+                safe(&slowest.name),
+                format_opt_ms(slowest.avg_duration_ms)
+            ),
+        ));
+    }
+    facts
 }
 
 fn build_hours_sparkline(stats: &Stats, range: Range) -> (Vec<Span<'static>>, String) {
@@ -502,6 +866,51 @@ fn heat_cell(count: u64, max: u64) -> (char, Style) {
         ('▓', Style::default().fg(Palette::ACCENT()))
     } else {
         ('█', bold().fg(Palette::OK()))
+    }
+}
+
+fn fail_rate_color(pct: f64) -> ratatui::style::Color {
+    if pct >= 20.0 {
+        Palette::ERROR()
+    } else if pct >= 5.0 {
+        Palette::WARN()
+    } else {
+        Palette::DIM()
+    }
+}
+
+fn format_opt_ms(ms: Option<u64>) -> String {
+    ms.map_or_else(|| "—".into(), format_duration_ms)
+}
+
+fn format_duration_ms(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1_000.0)
+    } else if ms < 3_600_000 {
+        let mins = ms / 60_000;
+        let secs = (ms % 60_000) / 1_000;
+        if secs == 0 {
+            format!("{mins}m")
+        } else {
+            format!("{mins}m{secs}s")
+        }
+    } else {
+        let hours = ms / 3_600_000;
+        let mins = (ms % 3_600_000) / 60_000;
+        if mins == 0 {
+            format!("{hours}h")
+        } else {
+            format!("{hours}h{mins}m")
+        }
+    }
+}
+
+fn format_speed(tps: Option<f64>) -> String {
+    match tps {
+        Some(v) if v.is_finite() && v > 0.0 => format!("{} t/s", v.round() as u64),
+        _ => "—".into(),
     }
 }
 
@@ -710,7 +1119,7 @@ fn hour_label(hour: u8) -> String {
 mod tests {
     use super::*;
     use crate::tui::{render::draw, state::App, state::Reply};
-    use bob::kernel::{SessionId, ThreadId, ThreadState, ThreadSummary, View};
+    use bob::kernel::{DailyModelActivity, SessionId, ThreadId, ThreadState, ThreadSummary, View};
     use bob::types::Usage;
     use crossterm::event::KeyEventKind;
     use ratatui::{backend::TestBackend, Terminal};
@@ -747,7 +1156,7 @@ mod tests {
             usage: Usage {
                 input_tokens: 100_000_000,
                 output_tokens: 19_500_000,
-                cache_creation_input_tokens: 0,
+                cache_creation_input_tokens: 20_000_000,
                 cache_read_input_tokens: 1_540_000_000,
             },
             activity: vec![
@@ -755,6 +1164,29 @@ mod tests {
                 (today - 1, 14, 25),
                 (today, 2, 40),
             ],
+            model_activity: vec![
+                DailyModelActivity {
+                    day: today - 2,
+                    model: "copilot:claude-opus-5.5".into(),
+                    requests: 10,
+                    tokens: 250_000,
+                },
+                DailyModelActivity {
+                    day: today - 1,
+                    model: "copilot:claude-opus-5.5".into(),
+                    requests: 25,
+                    tokens: 600_000,
+                },
+                DailyModelActivity {
+                    day: today,
+                    model: "copilot:claude-opus-5.5".into(),
+                    requests: 40,
+                    tokens: 1_200_000,
+                },
+            ],
+            avg_first_output_ms: Some(640),
+            avg_request_ms: Some(2_400),
+            avg_tool_ms: Some(320),
             models: vec![
                 ModelStats {
                     model: "copilot:claude-opus-5.5".into(),
@@ -763,17 +1195,23 @@ mod tests {
                     usage: Usage {
                         input_tokens: 100_000_000,
                         output_tokens: 19_500_000,
-                        cache_creation_input_tokens: 0,
+                        cache_creation_input_tokens: 20_000_000,
                         cache_read_input_tokens: 1_540_000_000,
                     },
-                    ..Default::default()
+                    avg_first_output_ms: Some(610),
+                    avg_duration_ms: Some(2_400),
+                    p95_duration_ms: Some(8_100),
+                    output_tokens_per_sec: Some(78.4),
                 },
                 ModelStats {
                     model: "copilot:grok-4.7".into(),
                     requests: 25,
                     failed: 0,
                     usage: Usage::default(),
-                    ..Default::default()
+                    avg_first_output_ms: Some(320),
+                    avg_duration_ms: Some(1_100),
+                    p95_duration_ms: Some(2_200),
+                    output_tokens_per_sec: Some(112.0),
                 },
             ],
             tools: vec![
@@ -781,37 +1219,49 @@ mod tests {
                     name: "bash".into(),
                     calls: 2_930,
                     failed: 69,
-                    ..Default::default()
+                    avg_duration_ms: Some(1_850),
+                    total_duration_ms: 5_420_500,
+                    timed_calls: 2_930,
                 },
                 ToolStats {
                     name: "edit_file".into(),
                     calls: 600,
                     failed: 50,
-                    ..Default::default()
+                    avg_duration_ms: Some(40),
+                    total_duration_ms: 24_000,
+                    timed_calls: 600,
                 },
                 ToolStats {
                     name: "multi_edit".into(),
                     calls: 201,
                     failed: 19,
-                    ..Default::default()
+                    avg_duration_ms: Some(100),
+                    total_duration_ms: 20_100,
+                    timed_calls: 201,
                 },
                 ToolStats {
                     name: "write_file".into(),
                     calls: 80,
                     failed: 5,
-                    ..Default::default()
+                    avg_duration_ms: Some(50),
+                    total_duration_ms: 4_000,
+                    timed_calls: 80,
                 },
                 ToolStats {
                     name: "create_file".into(),
                     calls: 28,
                     failed: 2,
-                    ..Default::default()
+                    avg_duration_ms: Some(30),
+                    total_duration_ms: 840,
+                    timed_calls: 28,
                 },
                 ToolStats {
                     name: "lsp".into(),
                     calls: 18,
                     failed: 11,
-                    ..Default::default()
+                    avg_duration_ms: Some(450),
+                    total_duration_ms: 8_100,
+                    timed_calls: 18,
                 },
             ],
             projects: vec![
@@ -821,7 +1271,7 @@ mod tests {
                     requests: 5_322,
                     tokens: 1_410_000_000,
                     last_active: today * 86_400 + 43_320,
-                    ..Default::default()
+                    avg_request_ms: Some(2_350),
                 },
                 ProjectStats {
                     workspace: "/work/ofbot".into(),
@@ -829,11 +1279,10 @@ mod tests {
                     requests: 581,
                     tokens: 160_000_000,
                     last_active: (today - 5) * 86_400 + 83_640,
-                    ..Default::default()
+                    avg_request_ms: Some(3_100),
                 },
             ],
             session_list: Vec::new(),
-            ..Default::default()
         }
     }
 
@@ -843,6 +1292,45 @@ mod tests {
         assert_eq!(weekday(0), 3); // Thu
         assert_eq!(civil_from_days(20_797), (2026, 12, 10));
         assert_eq!(weekday(20_797), 3); // Thu Dec 10, 2026
+    }
+
+    #[test]
+    fn range_parsing_and_cycling_cover_90d() {
+        assert_eq!(Range::parse("").unwrap(), Range::AllTime);
+        assert_eq!(Range::parse("7d").unwrap(), Range::Days7);
+        assert_eq!(Range::parse("30d").unwrap(), Range::Days30);
+        assert_eq!(Range::parse("90d").unwrap(), Range::Days90);
+        assert_eq!(Range::parse("90").unwrap(), Range::Days90);
+        assert_eq!(Range::parse("all").unwrap(), Range::AllTime);
+        assert!(Range::parse("14d").is_err());
+
+        assert_eq!(Range::AllTime.cycle(), Range::Days7);
+        assert_eq!(Range::Days7.cycle(), Range::Days30);
+        assert_eq!(Range::Days30.cycle(), Range::Days90);
+        assert_eq!(Range::Days90.cycle(), Range::AllTime);
+    }
+
+    #[test]
+    fn grouped_tools_aggregates_weighted_durations() {
+        let stats = sample_stats();
+        let grouped = grouped_tools(&stats.tools);
+        let edit = grouped.iter().find(|t| t.name == "Edit").unwrap();
+        assert_eq!(edit.calls, 801);
+        assert_eq!(edit.failed, 69);
+        assert_eq!(edit.timed_calls, 801);
+        assert_eq!(edit.total_duration_ms, 44_100);
+        assert_eq!(edit.avg_duration_ms, Some(44_100 / 801));
+    }
+
+    #[test]
+    fn duration_and_speed_formatting_are_compact() {
+        assert_eq!(format_duration_ms(45), "45ms");
+        assert_eq!(format_duration_ms(1_850), "1.9s");
+        assert_eq!(format_duration_ms(125_000), "2m5s");
+        assert_eq!(format_duration_ms(3_600_000), "1h");
+        assert_eq!(format_opt_ms(None), "—");
+        assert_eq!(format_speed(Some(78.6)), "79 t/s");
+        assert_eq!(format_speed(None), "—");
     }
 
     #[tokio::test]
@@ -888,43 +1376,90 @@ mod tests {
             result: Ok(sample_stats()),
         });
 
-        // Overview covers the entire frame (no sidebar or composer chrome).
-        let text = screen(&mut app, 110, 32);
+        // Overview covers the entire frame with latency, token mix, daily trend, and clickable range pills.
+        let text = screen(&mut app, 120, 36);
         assert!(text.contains("[Overview]"), "{text}");
-        assert!(!text.contains("Sessions"), "{text}");
+        assert!(text.contains("7d") && text.contains("90d") && text.contains("[All]"), "{text}");
         assert!(text.contains("6,365 model requests"), "{text}");
-        assert!(text.contains("93.9% from cache"), "{text}");
+        assert!(text.contains("avg req 2.4s"), "{text}");
+        assert!(text.contains("TTFT 640ms"), "{text}");
+        assert!(text.contains("avg tool 320ms"), "{text}");
+        assert!(text.contains("92.8% from cache"), "{text}");
+        assert!(text.contains("write 20.0M"), "{text}");
+        assert!(text.contains("Trend"), "{text}");
+        assert!(text.contains("peak 40 req"), "{text}");
         assert!(text.contains("3 days, best 3"), "{text}");
         assert!(text.contains("Peak hour   2 am"), "{text}");
         assert!(!text.contains("Enter resume"), "{text}");
 
-        // Models tab
+        // 'm' toggles the daily trend metric between requests and tokens.
+        app.key(key(KeyCode::Char('m')), &mut jobs);
+        let text = screen(&mut app, 120, 36);
+        assert!(text.contains("peak 1.2M tok"), "{text}");
+
+        // Standard 80x24 terminal keeps all KPIs and trend readout unclipped.
+        let narrow = screen(&mut app, 80, 24);
+        assert!(narrow.contains("18 sess"), "{narrow}");
+        assert!(narrow.contains("6,365 req"), "{narrow}");
+        assert!(narrow.contains("8.2k tools"), "{narrow}");
+        assert!(narrow.contains("23 agents"), "{narrow}");
+        assert!(narrow.contains("avg req 2.4s"), "{narrow}");
+        assert!(narrow.contains("TTFT 640ms"), "{narrow}");
+
+        // Short terminal makes Overview scrollable instead of silently clipping.
+        let short = screen(&mut app, 100, 14);
+        assert!(short.contains("more lines"), "{short}");
+        app.key(key(KeyCode::Down), &mut jobs);
+        assert_eq!(app.stats.as_ref().unwrap().overview_scroll, 1);
+
+        // Models tab shows TTFT, Avg, P95, Speed, Cache, Tokens, Fail, and detail footer.
         app.key(key(KeyCode::Right), &mut jobs);
-        let text = screen(&mut app, 110, 32);
+        let text = screen(&mut app, 120, 32);
         assert!(text.contains("[Models]"), "{text}");
+        assert!(text.contains("TTFT") && text.contains("P95") && text.contains("Speed"), "{text}");
+        assert!(text.contains("claude-opus-5.5"), "{text}");
+        assert!(text.contains("610ms"), "{text}");
+        assert!(text.contains("8.1s"), "{text}");
+        assert!(text.contains("78 t/s"), "{text}");
         assert!(text.contains("copilot:claude-opus-5.5"), "{text}");
-        assert!(text.contains("23 launched"), "{text}");
+        assert!(text.contains("23 agents launched"), "{text}");
 
-        // Tools tab groups Edit and Write and highlights high-failure tools.
+        // 's' cycles sort order on Models (Speed puts grok-4.7 112 t/s first).
+        app.key(key(KeyCode::Char('s')), &mut jobs); // Tokens
+        app.key(key(KeyCode::Char('s')), &mut jobs); // Latency
+        app.key(key(KeyCode::Char('s')), &mut jobs); // Speed
+        let sorted = screen(&mut app, 120, 32);
+        assert!(sorted.contains("sort (speed)"), "{sorted}");
+        assert!(sorted.contains("copilot:grok-4.7"), "{sorted}");
+
+        // Tools tab shows weighted Avg + Total duration alongside failure highlights.
         app.key(key(KeyCode::Right), &mut jobs);
-        let text = screen(&mut app, 110, 32);
+        let text = screen(&mut app, 120, 32);
         assert!(text.contains("[Tools]"), "{text}");
-        assert!(text.contains("Edit"), "{text}");
-        assert!(text.contains("801"), "{text}");
-        assert!(text.contains("Write"), "{text}");
-        assert!(text.contains("108"), "{text}");
-        assert!(text.contains("Worth a look   LSP failed 11 of 18 calls"), "{text}");
+        assert!(text.contains("Avg") && text.contains("Total"), "{text}");
+        assert!(text.contains("1.9s"), "{text}");
+        assert!(text.contains("Edit") && text.contains("801") && text.contains("55ms"), "{text}");
+        assert!(text.contains("Write") && text.contains("108"), "{text}");
+        assert!(
+            text.contains("Worth a look   LSP failed 11 of 18 calls"),
+            "{text}"
+        );
 
-        // Projects tab wraps back to Overview on Right.
+        // Projects tab shows Avg request latency and full workspace footer.
         app.key(key(KeyCode::Right), &mut jobs);
-        let text = screen(&mut app, 110, 32);
+        let text = screen(&mut app, 120, 32);
         assert!(text.contains("[Projects]"), "{text}");
         assert!(text.contains("/work/bob-rs"), "{text}");
+        assert!(text.contains("2.4s"), "{text}");
         assert!(text.contains("/work/ofbot"), "{text}");
 
-        // 'r' cycles range and Esc closes /stats without queuing any StopThread job.
+        // 'r' cycles range through 7d -> 30d -> 90d -> AllTime, and Esc closes cleanly.
         app.key(key(KeyCode::Char('r')), &mut jobs);
         assert_eq!(app.stats.as_ref().unwrap().range, Range::Days7);
+        app.key(key(KeyCode::Char('r')), &mut jobs);
+        assert_eq!(app.stats.as_ref().unwrap().range, Range::Days30);
+        app.key(key(KeyCode::Char('r')), &mut jobs);
+        assert_eq!(app.stats.as_ref().unwrap().range, Range::Days90);
         app.key(
             KeyEvent::new_with_kind(KeyCode::Esc, KeyModifiers::NONE, KeyEventKind::Press),
             &mut jobs,

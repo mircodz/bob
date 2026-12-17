@@ -501,7 +501,7 @@ fn task_aggregation_retains_successful_siblings_and_restricts_roles() {
         readable,
         "## one · completed\n\nkept success\n\n## two · failed\n\nkept failure"
     );
-    for name in ["task", "explore", "spawn_agent", "launch_agent", "workflow"] {
+    for name in ["task", "explore", "spawn_agent", "launch_agent"] {
         assert!(!delegation::allowed("task", name));
         assert!(!delegation::allowed("explore", name));
     }

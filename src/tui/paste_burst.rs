@@ -6,7 +6,7 @@ use tokio::time::Instant;
 const CHAR_INTERVAL: Duration = Duration::from_millis(12);
 /// Idle time after the last burst key before flushing buffered text.
 const IDLE_FLUSH: Duration = Duration::from_millis(20);
-/// Match `Draft::paste`'s 128 KiB byte ceiling so an unbounded paste never buffers indefinitely.
+/// Cap burst buffering above `Draft::paste`'s 64 KiB `INPUT_LIMIT` so an unbounded paste never buffers indefinitely.
 const MAX_BUFFER_BYTES: usize = 128 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]

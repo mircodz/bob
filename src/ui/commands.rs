@@ -24,7 +24,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "/reasoning",
         "set reasoning effort (off/low/medium/high/max)",
     ),
-    ("/theme", "switch color theme (dark/light/terminal)"),
+    ("/theme", "switch color theme (dark/light/…)"),
     ("/voice", "switch the voice dictation model"),
     ("/jobs", "list, inspect, or stop background jobs"),
     (

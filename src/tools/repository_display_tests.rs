@@ -381,3 +381,54 @@ async fn repository_display_pages_full_utf8_results_and_reopens_read_only_withou
     .await
     .expect("repository display runtime fixture timed out");
 }
+
+#[tokio::test]
+async fn write_file_display_text_renders_diff_only_for_new_files() {
+    let root = TestDir::new();
+    let tools = ToolService::default();
+    let thread = ThreadId::new();
+
+    let create_prepared = tools
+        .prepare(root.invocation(
+            &thread,
+            "write_file",
+            json!({"path": "new.txt", "content": "hello\nworld\n"}),
+        ))
+        .await
+        .unwrap();
+    let create_outcome = run(&tools, create_prepared.clone()).await;
+    assert!(!create_outcome.is_error, "{}", create_outcome.text);
+    let created_display = tools
+        .display_text(&create_prepared, &create_outcome)
+        .unwrap()
+        .expect("new file created via write_file should render diff display text");
+    assert!(created_display.contains("+2 -0"), "{created_display}");
+    assert!(
+        created_display.contains("+hello\n+world\n"),
+        "{created_display}"
+    );
+
+    // Overwriting an existing file already includes a before->after diff in outcome.text.
+    let overwrite_prepared = tools
+        .prepare(root.invocation(
+            &thread,
+            "write_file",
+            json!({"path": "new.txt", "content": "hello\nupdated\n"}),
+        ))
+        .await
+        .unwrap();
+    let overwrite_outcome = run(&tools, overwrite_prepared.clone()).await;
+    assert!(!overwrite_outcome.is_error, "{}", overwrite_outcome.text);
+    assert!(
+        tools
+            .display_text(&overwrite_prepared, &overwrite_outcome)
+            .unwrap()
+            .is_none(),
+        "overwriting an existing file should preserve outcome.text diff"
+    );
+    assert!(
+        overwrite_outcome.text.contains("-world\n+updated\n"),
+        "{}",
+        overwrite_outcome.text
+    );
+}

@@ -593,6 +593,7 @@ pub(super) struct Pane {
     pub recalled: Option<String>,
     pub question: Option<QuestionPrompt>,
     pub plan: Option<PlanPrompt>,
+    pub prompt_backgrounded: bool,
     metadata_key: Option<(u64, i64)>,
     metadata_tracked: HashSet<CommandId>,
     metadata_pending: bool,
@@ -616,7 +617,6 @@ pub(super) struct Pane {
     pub render_builds: usize,
     #[cfg(test)]
     pub block_layouts: std::cell::Cell<usize>,
-    pub newer: VecDeque<Option<i64>>,
     pub generation: u64,
     pub viewport: Viewport,
     pub view: Option<View>,
@@ -740,7 +740,6 @@ impl Pane {
         self.before = None;
         self.pinned_before = None;
         self.loaded_before = None;
-        self.newer.clear();
         self.history = history::History::default();
         self.submissions.clear();
         self.submission_revision += 1;
@@ -812,7 +811,7 @@ pub(super) enum HitAction {
     Completion(usize),
     Picker(usize),
     StatsTab(stats::Tab),
-    StatsRange,
+    StatsRange(stats::Range),
     StatsRow(usize),
     Question,
     Plan,
@@ -847,6 +846,7 @@ pub(super) struct App {
     pub workspace: Option<PathBuf>,
     pub branch: Option<String>,
     pub services: Option<std::sync::Arc<bob::services::Services>>,
+    pub(super) last_lsp_stamp: Option<u64>,
     pub provider: Option<bob::provider::ProviderService>,
     pub defaults: commands::DefaultsWriter,
     pub picker: Option<commands::Picker>,
@@ -1024,6 +1024,7 @@ impl App {
             workspace: None,
             branch: None,
             services: None,
+            last_lsp_stamp: None,
             provider: None,
             defaults: commands::DefaultsWriter::default(),
             picker: None,
@@ -1101,6 +1102,9 @@ impl App {
                 Focus::Permission
             }
         } else if pane.question.is_some() || pane.plan.is_some() {
+            if pane.prompt_backgrounded {
+                return;
+            }
             if self.focus == Focus::ControlInvalidated {
                 Focus::ControlInvalidated
             } else if pane.plan.is_some() && (self.focus == Focus::Plan || pane.question.is_none())
@@ -1137,8 +1141,11 @@ impl App {
         }
     }
     fn confirm_picker(&mut self, jobs: &mut JoinSet<Reply>) -> bool {
-        let command = self.picker.take().and_then(|picker| picker.command());
-        if let Some(command) = command.filter(|_| self.draft_mut().text.is_empty()) {
+        let Some(command) = self.picker.as_ref().and_then(commands::Picker::command) else {
+            return false;
+        };
+        self.picker = None;
+        if self.draft_mut().text.is_empty() {
             self.draft_mut().insert(&command);
             let exit = self.submit(jobs);
             if self.pending_theme.is_none() {
@@ -1308,6 +1315,7 @@ impl App {
             pane.session = None;
             pane.question = None;
             pane.plan = None;
+            pane.prompt_backgrounded = false;
             pane.receipt = None;
             pane.full_inputs.clear();
             pane.input_errors.clear();
@@ -1321,7 +1329,6 @@ impl App {
             pane.submission_revision += 1;
             pane.queue_sequence = 0;
             pane.invalidate_metadata();
-            pane.newer = VecDeque::new();
             pane.history = history::History::default();
             pane.loaded_before = None;
             pane.draft.forget_history();
@@ -1490,6 +1497,7 @@ impl App {
             if let Some(pane) = self.pane_mut() {
                 pane.question = None;
                 pane.plan = None;
+                pane.prompt_backgrounded = false;
                 pane.metadata_pending = false;
                 pane.metadata_runtime = runtime;
                 pane.metadata_key = None;
@@ -2271,6 +2279,7 @@ impl App {
                 spawn_reply(jobs, self.runtime_epoch, async move {
                     Reply::Control {
                         thread,
+                        label: "Resume",
                         result: handle.command(command).await.map_err(|e| format!("{e:#}")),
                     }
                 });
@@ -2327,6 +2336,7 @@ impl App {
         spawn_reply(jobs, self.runtime_epoch, async move {
             Reply::Control {
                 thread: thread.clone(),
+                label: "Stop",
                 result: handle
                     .command(Command::StopThread {
                         id: CommandId::new(),
@@ -2387,7 +2397,7 @@ impl App {
         if self.pane().is_some_and(|pane| pane.permission.is_some()) {
             return;
         }
-        if self.focus == Focus::Composer {
+        if self.focus == Focus::Composer && self.picker.is_none() {
             self.draft_mut().paste(text);
             self.refresh_completion();
         } else if self.focus == Focus::Question {
@@ -2439,11 +2449,14 @@ impl App {
             }
             return false;
         }
-        if key.code == KeyCode::BackTab && self.focus == Focus::Composer {
+        if key.code == KeyCode::BackTab && self.focus == Focus::Composer && self.picker.is_none() {
             self.application_shortcut(commands::Request::CycleMode, jobs);
             return false;
         }
-        if control && matches!(key.code, KeyCode::Char('o' | 'O')) && self.focus == Focus::Composer
+        if control
+            && matches!(key.code, KeyCode::Char('o' | 'O'))
+            && self.focus == Focus::Composer
+            && self.picker.is_none()
         {
             self.application_shortcut(commands::Request::Copy, jobs);
             return false;
@@ -2463,7 +2476,10 @@ impl App {
             });
             return false;
         }
-        if control && matches!(key.code, KeyCode::Char('b' | 'B')) && self.focus == Focus::Composer
+        if control
+            && matches!(key.code, KeyCode::Char('b' | 'B'))
+            && self.focus == Focus::Composer
+            && self.picker.is_none()
         {
             self.application_shortcut(commands::Request::Background, jobs);
             return false;
@@ -2471,6 +2487,7 @@ impl App {
         if key.code == KeyCode::Backspace
             && key.modifiers.is_empty()
             && self.focus == Focus::Composer
+            && self.picker.is_none()
             && self.draft_mut().text.is_empty()
         {
             if let Some(text) = self.pane_mut().and_then(|pane| pane.recalled.take()) {
@@ -2503,7 +2520,10 @@ impl App {
                 return false;
             }
         }
-        if control && matches!(key.code, KeyCode::Char('r' | 'R')) && self.focus == Focus::Composer
+        if control
+            && matches!(key.code, KeyCode::Char('r' | 'R'))
+            && self.focus == Focus::Composer
+            && self.picker.is_none()
         {
             self.toggle_voice();
             return false;
@@ -2630,6 +2650,16 @@ impl App {
                     | Focus::ControlInvalidated
                     | Focus::PermissionInvalidated
             ) {
+                if matches!(
+                    self.focus,
+                    Focus::Question | Focus::Plan | Focus::ControlInvalidated
+                ) {
+                    if let Some(pane) = self.pane_mut() {
+                        if pane.question.is_some() || pane.plan.is_some() {
+                            pane.prompt_backgrounded = true;
+                        }
+                    }
+                }
                 self.focus = Focus::Composer;
             } else if self.focus == Focus::Inspector {
                 self.dismiss_inspector();
@@ -2668,7 +2698,7 @@ impl App {
                 self.focus_permission();
                 return false;
             }
-            self.focus = match self.focus {
+            let next = match self.focus {
                 Focus::Composer | Focus::PermissionInvalidated
                     if self.pane().is_some_and(|p| p.permission.is_some()) =>
                 {
@@ -2692,6 +2722,19 @@ impl App {
                 Focus::Inspector => Focus::Inspector,
                 _ => Focus::Composer,
             };
+            let previous = self.focus;
+            if let Some(pane) = self.pane_mut() {
+                if matches!(next, Focus::Question | Focus::Plan) {
+                    pane.prompt_backgrounded = false;
+                } else if matches!(
+                    previous,
+                    Focus::Question | Focus::Plan | Focus::ControlInvalidated
+                ) && (pane.question.is_some() || pane.plan.is_some())
+                {
+                    pane.prompt_backgrounded = true;
+                }
+            }
+            self.focus = next;
             return false;
         }
         match self.focus {
@@ -2716,7 +2759,21 @@ impl App {
                                     .min(prompt.question.options.len()),
                             )
                         }
-                        KeyCode::Enter => confirm = prompt.selected.is_some(),
+                        KeyCode::Enter
+                            if other
+                                && key
+                                    .modifiers
+                                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+                        {
+                            prompt.other.insert("\n");
+                        }
+                        KeyCode::Enter
+                            if !key
+                                .modifiers
+                                .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+                        {
+                            confirm = prompt.selected.is_some()
+                        }
                         KeyCode::Char(ch @ '1'..='9') if !other => {
                             let index = ch as usize - '1' as usize;
                             if index <= prompt.question.options.len() {
@@ -2755,6 +2812,14 @@ impl App {
                         KeyCode::Right if !refining => prompt.choice = Some(false),
                         KeyCode::Char('1') if !refining => prompt.choice = Some(true),
                         KeyCode::Char('2') if !refining => prompt.choice = Some(false),
+                        KeyCode::Enter
+                            if refining
+                                && key
+                                    .modifiers
+                                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+                        {
+                            prompt.feedback.insert("\n");
+                        }
                         KeyCode::Enter
                             if !key
                                 .modifiers
@@ -2849,10 +2914,20 @@ impl App {
                 }
             }
             Focus::Composer => match key.code {
-                KeyCode::Up if self.sidebar && self.draft_mut().text.is_empty() => self.cycle(-1),
-                KeyCode::Down if self.sidebar && self.draft_mut().text.is_empty() => self.cycle(1),
-                KeyCode::PageUp if control => self.page(true),
-                KeyCode::PageDown if control => self.page(false),
+                KeyCode::Up
+                    if !key.modifiers.contains(KeyModifiers::SHIFT)
+                        && self.sidebar
+                        && self.draft_mut().text.is_empty() =>
+                {
+                    self.cycle(-1)
+                }
+                KeyCode::Down
+                    if !key.modifiers.contains(KeyModifiers::SHIFT)
+                        && self.sidebar
+                        && self.draft_mut().text.is_empty() =>
+                {
+                    self.cycle(1)
+                }
                 KeyCode::F(2) | KeyCode::Char('i' | 'I')
                     if key.code == KeyCode::F(2) || control =>
                 {
@@ -2972,6 +3047,9 @@ impl App {
                     if self.pane().is_some_and(|pane| {
                         pane.question.as_ref().is_some_and(|prompt| !prompt.pending)
                     }) {
+                        if let Some(pane) = self.pane_mut() {
+                            pane.prompt_backgrounded = false;
+                        }
                         self.focus = Focus::Question;
                     }
                 }
@@ -2980,6 +3058,9 @@ impl App {
                     if self.pane().is_some_and(|pane| {
                         pane.plan.as_ref().is_some_and(|prompt| !prompt.pending)
                     }) {
+                        if let Some(pane) = self.pane_mut() {
+                            pane.prompt_backgrounded = false;
+                        }
                         self.focus = Focus::Plan;
                     }
                 }
@@ -2987,6 +3068,11 @@ impl App {
                 Some(HitAction::Composer)
                     if self.pane().is_none_or(|pane| pane.permission.is_none()) =>
                 {
+                    if let Some(pane) = self.pane_mut() {
+                        if pane.question.is_some() || pane.plan.is_some() {
+                            pane.prompt_backgrounded = true;
+                        }
+                    }
                     self.focus = Focus::Composer
                 }
                 Some(HitAction::Tool(id)) if self.focus != Focus::Inspector => {
@@ -3059,7 +3145,10 @@ impl App {
                 }
                 match result {
                     Ok(bob::ui::clipboard::ClipboardContent::Images(images)) => {
-                        if focus == Focus::Composer && self.focus == Focus::Composer {
+                        if focus == Focus::Composer
+                            && self.focus == Focus::Composer
+                            && self.picker.is_none()
+                        {
                             let mut attached = 0usize;
                             for image in images {
                                 if self.draft_mut().attach_image(image) {
@@ -3329,6 +3418,9 @@ impl App {
                                 other: Draft::default(),
                                 pending: false,
                             });
+                            if question.is_some() {
+                                pane.prompt_backgrounded = false;
+                            }
                             if self.selected.as_ref() == Some(&thread)
                                 && self.focus == Focus::Question
                             {
@@ -3353,10 +3445,16 @@ impl App {
                                 pending: false,
                                 scroll: 0,
                             });
+                            if plan.is_some() {
+                                pane.prompt_backgrounded = false;
+                            }
                             if self.selected.as_ref() == Some(&thread) && self.focus == Focus::Plan
                             {
                                 self.focus = Focus::ControlInvalidated;
                             }
+                        }
+                        if pane.question.is_none() && pane.plan.is_none() {
+                            pane.prompt_backgrounded = false;
                         }
                         pane.context = Some(context);
                         pane.controls = Some(controls);
@@ -3369,6 +3467,7 @@ impl App {
                         pane.notify_current(format!("Control refresh failed: {error}"));
                         pane.question = None;
                         pane.plan = None;
+                        pane.prompt_backgrounded = false;
                         if self.selected.as_ref() == Some(&thread)
                             && matches!(self.focus, Focus::Question | Focus::Plan)
                         {
@@ -3403,6 +3502,9 @@ impl App {
                     pane.plan = None;
                 }
                 let settled = result.is_ok() && pane.question.is_none() && pane.plan.is_none();
+                if pane.question.is_none() && pane.plan.is_none() {
+                    pane.prompt_backgrounded = false;
+                }
                 match result {
                     Ok(receipt) => {
                         self.sequence_floor = self.sequence_floor.max(receipt.sequence);
@@ -3658,6 +3760,13 @@ impl App {
                                 pane.draft.forget_history();
                             }
                         }
+                        if pane
+                            .receipt
+                            .as_ref()
+                            .is_some_and(|(text, _)| text == "Sending…")
+                        {
+                            pane.receipt = None;
+                        }
                         match outcome {
                             Outcome::Receipt(receipt) => {
                                 self.sequence_floor = self.sequence_floor.max(receipt.sequence);
@@ -3912,16 +4021,20 @@ impl App {
                     self.focus = Focus::PermissionInvalidated;
                 }
             }
-            Reply::Control { thread, result } => match result {
+            Reply::Control {
+                thread,
+                label,
+                result,
+            } => match result {
                 Ok(receipt) => {
                     self.sequence_floor = self.sequence_floor.max(receipt.sequence);
                     if let Some(p) = self.panes.get_mut(&thread) {
-                        p.receipt = Some(("Stop requested".into(), std::time::Instant::now()));
+                        p.receipt = Some((format!("{label} requested"), std::time::Instant::now()));
                     }
                 }
                 Err(e) => {
                     if let Some(p) = self.panes.get_mut(&thread) {
-                        p.notify_current(format!("Stop not confirmed: {e}"));
+                        p.notify_current(format!("{label} not confirmed: {e}"));
                     }
                 }
             },
@@ -4087,6 +4200,7 @@ pub(super) enum Reply {
     },
     Control {
         thread: ThreadId,
+        label: &'static str,
         result: std::result::Result<Receipt, String>,
     },
     Text {
@@ -4612,5 +4726,248 @@ mod input_control_tests {
         }
         assert!(!draft.attach_image(make()));
         assert_eq!(draft.active_attachments().len(), MAX_DRAFT_ATTACHMENTS);
+    }
+
+    #[test]
+    fn question_and_plan_esc_tab_backgrounding_and_multiline_newlines() {
+        for plan in [false, true] {
+            let mut app = App::new(80);
+            let thread = ThreadId("root".into());
+            app.select(thread);
+            let mut reply = metadata(&mut app, 1);
+            if plan {
+                let Reply::Metadata {
+                    result: Ok(metadata),
+                    ..
+                } = &mut reply
+                else {
+                    unreachable!()
+                };
+                metadata.controls.questions.clear();
+                metadata.controls.plans.push(bob::kernel::PlanProposal {
+                    operation: OperationId("plan".into()),
+                    revision: 1,
+                    plan: "Step 1".into(),
+                });
+            }
+            app.reply(reply);
+            let expected_focus = if plan { Focus::Plan } else { Focus::Question };
+            assert_eq!(app.focus, expected_focus);
+
+            let mut jobs = JoinSet::new();
+            // Shift+Enter and Alt+Enter insert newlines into custom/feedback drafts.
+            if plan {
+                app.key(KeyEvent::from(KeyCode::Char('2')), &mut jobs);
+                app.key(KeyEvent::from(KeyCode::Char('a')), &mut jobs);
+                app.key(
+                    KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
+                    &mut jobs,
+                );
+                app.key(KeyEvent::from(KeyCode::Char('b')), &mut jobs);
+                app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT), &mut jobs);
+                app.key(KeyEvent::from(KeyCode::Char('c')), &mut jobs);
+                assert_eq!(
+                    app.pane().unwrap().plan.as_ref().unwrap().feedback.text,
+                    "a\nb\nc"
+                );
+            } else {
+                app.key(KeyEvent::from(KeyCode::Char('3')), &mut jobs);
+                app.key(KeyEvent::from(KeyCode::Char('a')), &mut jobs);
+                app.key(
+                    KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
+                    &mut jobs,
+                );
+                app.key(KeyEvent::from(KeyCode::Char('b')), &mut jobs);
+                app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT), &mut jobs);
+                app.key(KeyEvent::from(KeyCode::Char('c')), &mut jobs);
+                assert_eq!(
+                    app.pane().unwrap().question.as_ref().unwrap().other.text,
+                    "a\nb\nc"
+                );
+            }
+
+            // Esc steps away to Composer and stays there across focus_active_prompt and typing.
+            app.key(KeyEvent::from(KeyCode::Esc), &mut jobs);
+            assert_eq!(app.focus, Focus::Composer);
+            assert!(app.pane().unwrap().prompt_backgrounded);
+            app.focus_active_prompt();
+            assert_eq!(app.focus, Focus::Composer);
+            app.key(KeyEvent::from(KeyCode::Char('z')), &mut jobs);
+            assert_eq!(app.focus, Focus::Composer);
+            assert_eq!(app.draft_mut().text, "z");
+
+            // Tab brings focus back to the prompt, and Tab again steps away.
+            app.key(KeyEvent::from(KeyCode::Tab), &mut jobs);
+            assert_eq!(app.focus, expected_focus);
+            assert!(!app.pane().unwrap().prompt_backgrounded);
+            app.key(KeyEvent::from(KeyCode::Tab), &mut jobs);
+            assert_eq!(app.focus, Focus::Composer);
+            assert!(app.pane().unwrap().prompt_backgrounded);
+
+            // A new prompt revision clears backgrounding and takes focus again.
+            let mut next = metadata(&mut app, 2);
+            if plan {
+                let Reply::Metadata {
+                    result: Ok(metadata),
+                    ..
+                } = &mut next
+                else {
+                    unreachable!()
+                };
+                metadata.controls.questions.clear();
+                metadata.controls.plans.push(bob::kernel::PlanProposal {
+                    operation: OperationId("plan".into()),
+                    revision: 2,
+                    plan: "Step 2".into(),
+                });
+            }
+            app.reply(next);
+            assert!(!app.pane().unwrap().prompt_backgrounded);
+            assert_eq!(app.focus, expected_focus);
+        }
+    }
+
+    #[test]
+    fn picker_guards_composer_actions_and_keeps_open_on_empty_search_enter() {
+        let mut app = App::new(80);
+        app.select(ThreadId("root".into()));
+        app.pane_mut().unwrap().recalled = Some("recalled message".into());
+        app.picker = Some(commands::Picker {
+            title: "Select a model".into(),
+            items: vec![completion::Item {
+                label: "copilot:gpt-5".into(),
+                description: String::new(),
+            }],
+            selected: 0,
+            searchable: true,
+            query: String::new(),
+            command: "/model",
+        });
+
+        let mut jobs = JoinSet::new();
+        app.paste("pasted text");
+        assert!(app.draft_mut().text.is_empty());
+
+        // Backspace on empty query must not recall composer draft.
+        app.key(KeyEvent::from(KeyCode::Backspace), &mut jobs);
+        assert!(app.draft_mut().text.is_empty());
+        assert_eq!(
+            app.pane().unwrap().recalled.as_deref(),
+            Some("recalled message")
+        );
+
+        // Typing a non-matching query and pressing Enter must keep the picker open.
+        for ch in ['z', 'z', 'z'] {
+            app.key(KeyEvent::from(KeyCode::Char(ch)), &mut jobs);
+        }
+        assert!(app.picker.as_ref().unwrap().command().is_none());
+        app.key(KeyEvent::from(KeyCode::Enter), &mut jobs);
+        assert!(app.picker.is_some());
+        assert!(app.draft_mut().text.is_empty());
+    }
+
+    #[test]
+    fn shift_arrows_scroll_transcript_instead_of_cycling_sidebar() {
+        let mut app = App::new(80);
+        let root = ThreadId("root".into());
+        let child = ThreadId("child".into());
+        app.threads = vec![
+            ThreadSummary {
+                id: root.clone(),
+                session: SessionId("session".into()),
+                parent_run: None,
+                parent_thread: None,
+                needs_approval: false,
+                name: "root".into(),
+                model: "m".into(),
+                state: ThreadState::Idle,
+                activity: None,
+                run: None,
+            },
+            ThreadSummary {
+                id: child.clone(),
+                session: SessionId("session".into()),
+                parent_run: None,
+                parent_thread: Some(root.clone()),
+                needs_approval: false,
+                name: "child".into(),
+                model: "m".into(),
+                state: ThreadState::Idle,
+                activity: None,
+                run: None,
+            },
+        ];
+        app.select(root.clone());
+        app.sidebar = true;
+        let pane = app.pane_mut().unwrap();
+        pane.viewport.height = 10;
+        pane.viewport.rows = (1..=30)
+            .map(|seq| Anchor {
+                identity: AnchorId::Entry(seq),
+                line: 0,
+                offset: 0,
+            })
+            .collect();
+        pane.viewport.top = 20;
+
+        let mut jobs = JoinSet::new();
+        app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT), &mut jobs);
+        assert_eq!(app.selected.as_ref(), Some(&root));
+        assert!(app.pane().unwrap().viewport.top < 20);
+
+        // Plain Up still cycles threads when sidebar is open and draft is empty.
+        app.key(KeyEvent::from(KeyCode::Up), &mut jobs);
+        assert_eq!(app.selected.as_ref(), Some(&child));
+    }
+
+    #[test]
+    fn control_resume_receipt_and_local_command_clear_sending_receipt() {
+        let mut app = App::new(80);
+        let thread = ThreadId("root".into());
+        app.select(thread.clone());
+        app.reply(Reply::Control {
+            thread: thread.clone(),
+            label: "Resume",
+            result: Ok(Receipt {
+                session: SessionId("session".into()),
+                thread: thread.clone(),
+                sequence: 5,
+                detail: "Resumed".into(),
+            }),
+        });
+        assert_eq!(
+            app.pane()
+                .unwrap()
+                .receipt
+                .as_ref()
+                .map(|(s, _)| s.as_str()),
+            Some("Resume requested")
+        );
+
+        app.reply(Reply::Control {
+            thread: thread.clone(),
+            label: "Resume",
+            result: Err("busy".into()),
+        });
+        assert!(app
+            .pane()
+            .unwrap()
+            .notice
+            .contains("Resume not confirmed: busy"));
+
+        // Local slash command outcomes clear the transient "Sending…" receipt.
+        let pane = app.pane_mut().unwrap();
+        pane.pending = Some(7);
+        pane.receipt = Some(("Sending…".into(), std::time::Instant::now()));
+        app.reply(Reply::Command {
+            thread,
+            submitted: "/usage".into(),
+            revision: 0,
+            focus_epoch: app.focus_epoch,
+            epoch: 7,
+            inspection_epoch: 0,
+            result: Ok(Outcome::Notice("Session usage".into())),
+        });
+        assert!(app.pane().unwrap().receipt.is_none());
     }
 }

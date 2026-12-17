@@ -644,6 +644,7 @@ fn runtime_replacement_discards_inspections_actions_and_old_receipts_after_disco
     for reply in [
         Reply::Control {
             thread: ThreadId("root".into()),
+            label: "Stop",
             result: Ok(Receipt {
                 thread: ThreadId("root".into()),
                 session: SessionId("session".into()),
@@ -1098,4 +1099,47 @@ async fn runtime_watch_streams_before_completion_and_final_replaces_delta() {
     );
     handle.shutdown().await.unwrap();
     std::fs::remove_file(database).unwrap();
+}
+
+#[test]
+fn cache_hit_restores_durable_tail_anchors_when_live_thinking_clears() {
+    let mut thinking_entry = entry(2, "", Some("op-1"));
+    thinking_entry.thinking = Some("prior reasoning".into());
+    let mut app = app(vec![entry(1, "hello", Some("op-0")), thinking_entry]);
+    app.threads[0].state = ThreadState::Idle;
+
+    let mut live_thinking = (*attempt("root", "op-2", "line 1\nline 2\nline 3", 1)).clone();
+    live_thinking.reasoning.push(bob::kernel::ReasoningPreview {
+        block_id: "thinking".into(),
+        kind: bob::types::ReasoningKind::Thinking,
+        text: "new reasoning".into(),
+    });
+    app.accept_live(snapshot(1, vec![Arc::new(live_thinking)]));
+    render(&mut app, 80, 24);
+    let pane = app.pane().unwrap();
+    assert_eq!(pane.render_builds, 1);
+    let total_durable = pane.rendered.as_ref().unwrap().rows.len();
+    assert_eq!(
+        pane.rendered.as_ref().unwrap().durable_len,
+        total_durable - 2
+    );
+    assert!(pane.viewport.rows.len() > total_durable);
+
+    // Settle the live attempt so live_rows clears and effective_durable_rows grows back to
+    // total_durable on a RenderCache hit.
+    let mut settled = (*attempt("root", "op-2", "line 1\nline 2\nline 3", 2)).clone();
+    settled.settled_sequence = Some(1);
+    app.accept_live(snapshot(2, vec![Arc::new(settled)]));
+    render(&mut app, 80, 24);
+    let pane = app.pane().unwrap();
+    assert_eq!(pane.render_builds, 1, "should reuse RenderCache");
+    assert_eq!(pane.viewport.rows.len(), total_durable);
+    assert_eq!(
+        pane.viewport.rows[total_durable - 2].identity,
+        AnchorId::Thinking(2)
+    );
+    assert_eq!(
+        pane.viewport.rows[total_durable - 1].identity,
+        AnchorId::Thinking(2)
+    );
 }
