@@ -34,7 +34,9 @@ pub struct LoginHandle {
 pub fn begin_login() -> LoginHandle {
     let cfg = config();
     let pkce = pkce();
-    let state = pkce.verifier.chars().take(24).collect::<String>();
+    let mut state_bytes = [0u8; 32];
+    getrandom::getrandom(&mut state_bytes).expect("OS RNG unavailable");
+    let state = super::base64_url(&state_bytes);
     let url = authorize_url(&cfg, &pkce, &state);
     LoginHandle { url, pkce, state }
 }
@@ -54,11 +56,11 @@ pub fn is_logged_in() -> bool {
         .unwrap_or(false)
 }
 
-pub fn stored_api_key() -> Option<String> {
+pub fn stored_api_key() -> Option<(String, Option<String>)> {
     AuthStore::load()
         .get("anthropic")
         .filter(|c| c.is_api_key() && !c.token.is_empty())
-        .map(|c| c.token.clone())
+        .map(|c| (c.token.clone(), c.base_url().map(str::to_string)))
 }
 
 /// Refresh expired tokens; error if not logged in.

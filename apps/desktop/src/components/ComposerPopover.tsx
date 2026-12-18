@@ -20,7 +20,7 @@ export interface SlashArgOption {
   detail?: string;
   badge?: string;
   badgeTone?: "accent" | "live" | "warn" | "danger" | "neutral";
-  dotTone?: "live" | "warn" | "danger" | "accent" | "muted";
+  dotTone?: "live" | "warn" | "danger" | "muted";
   codeBadge?: { code: string; cls: string };
   active?: boolean;
   run: () => void | Promise<void>;
@@ -185,22 +185,34 @@ export const SlashArgPopover: React.FC<SlashArgPopoverProps> = ({
   );
 };
 
+export interface MentionSpecialItem {
+  id: string;
+  kind: "terminal";
+  label: string;
+  detail: string;
+  tabId: string;
+}
+
 interface FilePopoverProps {
   query: string;
   files: string[];
+  specialItems?: MentionSpecialItem[];
   loading: boolean;
   activeIndex: number;
   onHover: (idx: number) => void;
   onPick: (path: string) => void;
+  onPickSpecial?: (item: MentionSpecialItem) => void;
 }
 
 export const FilePopover: React.FC<FilePopoverProps> = ({
   query,
   files,
+  specialItems = [],
   loading,
   activeIndex,
   onHover,
   onPick,
+  onPickSpecial,
 }) => {
   const listRef = useRef<HTMLDivElement>(null);
 
@@ -211,40 +223,62 @@ export const FilePopover: React.FC<FilePopoverProps> = ({
     }
   }, [activeIndex]);
 
+  const totalItems = specialItems.length + files.length;
+
   return (
-    <div className="composer-popover" role="listbox" aria-label="Workspace files">
+    <div className="composer-popover" role="listbox" aria-label="Context and workspace files">
       <div className="composer-popover-head">
-        <span>Files {query ? `matching “${query}”` : "in workspace"}</span>
+        <span>Context {query ? `matching “${query}”` : "& workspace files"}</span>
         <span className="mono">Tab / Enter insert · Esc dismiss</span>
       </div>
       <div ref={listRef} className="composer-popover-list">
-        {loading && files.length === 0 ? (
+        {loading && totalItems === 0 ? (
           <div className="composer-popover-empty">Searching workspace files…</div>
-        ) : files.length === 0 ? (
-          <div className="composer-popover-empty">No matching files</div>
+        ) : totalItems === 0 ? (
+          <div className="composer-popover-empty">No matching files or context</div>
         ) : (
-          files.map((filePath, idx) => {
-            const slashIdx = filePath.lastIndexOf("/");
-            const dir = slashIdx >= 0 ? filePath.slice(0, slashIdx + 1) : "";
-            const base = slashIdx >= 0 ? filePath.slice(slashIdx + 1) : filePath;
-            return (
+          <>
+            {specialItems.map((item, idx) => (
               <button
-                key={filePath}
+                key={item.id}
                 type="button"
                 data-idx={idx}
                 className={`composer-popover-row ${idx === activeIndex ? "active" : ""}`}
                 onMouseEnter={() => onHover(idx)}
                 onMouseDown={(e) => {
                   e.preventDefault();
-                  onPick(filePath);
+                  onPickSpecial?.(item);
                 }}
               >
-                <FileCode size={12} color="var(--text-3)" style={{ flexShrink: 0 }} />
-                <span className="composer-file-base mono">{base}</span>
-                {dir && <span className="composer-file-dir mono">{dir}</span>}
+                <Terminal size={12} color="var(--accent)" style={{ flexShrink: 0 }} />
+                <span className="composer-file-base mono">{item.label}</span>
+                <span className="composer-file-dir">{item.detail}</span>
               </button>
-            );
-          })
+            ))}
+            {files.map((filePath, fileIdx) => {
+              const idx = specialItems.length + fileIdx;
+              const slashIdx = filePath.lastIndexOf("/");
+              const dir = slashIdx >= 0 ? filePath.slice(0, slashIdx + 1) : "";
+              const base = slashIdx >= 0 ? filePath.slice(slashIdx + 1) : filePath;
+              return (
+                <button
+                  key={filePath}
+                  type="button"
+                  data-idx={idx}
+                  className={`composer-popover-row ${idx === activeIndex ? "active" : ""}`}
+                  onMouseEnter={() => onHover(idx)}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    onPick(filePath);
+                  }}
+                >
+                  <FileCode size={12} color="var(--text-3)" style={{ flexShrink: 0 }} />
+                  <span className="composer-file-base mono">{base}</span>
+                  {dir && <span className="composer-file-dir mono">{dir}</span>}
+                </button>
+              );
+            })}
+          </>
         )}
       </div>
     </div>

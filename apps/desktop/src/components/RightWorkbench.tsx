@@ -9,7 +9,11 @@ import {
 } from "lucide-react";
 import { AgentsSidebar } from "./AgentsSidebar";
 import { GitChangesDrawer, type WorkspaceDrawerTab } from "./GitChangesDrawer";
-import { TerminalPane } from "./TerminalPane";
+import {
+  TerminalPane,
+  type TerminalPaneHandle,
+  type TerminalSnapshot,
+} from "./TerminalPane";
 import type { GitStatusDto, ThreadDetails, ThreadSummary } from "../types/bob";
 
 export type WorkbenchKind = "agents" | "files" | "diffs" | "terminal";
@@ -19,6 +23,7 @@ export interface WorkbenchTab {
   kind: WorkbenchKind;
   title: string;
   initialPath?: string | null;
+  initialPathToken?: number;
   workspace?: string;
   terminalNumber?: number;
 }
@@ -70,6 +75,9 @@ interface RightWorkbenchProps {
   gitStatus: GitStatusDto | null;
   onRefreshGitStatus: () => Promise<void> | void;
   onInsertMention?: (path: string) => void;
+  // Terminal integration props
+  onRegisterTerminalHandle?: (tabId: string, handle: TerminalPaneHandle | null) => void;
+  onAttachTerminal?: (snapshot: TerminalSnapshot) => void;
 }
 
 function tabIcon(kind: WorkbenchKind) {
@@ -107,6 +115,8 @@ export const RightWorkbench: React.FC<RightWorkbenchProps> = ({
   gitStatus,
   onRefreshGitStatus,
   onInsertMention,
+  onRegisterTerminalHandle,
+  onAttachTerminal,
 }) => {
   const showLauncher = tabs.length === 0 || activeTabId === LAUNCHER_ID;
   const activeTab = useMemo(
@@ -119,8 +129,6 @@ export const RightWorkbench: React.FC<RightWorkbenchProps> = ({
   );
   const [resizing, setResizing] = useState(false);
   const resizeCleanupRef = useRef<(() => void) | null>(null);
-  const terminalSeqMapRef = useRef<Map<string, number>>(new Map());
-  const nextTerminalSeqRef = useRef(1);
 
   const startResize = useCallback(
     (e: React.MouseEvent) => {
@@ -209,18 +217,6 @@ export const RightWorkbench: React.FC<RightWorkbenchProps> = ({
   const terminalTabs = useMemo(() => tabs.filter((t) => t.kind === "terminal"), [tabs]);
   const diffsTab = useMemo(() => tabs.find((t) => t.kind === "diffs") ?? null, [tabs]);
   const filesTab = useMemo(() => tabs.find((t) => t.kind === "files") ?? null, [tabs]);
-
-  useEffect(() => {
-    const activeIds = new Set(terminalTabs.map((t) => t.id));
-    for (const id of terminalSeqMapRef.current.keys()) {
-      if (!activeIds.has(id)) {
-        terminalSeqMapRef.current.delete(id);
-      }
-    }
-    if (terminalTabs.length === 0) {
-      nextTerminalSeqRef.current = 1;
-    }
-  }, [terminalTabs]);
 
   return (
     <aside
@@ -412,7 +408,6 @@ export const RightWorkbench: React.FC<RightWorkbenchProps> = ({
             onSelect={onSelectThread}
             onStop={onStopThread}
             onResume={onResumeThread}
-            onClose={onCollapse}
           />
         )}
 
@@ -429,6 +424,7 @@ export const RightWorkbench: React.FC<RightWorkbenchProps> = ({
               workspace={workspace}
               status={gitStatus}
               initialPath={diffsTab.initialPath}
+              initialPathToken={diffsTab.initialPathToken}
               onOpenSiblingTab={handleOpenSibling}
               onRefreshStatus={onRefreshGitStatus}
               onInsertMention={onInsertMention}
@@ -448,6 +444,7 @@ export const RightWorkbench: React.FC<RightWorkbenchProps> = ({
               workspace={workspace}
               status={gitStatus}
               initialPath={filesTab.initialPath}
+              initialPathToken={filesTab.initialPathToken}
               onOpenSiblingTab={handleOpenSibling}
               onRefreshStatus={onRefreshGitStatus}
               onInsertMention={onInsertMention}
@@ -465,15 +462,15 @@ export const RightWorkbench: React.FC<RightWorkbenchProps> = ({
               style={{ display: isVisible ? "flex" : "none" }}
             >
               <TerminalPane
+                tabId={tab.id}
+                title={tab.title}
                 workspace={tab.workspace || workspace}
                 theme={theme}
                 visible={isVisible}
+                onRegisterHandle={onRegisterTerminalHandle}
+                onAttachToChat={onAttachTerminal}
                 onTitleChange={(shell) => {
-                  let num = tab.terminalNumber ?? terminalSeqMapRef.current.get(tab.id);
-                  if (num === undefined) {
-                    num = nextTerminalSeqRef.current++;
-                    terminalSeqMapRef.current.set(tab.id, num);
-                  }
+                  const num = tab.terminalNumber ?? 1;
                   onRenameTab(tab.id, num > 1 ? `${shell} ${num}` : shell);
                 }}
               />

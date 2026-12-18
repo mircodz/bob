@@ -175,7 +175,7 @@ pub(super) async fn execute(
         progress,
     )
     .await?;
-    if is_pwsh && !pwsh_verified && !outcome.interrupted {
+    if is_pwsh && !pwsh_verified && !outcome.interrupted && outcome.presentation.is_some() {
         verified_pwsh
             .lock()
             .unwrap_or_else(|e| e.into_inner())

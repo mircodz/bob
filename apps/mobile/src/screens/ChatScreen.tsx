@@ -125,8 +125,8 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
 
   const [agentsOpen, setAgentsOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
-  const [steeringId, setSteeringId] = useState<string | null>(null);
-  const [recallingId, setRecallingId] = useState<string | null>(null);
+  const [steeringIds, setSteeringIds] = useState<Set<string>>(() => new Set());
+  const [recallingIds, setRecallingIds] = useState<Set<string>>(() => new Set());
   const [diagSheet, setDiagSheet] = useState<{
     trace: SessionTrace | null;
     loading: boolean;
@@ -151,9 +151,6 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   const openedSessionRef = useRef<string | null>(
     initialOpened?.session.id ?? null
   );
-  const initialOpenedConsumedRef = useRef(
-    Boolean(initialOpened && initialOpened.session.id === sessionId)
-  );
   const lastSeqRef = useRef<number>(initialOpened?.view.sequence ?? 0);
   const refreshingRef = useRef(false);
   const refreshPendingRef = useRef(false);
@@ -174,16 +171,18 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         return;
       }
       refreshingRef.current = true;
+      let overrideTarget: string | undefined = threadId;
       try {
         do {
           refreshPendingRef.current = false;
-          const activeTarget = threadId || selectedThreadRef.current;
+          const activeTarget = overrideTarget || selectedThreadRef.current;
+          overrideTarget = undefined;
           if (!activeTarget) break;
           const [v, meta] = await Promise.all([
             remoteApi.getView(activeTarget, null, PAGE_LIMIT, sessionId),
             remoteApi.getMetadata(activeTarget, sessionId).catch(() => null),
           ]);
-          if (activeTarget !== selectedThreadRef.current) break;
+          if (activeTarget !== selectedThreadRef.current) continue;
           lastSeqRef.current = Math.max(lastSeqRef.current, v.sequence);
           setView(v);
           setEntries((prev) => mergeEntries(prev, v.entries));
@@ -228,24 +227,23 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   useEffect(() => {
     if (connection.state === "disconnected") {
       openedSessionRef.current = null;
-      initialOpenedConsumedRef.current = true;
     }
   }, [connection.state]);
+
+  // Release remote session lease on exit or session switch
+  useEffect(() => {
+    return () => {
+      if (openedSessionRef.current === sessionId) {
+        openedSessionRef.current = null;
+        void remoteApi.closeSession(sessionId).catch(() => {});
+      }
+    };
+  }, [sessionId]);
 
   // Open session once per sessionId / connection
   useEffect(() => {
     if (connection.state !== "connected") return;
     if (openedSessionRef.current === sessionId) return;
-    if (
-      !initialOpenedConsumedRef.current &&
-      initialOpened &&
-      initialOpened.session.id === sessionId
-    ) {
-      initialOpenedConsumedRef.current = true;
-      openedSessionRef.current = sessionId;
-      lastSeqRef.current = initialOpened.view.sequence;
-      return;
-    }
     let cancelled = false;
     openedSessionRef.current = sessionId;
     setLoading(true);
@@ -253,7 +251,10 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     remoteApi
       .openSession(sessionId)
       .then((opened) => {
-        if (cancelled) return;
+        if (cancelled) {
+          if (opened) void remoteApi.closeSession(sessionId).catch(() => {});
+          return;
+        }
         if (!opened) {
           openedSessionRef.current = null;
           setError("Session could not be opened.");
@@ -281,7 +282,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [sessionId, connection.state, initialOpened]);
+  }, [sessionId, connection.state]);
 
   // Subscribe once per sessionId to pushed live snapshots & readonly ticks
   useEffect(() => {
@@ -294,7 +295,6 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         if (disposed || snap.session_id !== sessionId) return;
         setLiveSnapshot(snap);
         if (snap.sequence > lastSeqRef.current) {
-          lastSeqRef.current = snap.sequence;
           scheduleRefresh();
         }
       })
@@ -310,7 +310,6 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
       .onReadonlyTick((tick) => {
         if (disposed || tick.session_id !== sessionId) return;
         if (tick.sequence > lastSeqRef.current) {
-          lastSeqRef.current = tick.sequence;
           scheduleRefresh();
         }
       })
@@ -490,23 +489,39 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         });
       }
     }
-    const pendingFromMeta = (metadata?.queue?.pending ?? []).filter(
+    const queueSnap = metadata?.queue;
+    const queueSeq = queueSnap?.sequence ?? -1;
+    const subStateById = new Map<string, { state: string; sequence: number }>();
+    for (const s of queueSnap?.submissions ?? []) {
+      const prev = subStateById.get(s.id);
+      if (!prev || s.sequence >= prev.sequence) {
+        subStateById.set(s.id, { state: s.state, sequence: s.sequence });
+      }
+    }
+    const pendingFromMeta = (queueSnap?.pending ?? []).filter(
       (p) => p.thread === selectedThreadId
     );
     const out: Array<{ id: string; text: string; steering: boolean }> = [];
     const seen = new Set<string>();
     for (const p of pendingFromMeta) {
+      const entryInfo = latestById.get(p.id);
+      if (entryInfo && entryInfo.sequence >= queueSeq && entryInfo.state !== "pending") {
+        continue;
+      }
       seen.add(p.id);
-      out.push({ id: p.id, text: p.text, steering: steeringId === p.id });
+      out.push({ id: p.id, text: p.text, steering: steeringIds.has(p.id) });
     }
     for (const [id, info] of latestById.entries()) {
-      if (info.state === "pending" && !seen.has(id)) {
-        seen.add(id);
-        out.push({ id, text: info.text, steering: steeringId === id });
+      if (info.state !== "pending" || seen.has(id)) continue;
+      const snapSub = subStateById.get(id);
+      if (snapSub && snapSub.sequence >= info.sequence && snapSub.state !== "pending") {
+        continue;
       }
+      seen.add(id);
+      out.push({ id, text: info.text, steering: steeringIds.has(id) });
     }
     return out;
-  }, [entries, metadata?.queue?.pending, selectedThreadId, steeringId]);
+  }, [entries, metadata?.queue, selectedThreadId, steeringIds]);
 
   const fallbackTodos = useMemo(() => extractTodosFromEntries(entries), [entries]);
   const todos =
@@ -572,7 +587,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
 
   const handleSteerQueued = async (submissionId: string) => {
     if (!selectedThreadId || mode !== "live") return;
-    setSteeringId(submissionId);
+    setSteeringIds((prev) => new Set(prev).add(submissionId));
     setError(null);
     try {
       await remoteApi.steerSubmission(selectedThreadId, submissionId, sessionId);
@@ -580,7 +595,11 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     } catch (err) {
       setError(String(err));
     } finally {
-      setSteeringId(null);
+      setSteeringIds((prev) => {
+        const next = new Set(prev);
+        next.delete(submissionId);
+        return next;
+      });
     }
   };
 
@@ -590,7 +609,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     restoreToDraft: boolean
   ) => {
     if (!selectedThreadId || mode !== "live") return;
-    setRecallingId(submissionId);
+    setRecallingIds((prev) => new Set(prev).add(submissionId));
     setError(null);
     try {
       await remoteApi.recallSubmission(selectedThreadId, submissionId, sessionId);
@@ -602,7 +621,11 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     } catch (err) {
       setError(String(err));
     } finally {
-      setRecallingId(null);
+      setRecallingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(submissionId);
+        return next;
+      });
     }
   };
 
@@ -931,9 +954,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
           mode={mode}
           decisions={threadDecisions}
           controls={metadata?.controls ?? null}
-          fallbackTodos={fallbackTodos}
           jobs={[]}
-          hideTodos={true}
           onRefresh={() => {
             void refreshView();
           }}
@@ -969,7 +990,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                 </div>
                 <div className="queue-shelf-list">
                   {queuedMessages.map((item) => {
-                    const busyItem = steeringId === item.id || recallingId === item.id;
+                    const busyItem = steeringIds.has(item.id) || recallingIds.has(item.id);
                     return (
                       <div key={item.id} className="queue-shelf-row">
                         <span className="queue-shelf-text">{item.text}</span>

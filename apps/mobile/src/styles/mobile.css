@@ -304,11 +304,6 @@ body,
   color: var(--text);
 }
 
-.mobile-btn.danger {
-  background: var(--red-bg);
-  color: var(--red-text);
-}
-
 .mobile-btn-row {
   display: flex;
   gap: 8px;
@@ -347,11 +342,6 @@ body,
 .mobile-banner.warn {
   background: var(--amber-bg);
   color: var(--amber-text);
-}
-
-.mobile-banner.info {
-  background: var(--accent-bg);
-  color: var(--accent-text);
 }
 
 /* Sessions list */
@@ -835,11 +825,6 @@ body,
   text-align: center;
   color: var(--text-3);
   font-size: 13.5px;
-}
-
-@keyframes pulse {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.35; }
 }
 
 .session-chip.selected {

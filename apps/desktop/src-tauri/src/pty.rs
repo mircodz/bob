@@ -174,7 +174,7 @@ impl PtyManager {
                     let mut child = child_for_thread.lock().unwrap_or_else(|e| e.into_inner());
                     child.wait().ok().map(|status| status.exit_code())
                 };
-                {
+                let was_current = {
                     let mut map = sessions_for_thread
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
@@ -183,15 +183,20 @@ impl PtyManager {
                         .is_some_and(|h| Arc::ptr_eq(&h.child, &child_for_thread))
                     {
                         map.remove(&id_for_thread);
+                        true
+                    } else {
+                        false
                     }
+                };
+                if was_current {
+                    let _ = app.emit(
+                        "bob:pty-exit",
+                        PtyExitEvent {
+                            id: id_for_thread,
+                            code,
+                        },
+                    );
                 }
-                let _ = app.emit(
-                    "bob:pty-exit",
-                    PtyExitEvent {
-                        id: id_for_thread,
-                        code,
-                    },
-                );
             })
         {
             let removed = {

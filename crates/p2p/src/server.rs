@@ -194,7 +194,7 @@ impl P2pServer {
         Ok(())
     }
 
-    pub async fn shutdown(self) {
+    pub async fn shutdown(&self) {
         self.endpoint.close().await;
         self.accept_task.abort();
     }

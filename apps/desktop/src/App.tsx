@@ -13,6 +13,7 @@ import {
   Compass,
   CornerDownLeft,
   Eye,
+  FileText,
   Folder,
   FolderOpen,
   GitBranch,
@@ -41,6 +42,10 @@ import {
   type WorkbenchKind,
   type WorkbenchTab,
 } from "./components/RightWorkbench";
+import type {
+  TerminalPaneHandle,
+  TerminalSnapshot,
+} from "./components/TerminalPane";
 import {
   CommandPalette,
   type PaletteAction,
@@ -49,6 +54,7 @@ import {
   FilePopover,
   SlashArgPopover,
   SlashPopover,
+  type MentionSpecialItem,
   type SlashArgOption,
   type SlashSuggestion,
 } from "./components/ComposerPopover";
@@ -280,6 +286,14 @@ function readFileAsImage(file: File): Promise<PendingImage> {
   });
 }
 
+function mentionFileName(rawPath: string): string {
+  const isDir = rawPath.endsWith("/");
+  const clean = isDir ? rawPath.slice(0, -1) : rawPath;
+  const slash = Math.max(clean.lastIndexOf("/"), clean.lastIndexOf("\\"));
+  const base = slash >= 0 ? clean.slice(slash + 1) : clean;
+  return isDir ? `${base}/` : base;
+}
+
 interface TabState {
   opened: OpenedSessionDto;
   selectedThreadId: string;
@@ -293,6 +307,8 @@ interface TabState {
   live: LiveSnapshotDto | null;
   draft: string;
   pendingImages: PendingImage[];
+  pendingTerminals: Array<TerminalSnapshot & { id: string }>;
+  pendingFiles: string[];
 }
 
 export const App: React.FC = () => {
@@ -338,6 +354,11 @@ export const App: React.FC = () => {
 
   const [draft, setDraft] = useState("");
   const [pendingImages, setPendingImages] = useState<PendingImage[]>([]);
+  const [pendingTerminals, setPendingTerminals] = useState<
+    Array<TerminalSnapshot & { id: string }>
+  >([]);
+  const [pendingFiles, setPendingFiles] = useState<string[]>([]);
+  const terminalHandlesRef = useRef<Map<string, TerminalPaneHandle>>(new Map());
   const [dragActive, setDragActive] = useState(false);
   const [cursorPos, setCursorPos] = useState(0);
   const [sending, setSending] = useState(false);
@@ -348,6 +369,7 @@ export const App: React.FC = () => {
   const workbenchTabsRef = useRef<WorkbenchTab[]>(workbenchTabs);
   workbenchTabsRef.current = workbenchTabs;
   const nextTerminalNumberRef = useRef(1);
+  const nextPathTokenRef = useRef(1);
   const [newSessionOpen, setNewSessionOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [gitStatus, setGitStatus] = useState<GitStatusDto | null>(null);
@@ -363,8 +385,11 @@ export const App: React.FC = () => {
         if (existing) {
           setActiveWorkbenchTabId(existing.id);
           if (initialPath !== undefined) {
+            const token = nextPathTokenRef.current++;
             setWorkbenchTabs((prev) =>
-              prev.map((t) => (t.id === existing.id ? { ...t, initialPath } : t))
+              prev.map((t) =>
+                t.id === existing.id ? { ...t, initialPath, initialPathToken: token } : t
+              )
             );
           }
           return;
@@ -372,7 +397,13 @@ export const App: React.FC = () => {
         const title =
           kind === "agents" ? "Agents" : kind === "files" ? "Files" : "Diffs";
         const id = `${kind}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-        const nextTab: WorkbenchTab = { id, kind, title, initialPath };
+        const nextTab: WorkbenchTab = {
+          id,
+          kind,
+          title,
+          initialPath,
+          initialPathToken: initialPath !== undefined ? nextPathTokenRef.current++ : undefined,
+        };
         setWorkbenchTabs((prev) =>
           prev.some((t) => t.kind === kind) ? prev : [...prev, nextTab]
         );
@@ -464,6 +495,10 @@ export const App: React.FC = () => {
   const policyMenuRef = useRef<HTMLDivElement>(null);
   const fileSearchGenRef = useRef(0);
   const gitTimerRef = useRef<number | null>(null);
+  const lastGitWorkspaceRef = useRef<string | null>(null);
+  const initialSearchSyncedRef = useRef(false);
+  const loadingNewerRef = useRef(false);
+  const sidebarResizeCleanupRef = useRef<(() => void) | null>(null);
   const selectedThreadRef = useRef(selectedThreadId);
   selectedThreadRef.current = selectedThreadId;
   const openedRef = useRef(opened);
@@ -496,6 +531,10 @@ export const App: React.FC = () => {
   }, [draft, activeTabId, view]);
   const pendingImagesRef = useRef(pendingImages);
   pendingImagesRef.current = pendingImages;
+  const pendingTerminalsRef = useRef(pendingTerminals);
+  pendingTerminalsRef.current = pendingTerminals;
+  const pendingFilesRef = useRef(pendingFiles);
+  pendingFilesRef.current = pendingFiles;
   const openTabsRef = useRef(openTabs);
   openTabsRef.current = openTabs;
   const lastSeqRef = useRef<number>(-1);
@@ -559,6 +598,8 @@ export const App: React.FC = () => {
       live: liveRef.current,
       draft: draftRef.current,
       pendingImages: pendingImagesRef.current,
+      pendingTerminals: pendingTerminalsRef.current,
+      pendingFiles: pendingFilesRef.current,
     });
   }, []);
 
@@ -613,6 +654,8 @@ export const App: React.FC = () => {
     setLive(state.live);
     setDraft(state.draft);
     setPendingImages(state.pendingImages);
+    setPendingTerminals(state.pendingTerminals);
+    setPendingFiles(state.pendingFiles);
     setCursorPos(state.draft.length);
     setBannerError(null);
     lastSeqRef.current = state.view.sequence;
@@ -672,6 +715,12 @@ export const App: React.FC = () => {
         pendingImages: isFocusedActive
           ? pendingImagesRef.current
           : (existing?.pendingImages ?? []),
+        pendingTerminals: isFocusedActive
+          ? pendingTerminalsRef.current
+          : (existing?.pendingTerminals ?? []),
+        pendingFiles: isFocusedActive
+          ? pendingFilesRef.current
+          : (existing?.pendingFiles ?? []),
       };
       tabStateRef.current.set(sid, nextState);
       upsertTabMeta(res.session, res.mode, isFocused);
@@ -691,6 +740,8 @@ export const App: React.FC = () => {
         setLive(nextState.live);
         setDraft(nextState.draft);
         setPendingImages(nextState.pendingImages);
+        setPendingTerminals(nextState.pendingTerminals);
+        setPendingFiles(nextState.pendingFiles);
         setBannerError(null);
         lastSeqRef.current = nextState.view.sequence;
         setNav("sessions");
@@ -743,62 +794,76 @@ export const App: React.FC = () => {
   // 3) Otherwise previews in ~2ms, adds a tab, and attaches its runtime concurrently.
   const openSession = useCallback(
     async (sessionId: string) => {
-      if (activeTabIdRef.current && activeTabIdRef.current !== sessionId) {
-        saveActiveTabState();
-      }
-      setBannerError(null);
-      setNav("sessions");
-
-      const cached = tabStateRef.current.get(sessionId);
-      if (cached) {
-        restoreTabState(cached);
-        upsertTabMeta(cached.opened.session, cached.opened.mode, true);
-      } else {
-        setActiveTabId(sessionId);
-        try {
-          const preview = await api.previewSession(sessionId);
-          const previewDto: OpenedSessionDto = {
-            mode: preview.in_use ? "read_only" : "connecting",
-            session: preview.session,
-            view: preview.view,
-            metadata: null,
-            models: modelsRef.current,
-            warning: preview.in_use
-              ? "Owned by another bob process (Live Inspect — read-only)"
-              : null,
-          };
-          const previewState: TabState = {
-            opened: previewDto,
-            selectedThreadId: preview.session.thread,
-            view: preview.view,
-            olderEntries: [],
-            newerEntries: [],
-            hasMoreBefore: hasEarlierHistory(preview.view.entries, PAGE_SIZE),
-            hasMoreAfter: false,
-            metadata: null,
-            models: modelsRef.current,
-            live: null,
-            draft: "",
-            pendingImages: [],
-          };
-          tabStateRef.current.set(sessionId, previewState);
-          upsertTabMeta(preview.session, previewDto.mode, activeTabIdRef.current === sessionId);
-          if (activeTabIdRef.current === sessionId) {
-            restoreTabState(previewState);
-          }
-        } catch (e) {
-          const msg = String(e);
-          if (msg.includes("Query returned no rows") || msg.includes("not found")) {
-            setOpenTabs((prev) => prev.filter((t) => t.sessionId !== sessionId));
-            tabStateRef.current.delete(sessionId);
-            tabStatusRef.current.delete(sessionId);
-            if (activeTabIdRef.current === sessionId) {
-              setActiveTabId(null);
-            }
-          } else if (activeTabIdRef.current === sessionId) {
-            setBannerError(msg);
-          }
+      if (activeTabIdRef.current === sessionId && openedRef.current?.session.id === sessionId) {
+        setBannerError(null);
+        setNav("sessions");
+        upsertTabMeta(openedRef.current.session, openedRef.current.mode, true);
+        if (openedRef.current.mode === "live") {
           return;
+        }
+      } else {
+        if (activeTabIdRef.current && activeTabIdRef.current !== sessionId) {
+          saveActiveTabState();
+        }
+        setBannerError(null);
+        setNav("sessions");
+
+        const cached = tabStateRef.current.get(sessionId);
+        if (cached) {
+          activeTabIdRef.current = sessionId;
+          restoreTabState(cached);
+          upsertTabMeta(cached.opened.session, cached.opened.mode, true);
+        } else {
+          activeTabIdRef.current = sessionId;
+          setActiveTabId(sessionId);
+          try {
+            const preview = await api.previewSession(sessionId);
+            const previewDto: OpenedSessionDto = {
+              mode: preview.in_use ? "read_only" : "connecting",
+              session: preview.session,
+              view: preview.view,
+              metadata: null,
+              models: modelsRef.current,
+              warning: preview.in_use
+                ? "Owned by another bob process (Live Inspect — read-only)"
+                : null,
+            };
+            const previewState: TabState = {
+              opened: previewDto,
+              selectedThreadId: preview.session.thread,
+              view: preview.view,
+              olderEntries: [],
+              newerEntries: [],
+              hasMoreBefore: hasEarlierHistory(preview.view.entries, PAGE_SIZE),
+              hasMoreAfter: false,
+              metadata: null,
+              models: modelsRef.current,
+              live: null,
+              draft: "",
+              pendingImages: [],
+              pendingTerminals: [],
+              pendingFiles: [],
+            };
+            tabStateRef.current.set(sessionId, previewState);
+            upsertTabMeta(preview.session, previewDto.mode, activeTabIdRef.current === sessionId);
+            if (activeTabIdRef.current === sessionId) {
+              restoreTabState(previewState);
+            }
+          } catch (e) {
+            const msg = String(e);
+            if (msg.includes("Query returned no rows") || msg.includes("not found")) {
+              setOpenTabs((prev) => prev.filter((t) => t.sessionId !== sessionId));
+              tabStateRef.current.delete(sessionId);
+              tabStatusRef.current.delete(sessionId);
+              if (activeTabIdRef.current === sessionId) {
+                activeTabIdRef.current = null;
+                setActiveTabId(null);
+              }
+            } else if (activeTabIdRef.current === sessionId) {
+              setBannerError(msg);
+            }
+            return;
+          }
         }
       }
 
@@ -829,19 +894,16 @@ export const App: React.FC = () => {
       if (idx < 0) return;
 
       const remaining = prevTabs.filter((t) => t.sessionId !== sessionId);
+      openTabsRef.current = remaining;
       setOpenTabs(remaining);
       tabStateRef.current.delete(sessionId);
       tabStatusRef.current.delete(sessionId);
 
       if (activeTabIdRef.current === sessionId) {
+        activeTabIdRef.current = null;
         const nextTab = remaining[Math.min(idx, remaining.length - 1)] ?? null;
         if (nextTab) {
-          const nextState = tabStateRef.current.get(nextTab.sessionId);
-          if (nextState) {
-            restoreTabState(nextState);
-          } else {
-            void openSession(nextTab.sessionId);
-          }
+          void openSession(nextTab.sessionId);
         } else {
           setActiveTabId(null);
           setOpened(null);
@@ -858,6 +920,13 @@ export const App: React.FC = () => {
           setLive(null);
           setDraft("");
           setPendingImages([]);
+          setPendingTerminals([]);
+          setPendingFiles([]);
+          setWorkbenchTabs([]);
+          setActiveWorkbenchTabId(null);
+          nextTerminalNumberRef.current = 1;
+          setGitStatus(null);
+          lastGitWorkspaceRef.current = null;
           lastSeqRef.current = -1;
         }
       }
@@ -868,7 +937,7 @@ export const App: React.FC = () => {
         setBannerError(String(e));
       }
     },
-    [openSession, restoreTabState]
+    [openSession]
   );
 
   const refreshActiveThread = useCallback(async (threadOverride?: string) => {
@@ -1067,6 +1136,10 @@ export const App: React.FC = () => {
   // Debounced session search filter
   useEffect(() => {
     if (!bootstrap) return;
+    if (!initialSearchSyncedRef.current) {
+      initialSearchSyncedRef.current = true;
+      if (search === "") return;
+    }
     const timer = window.setTimeout(() => {
       void refreshSessionsList({ search });
     }, 180);
@@ -1195,24 +1268,23 @@ export const App: React.FC = () => {
           case "text": {
             const spoken = ev.text.trim();
             if (spoken) {
-              setDraft((prev) => {
-                const ta = textareaRef.current;
-                const pos = ta ? (ta.selectionStart ?? prev.length) : prev.length;
-                const before = prev.slice(0, pos);
-                const after = prev.slice(pos);
-                const lead = before.length > 0 && !/\s$/.test(before) ? " " : "";
-                const trail = after.length > 0 && !/^\s/.test(after) ? " " : "";
-                const next = `${before}${lead}${spoken}${trail}${after}`;
-                const nextPos = before.length + lead.length + spoken.length;
-                setCursorPos(nextPos);
-                window.requestAnimationFrame(() => {
-                  const el = textareaRef.current;
-                  if (el) {
-                    el.focus();
-                    el.setSelectionRange(nextPos, nextPos);
-                  }
-                });
-                return next;
+              const prev = draftRef.current;
+              const ta = textareaRef.current;
+              const pos = ta ? (ta.selectionStart ?? prev.length) : prev.length;
+              const before = prev.slice(0, pos);
+              const after = prev.slice(pos);
+              const lead = before.length > 0 && !/\s$/.test(before) ? " " : "";
+              const trail = after.length > 0 && !/^\s/.test(after) ? " " : "";
+              const next = `${before}${lead}${spoken}${trail}${after}`;
+              const nextPos = before.length + lead.length + spoken.length;
+              setDraft(next);
+              setCursorPos(nextPos);
+              window.requestAnimationFrame(() => {
+                const el = textareaRef.current;
+                if (el) {
+                  el.focus();
+                  el.setSelectionRange(nextPos, nextPos);
+                }
               });
             }
             break;
@@ -1254,6 +1326,7 @@ export const App: React.FC = () => {
       unlistenVoiceInstall?.();
       if (refreshTimerRef.current !== null) {
         clearTimeout(refreshTimerRef.current);
+        refreshTimerRef.current = null;
       }
     };
   }, [scheduleRefresh]);
@@ -1284,16 +1357,23 @@ export const App: React.FC = () => {
         setGitStatus(status);
       }
     } catch {
-      // ignore transient git errors
+      if (openedRef.current?.session.workspace === ws) {
+        setGitStatus(null);
+      }
     }
   }, []);
 
   // Refresh git status when active workspace changes or view sequence settles.
   useEffect(() => {
-    const ws = opened?.session.workspace;
+    const ws = opened?.session.workspace ?? null;
     if (!ws) {
+      lastGitWorkspaceRef.current = null;
       setGitStatus(null);
       return;
+    }
+    if (lastGitWorkspaceRef.current !== ws) {
+      lastGitWorkspaceRef.current = ws;
+      setGitStatus(null);
     }
     if (gitTimerRef.current !== null) {
       window.clearTimeout(gitTimerRef.current);
@@ -1312,6 +1392,7 @@ export const App: React.FC = () => {
 
   const handleSelectThread = useCallback(async (threadId: string) => {
     const sid = openedRef.current?.session.id ?? null;
+    selectedThreadRef.current = threadId;
     setSelectedThreadId(threadId);
     setOlderEntries([]);
     setNewerEntries([]);
@@ -1326,10 +1407,27 @@ export const App: React.FC = () => {
           : Promise.resolve(null),
       ]);
       if (activeTabIdRef.current !== sid || selectedThreadRef.current !== threadId) return;
+      const nextHasMoreBefore = hasEarlierHistory(v.entries, PAGE_SIZE);
       setView(v);
-      setHasMoreBefore(hasEarlierHistory(v.entries, PAGE_SIZE));
+      setHasMoreBefore(nextHasMoreBefore);
       setHasMoreAfter(false);
       if (m) setMetadata(m);
+      lastSeqRef.current = v.sequence;
+      if (sid) {
+        const existing = tabStateRef.current.get(sid);
+        if (existing) {
+          tabStateRef.current.set(sid, {
+            ...existing,
+            selectedThreadId: threadId,
+            view: v,
+            olderEntries: [],
+            newerEntries: [],
+            hasMoreBefore: nextHasMoreBefore,
+            hasMoreAfter: false,
+            metadata: m ?? existing.metadata,
+          });
+        }
+      }
     } catch (e) {
       setBannerError(String(e));
     }
@@ -1431,7 +1529,7 @@ export const App: React.FC = () => {
   const handleLoadNewer = useCallback(async () => {
     const curView = viewRef.current;
     const tid = selectedThreadRef.current;
-    if (!curView || loadingNewer || !tid || !hasMoreAfterRef.current) return;
+    if (!curView || loadingNewerRef.current || !tid || !hasMoreAfterRef.current) return;
     const sid = openedRef.current?.session.id ?? null;
     const curNewer = newerEntriesRef.current;
     const curOlder = olderEntriesRef.current;
@@ -1440,22 +1538,40 @@ export const App: React.FC = () => {
       curView.entries[curView.entries.length - 1]?.sequence ??
       curOlder[curOlder.length - 1]?.sequence;
     if (latest === undefined) return;
+    loadingNewerRef.current = true;
     setLoadingNewer(true);
     try {
       const newer = await api.getView(tid, null, NEWER_PAGE_SIZE, sid, { after: latest });
       if (activeTabIdRef.current !== sid || selectedThreadRef.current !== tid) return;
       if (newer.entries.length === 0) {
         setHasMoreAfter(false);
+        if (sid) {
+          const existing = tabStateRef.current.get(sid);
+          if (existing) tabStateRef.current.set(sid, { ...existing, hasMoreAfter: false });
+        }
       } else {
-        setNewerEntries((prev) => [...prev, ...newer.entries]);
-        setHasMoreAfter(newer.entries.length >= NEWER_PAGE_SIZE);
+        const nextNewer = [...newerEntriesRef.current, ...newer.entries];
+        const nextHasMoreAfter = newer.entries.length >= NEWER_PAGE_SIZE;
+        setNewerEntries(nextNewer);
+        setHasMoreAfter(nextHasMoreAfter);
+        if (sid) {
+          const existing = tabStateRef.current.get(sid);
+          if (existing) {
+            tabStateRef.current.set(sid, {
+              ...existing,
+              newerEntries: nextNewer,
+              hasMoreAfter: nextHasMoreAfter,
+            });
+          }
+        }
       }
     } catch (e) {
       setBannerError(String(e));
     } finally {
+      loadingNewerRef.current = false;
       setLoadingNewer(false);
     }
-  }, [loadingNewer]);
+  }, []);
 
   const handleJumpToLatest = useCallback(async () => {
     const sid = openedRef.current?.session.id ?? null;
@@ -1468,10 +1584,22 @@ export const App: React.FC = () => {
     try {
       const v = await api.getView(tid, null, PAGE_SIZE, sid);
       if (activeTabIdRef.current !== sid || selectedThreadRef.current !== tid) return;
+      const nextHasMoreBefore = hasEarlierHistory(v.entries, PAGE_SIZE);
       setView(v);
-      setHasMoreBefore(hasEarlierHistory(v.entries, PAGE_SIZE));
+      setHasMoreBefore(nextHasMoreBefore);
       setHasMoreAfter(false);
       lastSeqRef.current = v.sequence;
+      const existing = tabStateRef.current.get(sid);
+      if (existing) {
+        tabStateRef.current.set(sid, {
+          ...existing,
+          view: v,
+          olderEntries: [],
+          newerEntries: [],
+          hasMoreBefore: nextHasMoreBefore,
+          hasMoreAfter: false,
+        });
+      }
     } catch (e) {
       setBannerError(String(e));
     }
@@ -1488,6 +1616,8 @@ export const App: React.FC = () => {
         await openSession(sessionId);
       }
       if (activeTabIdRef.current !== sessionId) return;
+      const sameThread = selectedThreadRef.current === threadId;
+      selectedThreadRef.current = threadId;
       setSelectedThreadId(threadId);
 
       if (sequence === null) {
@@ -1497,7 +1627,7 @@ export const App: React.FC = () => {
 
       // Check if sequence is already loaded in the current window for this thread.
       const curEntries =
-        selectedThreadRef.current === threadId && viewRef.current
+        sameThread && viewRef.current
           ? [...olderEntriesRef.current, ...viewRef.current.entries, ...newerEntriesRef.current]
           : [];
       if (curEntries.some((e) => e.sequence === sequence)) {
@@ -1514,7 +1644,7 @@ export const App: React.FC = () => {
             ? api.getMetadata(threadId, sessionId)
             : Promise.resolve(null),
         ]);
-        if (activeTabIdRef.current !== sessionId) return;
+        if (activeTabIdRef.current !== sessionId || selectedThreadRef.current !== threadId) return;
         const firstSeq = v.entries[0]?.sequence ?? 0;
         const lastSeq = v.entries[v.entries.length - 1]?.sequence ?? 0;
         setView(v);
@@ -1873,12 +2003,8 @@ export const App: React.FC = () => {
   }, [isLive, opened, refreshActiveThread, selectedThreadId]);
 
   const handleOpenDiagnose = useCallback(() => {
-    if (opened?.session.id) {
-      setNav((prev) => (prev === "diagnostics" ? "sessions" : "diagnostics"));
-    } else {
-      setSettingsTab("diagnostics");
-    }
-  }, [opened?.session.id]);
+    setNav((prev) => (prev === "diagnostics" ? "sessions" : "diagnostics"));
+  }, []);
 
   const handleToggleVoice = useCallback(async () => {
     if (voiceState === "listening") {
@@ -2466,10 +2592,10 @@ export const App: React.FC = () => {
         id: "settings",
         slash: "/settings",
         label: "Settings",
-        description: "Appearance, providers, MCP servers, voice, remote control, and diagnostics",
+        description: "Appearance, providers, MCP servers, voice, and remote control",
         category: "View",
         shortcut: `${modKey},`,
-        keywords: ["preferences", "config", "theme", "providers", "mcp", "voice", "remote", "diagnostics"],
+        keywords: ["preferences", "config", "theme", "providers", "mcp", "voice", "remote"],
         run: () => setSettingsTab("general"),
       },
       {
@@ -2588,6 +2714,7 @@ export const App: React.FC = () => {
     opened,
     openWorkbenchKind,
     refreshGitStatus,
+    remoteRunning,
     setThemeExplicit,
     sidebarOpen,
     theme,
@@ -3159,9 +3286,16 @@ export const App: React.FC = () => {
     }
   }, [popoverKey]);
 
+  // Clear cached @mention results whenever the active workspace changes
+  useEffect(() => {
+    setFileResults([]);
+  }, [opened?.session.workspace]);
+
   // Debounced workspace file search for @mention
   useEffect(() => {
     if (!filePopoverOpen || !mentionMatch || !opened?.session.workspace) {
+      fileSearchGenRef.current += 1;
+      setFileLoading(false);
       return;
     }
     const ws = opened.session.workspace;
@@ -3187,16 +3321,97 @@ export const App: React.FC = () => {
           }
         });
     }, 70);
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      fileSearchGenRef.current += 1;
+      setFileLoading(false);
+    };
   }, [filePopoverOpen, mentionMatch, opened?.session.workspace]);
 
-  const insertMentionAtCaret = useCallback(
-    (filePath: string) => {
-      const insertText = `@${filePath} `;
+  const registerTerminalHandle = useCallback(
+    (tabId: string, handle: TerminalPaneHandle | null) => {
+      if (handle) {
+        terminalHandlesRef.current.set(tabId, handle);
+      } else {
+        terminalHandlesRef.current.delete(tabId);
+      }
+    },
+    []
+  );
+
+  const attachTerminalSnapshot = useCallback((snapshot: TerminalSnapshot) => {
+    const id = `term-${snapshot.tabId}-${Date.now()}`;
+    setPendingTerminals((prev) => [
+      ...prev.filter((item) => item.tabId !== snapshot.tabId),
+      { ...snapshot, id },
+    ]);
+    setBannerError(null);
+    window.requestAnimationFrame(() => {
+      textareaRef.current?.focus();
+    });
+  }, []);
+
+  const readTerminalSnapshotById = useCallback(
+    (tabId?: string): TerminalSnapshot | null => {
+      if (tabId) {
+        return terminalHandlesRef.current.get(tabId)?.readSnapshot() ?? null;
+      }
+      const tabs = workbenchTabsRef.current.filter((t) => t.kind === "terminal");
+      if (tabs.length === 0) return null;
+      const active =
+        tabs.find((t) => t.id === activeWorkbenchTabId) ?? tabs[tabs.length - 1];
+      return terminalHandlesRef.current.get(active.id)?.readSnapshot() ?? null;
+    },
+    [activeWorkbenchTabId]
+  );
+
+  const terminalMentionItems = useMemo<MentionSpecialItem[]>(() => {
+    if (!mentionMatch) return [];
+    const termTabs = workbenchTabs.filter((t) => t.kind === "terminal");
+    if (termTabs.length === 0) return [];
+    const rawQ = mentionMatch.query.toLowerCase();
+    const activeTerm =
+      termTabs.find((t) => t.id === activeWorkbenchTabId) ?? termTabs[termTabs.length - 1];
+    const items: MentionSpecialItem[] = [];
+    if (
+      rawQ === "" ||
+      "terminal".startsWith(rawQ) ||
+      activeTerm.title.toLowerCase().includes(rawQ)
+    ) {
+      items.push({
+        id: `special-term-active`,
+        kind: "terminal",
+        label: "@terminal",
+        detail: `${activeTerm.title} · attach selection or recent output`,
+        tabId: activeTerm.id,
+      });
+    }
+    if (termTabs.length > 1) {
+      for (const tab of termTabs) {
+        if (tab.id === activeTerm.id) continue;
+        const slug = `terminal:${tab.title.toLowerCase().replace(/\s+/g, "-")}`;
+        if (rawQ === "" || slug.includes(rawQ) || tab.title.toLowerCase().includes(rawQ)) {
+          items.push({
+            id: `special-term-${tab.id}`,
+            kind: "terminal",
+            label: `@${slug}`,
+            detail: `${tab.title} · attach selection or recent output`,
+            tabId: tab.id,
+          });
+        }
+      }
+    }
+    return items;
+  }, [activeWorkbenchTabId, mentionMatch, workbenchTabs]);
+
+  const pickSpecialMention = useCallback(
+    (item: MentionSpecialItem) => {
+      const snap = readTerminalSnapshotById(item.tabId);
       if (mentionMatch) {
-        const next =
-          draft.slice(0, mentionMatch.start) + insertText + draft.slice(mentionMatch.end);
-        const nextPos = mentionMatch.start + insertText.length;
+        const before = draft.slice(0, mentionMatch.start);
+        const after = draft.slice(mentionMatch.end);
+        const next = `${before}${after}`;
+        const nextPos = before.length;
         setDraft(next);
         setCursorPos(nextPos);
         setPopoverDismissedFor(null);
@@ -3207,19 +3422,41 @@ export const App: React.FC = () => {
             ta.setSelectionRange(nextPos, nextPos);
           }
         });
+      }
+      if (!snap) {
+        setBannerError("Terminal has no output yet — run a command or select text first.");
         return;
       }
-      const sep = draft.length > 0 && !/\s$/.test(draft) ? " " : "";
-      const next = `${draft}${sep}${insertText}`;
-      setDraft(next);
-      setCursorPos(next.length);
-      window.requestAnimationFrame(() => {
-        const ta = textareaRef.current;
-        if (ta) {
-          ta.focus();
-          ta.setSelectionRange(next.length, next.length);
-        }
-      });
+      attachTerminalSnapshot(snap);
+    },
+    [attachTerminalSnapshot, draft, mentionMatch, readTerminalSnapshotById]
+  );
+
+  const insertMentionAtCaret = useCallback(
+    (filePath: string) => {
+      const normalized = filePath.trim();
+      if (!normalized) return;
+      if (mentionMatch) {
+        const before = draft.slice(0, mentionMatch.start);
+        const after = draft.slice(mentionMatch.end);
+        const next = `${before}${after}`;
+        const nextPos = before.length;
+        setDraft(next);
+        setCursorPos(nextPos);
+        setPopoverDismissedFor(null);
+        window.requestAnimationFrame(() => {
+          const ta = textareaRef.current;
+          if (ta) {
+            ta.focus();
+            ta.setSelectionRange(nextPos, nextPos);
+          }
+        });
+      } else {
+        window.requestAnimationFrame(() => {
+          textareaRef.current?.focus();
+        });
+      }
+      setPendingFiles((prev) => (prev.includes(normalized) ? prev : [...prev, normalized]));
     },
     [draft, mentionMatch]
   );
@@ -3258,14 +3495,80 @@ export const App: React.FC = () => {
   );
 
   const handleSubmit = async (forceSteer = false) => {
-    const text = draft.trim();
+    let text = draft.trim();
     const images = pendingImages;
-    if ((!text && images.length === 0) || !opened || sending) return;
-    if (text.startsWith("/") && images.length === 0) {
+    const terminals = [...pendingTerminals];
+    const files = [...pendingFiles];
+
+    if (
+      (!text && images.length === 0 && terminals.length === 0 && files.length === 0) ||
+      !opened ||
+      sending
+    ) {
+      return;
+    }
+    if (
+      text.startsWith("/") &&
+      images.length === 0 &&
+      terminals.length === 0 &&
+      files.length === 0
+    ) {
       const handled = await executeSlashCommand(text);
       if (handled) return;
     }
     if (opened.mode !== "live" || !selectedThreadId) return;
+
+    // Expand inline @terminal and @terminal:<slug> tokens directly from live terminal buffers
+    // without matching workspace paths like @terminal.ts or @terminal/mod.rs.
+    const terminalTokenRe = /(^|\s)@terminal(?::([a-z0-9_-]+))?(?=$|\s|[.,!?;:)](?:\s|$))/gi;
+    const tokenMatches = Array.from(text.matchAll(terminalTokenRe));
+    if (tokenMatches.length > 0) {
+      const termTabs = workbenchTabsRef.current.filter((t) => t.kind === "terminal");
+      for (const m of tokenMatches) {
+        const slug = m[2]?.toLowerCase();
+        let targetTabId: string | undefined;
+        if (slug) {
+          const found = termTabs.find(
+            (t) => t.title.toLowerCase().replace(/\s+/g, "-") === slug
+          );
+          if (!found) {
+            setBannerError(`No open terminal tab matching @terminal:${slug}.`);
+            return;
+          }
+          targetTabId = found.id;
+        }
+        const snap = readTerminalSnapshotById(targetTabId);
+        if (!snap) {
+          setBannerError(
+            "No terminal output available for @terminal — open a Terminal tab and run a command first."
+          );
+          return;
+        }
+        if (!terminals.some((t) => t.tabId === snap.tabId)) {
+          terminals.push({ ...snap, id: `inline-${snap.tabId}` });
+        }
+      }
+      text = text
+        .replace(terminalTokenRe, "$1")
+        .replace(/[ \t]{2,}/g, " ")
+        .replace(/^[ \t]+|[ \t]+$/gm, "")
+        .trim();
+    }
+
+    let finalText = text;
+    if (files.length > 0) {
+      const mentions = files.map((p) => `@${p}`).join(" ");
+      finalText = finalText ? `${mentions}\n${finalText}` : mentions;
+    }
+    if (terminals.length > 0) {
+      const blocks = terminals.map((t) => {
+        const source = t.isSelection ? "selection" : "recent";
+        return `<terminal-output shell="${t.title}" source="${source}" lines="${t.lineCount}">\n\`\`\`text\n${t.text}\n\`\`\`\n</terminal-output>`;
+      });
+      const promptBody = finalText || "Inspect this terminal output.";
+      finalText = `${blocks.join("\n\n")}\n\n${promptBody}`;
+    }
+
     setSending(true);
     setBannerError(null);
     try {
@@ -3276,13 +3579,15 @@ export const App: React.FC = () => {
       }));
       await api.submitMessage(
         selectedThreadId,
-        text,
+        finalText,
         forceSteer,
         opened.session.id,
         payload
       );
       setDraft("");
       setPendingImages([]);
+      setPendingTerminals([]);
+      setPendingFiles([]);
       setCursorPos(0);
       if (hasMoreAfterRef.current) {
         await handleJumpToLatest();
@@ -3600,6 +3905,7 @@ export const App: React.FC = () => {
   const startSidebarResize = useCallback(
     (e: React.MouseEvent) => {
       e.preventDefault();
+      sidebarResizeCleanupRef.current?.();
       const startX = e.clientX;
       const startWidth = sidebarWidth;
       let latest = startWidth;
@@ -3608,21 +3914,32 @@ export const App: React.FC = () => {
         latest = clampSidebarWidth(startWidth + (ev.clientX - startX));
         setSidebarWidth(latest);
       };
+      const cleanup = () => {
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+        sidebarResizeCleanupRef.current = null;
+      };
       const onUp = () => {
+        cleanup();
         setResizingSidebar(false);
         try {
           localStorage.setItem("bob-sidebar-width", String(latest));
         } catch {
           // ignore
         }
-        window.removeEventListener("mousemove", onMove);
-        window.removeEventListener("mouseup", onUp);
       };
+      sidebarResizeCleanupRef.current = cleanup;
       window.addEventListener("mousemove", onMove);
       window.addEventListener("mouseup", onUp);
     },
     [sidebarWidth]
   );
+
+  useEffect(() => {
+    return () => {
+      sidebarResizeCleanupRef.current?.();
+    };
+  }, []);
 
   const resetSidebarWidth = useCallback(() => {
     setSidebarWidth(SIDEBAR_DEFAULT_WIDTH);
@@ -4034,66 +4351,62 @@ export const App: React.FC = () => {
             {opened && (
               <header className="topbar" data-tauri-drag-region>
               <div className="topbar-left">
-                {opened ? (
-                  <>
-                    <span className="topbar-title" title={opened.session.title}>
-                      {opened.session.title || "Untitled session"}
-                    </span>
-                    <button
-                      type="button"
-                      className="badge badge-neutral badge-btn"
-                      onClick={() => {
-                        void refreshGitStatus();
-                        openWorkbenchKind("files");
-                      }}
-                      title={`${opened.session.workspace} — click to browse workspace files`}
-                    >
-                      <Folder size={11} />
-                      {workspaceName(opened.session.workspace)}
-                    </button>
-                    {gitStatus?.is_repo && (
-                      <button
-                        type="button"
-                        className={`git-chip ${gitStatus.dirty > 0 ? "dirty" : ""}`}
-                        onClick={() => {
-                          void refreshGitStatus();
-                          openWorkbenchKind("diffs");
-                        }}
-                        title={`Git branch ${gitStatus.branch}${
-                          gitStatus.dirty > 0 ? ` · ${gitStatus.dirty} uncommitted changes` : " · clean"
-                        } — click to inspect changes`}
-                      >
-                        <GitBranch size={11} />
-                        <span className="mono">{gitStatus.branch || "HEAD"}</span>
-                        {gitStatus.ahead > 0 && (
-                          <span className="git-chip-sync mono">↑{gitStatus.ahead}</span>
-                        )}
-                        {gitStatus.behind > 0 && (
-                          <span className="git-chip-sync mono">↓{gitStatus.behind}</span>
-                        )}
-                        {gitStatus.dirty > 0 && (
-                          <span className="git-chip-dirty mono">{gitStatus.dirty}</span>
-                        )}
-                      </button>
+                <span className="topbar-title" title={opened.session.title}>
+                  {opened.session.title || "Untitled session"}
+                </span>
+                <button
+                  type="button"
+                  className="badge badge-neutral badge-btn"
+                  onClick={() => {
+                    void refreshGitStatus();
+                    openWorkbenchKind("files");
+                  }}
+                  title={`${opened.session.workspace} — click to browse workspace files`}
+                >
+                  <Folder size={11} />
+                  {workspaceName(opened.session.workspace)}
+                </button>
+                {gitStatus?.is_repo && (
+                  <button
+                    type="button"
+                    className={`git-chip ${gitStatus.dirty > 0 ? "dirty" : ""}`}
+                    onClick={() => {
+                      void refreshGitStatus();
+                      openWorkbenchKind("diffs");
+                    }}
+                    title={`Git branch ${gitStatus.branch}${
+                      gitStatus.dirty > 0 ? ` · ${gitStatus.dirty} uncommitted changes` : " · clean"
+                    } — click to inspect changes`}
+                  >
+                    <GitBranch size={11} />
+                    <span className="mono">{gitStatus.branch || "HEAD"}</span>
+                    {gitStatus.ahead > 0 && (
+                      <span className="git-chip-sync mono">↑{gitStatus.ahead}</span>
                     )}
-                    {opened.mode === "live" ? (
-                      <span className="badge badge-live">
-                        <Zap size={10} />
-                        Live
-                      </span>
-                    ) : opened.mode === "connecting" ? (
-                      <span className="badge badge-neutral">
-                        <Loader2 size={10} className="spin" />
-                        Connecting
-                      </span>
-                    ) : (
-                      <span className="badge badge-readonly">
-                        <Eye size={10} />
-                        Read-only
-                      </span>
+                    {gitStatus.behind > 0 && (
+                      <span className="git-chip-sync mono">↓{gitStatus.behind}</span>
                     )}
-                  </>
-                ) : null}
+                    {gitStatus.dirty > 0 && (
+                      <span className="git-chip-dirty mono">{gitStatus.dirty}</span>
+                    )}
+                  </button>
+                )}
+                {opened.mode === "live" ? (
+                  <span className="badge badge-live">
+                    <Zap size={10} />
+                    Live
+                  </span>
+                ) : opened.mode === "connecting" ? (
+                  <span className="badge badge-neutral">
+                    <Loader2 size={10} className="spin" />
+                    Connecting
+                  </span>
+                ) : (
+                  <span className="badge badge-readonly">
+                    <Eye size={10} />
+                    Read-only
+                  </span>
+                )}
               </div>
 
               <div className="topbar-right">
@@ -4322,9 +4635,7 @@ export const App: React.FC = () => {
                       mode={opened.mode}
                       decisions={threadDecisions}
                       controls={metadata?.controls ?? null}
-                      fallbackTodos={fallbackTodos}
                       jobs={metadata?.jobs ?? []}
-                      hideTodos
                       onRefresh={() => refreshActiveThread()}
                       onError={(msg) => setBannerError(msg)}
                       onInspectJob={handleOpenJobs}
@@ -4369,10 +4680,15 @@ export const App: React.FC = () => {
                         <FilePopover
                           query={mentionMatch.query}
                           files={fileResults}
+                          specialItems={terminalMentionItems}
                           loading={fileLoading}
-                          activeIndex={Math.min(popoverIndex, Math.max(0, fileResults.length - 1))}
+                          activeIndex={Math.min(
+                            popoverIndex,
+                            Math.max(0, terminalMentionItems.length + fileResults.length - 1)
+                          )}
                           onHover={setPopoverIndex}
                           onPick={insertMentionAtCaret}
+                          onPickSpecial={pickSpecialMention}
                         />
                       )}
 
@@ -4516,8 +4832,78 @@ export const App: React.FC = () => {
                           }}
                         />
 
-                        {pendingImages.length > 0 && (
+                        {(pendingFiles.length > 0 ||
+                          pendingImages.length > 0 ||
+                          pendingTerminals.length > 0) && (
                           <div className="pending-images-strip">
+                            {pendingFiles.map((filePath) => {
+                              const isDir = filePath.endsWith("/");
+                              const label = mentionFileName(filePath);
+                              return (
+                                <div key={filePath} className="pending-file-chip">
+                                  <button
+                                    type="button"
+                                    className="pending-file-btn"
+                                    title={
+                                      isDir
+                                        ? filePath
+                                        : `${filePath} — click to open in Files`
+                                    }
+                                    onClick={() => {
+                                      if (!isDir) openWorkbenchKind("files", filePath);
+                                    }}
+                                  >
+                                    {isDir ? <Folder size={11} /> : <FileText size={11} />}
+                                    <span className="pending-file-name mono">{label}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="pending-image-remove"
+                                    title={`Remove ${label}`}
+                                    onClick={() =>
+                                      setPendingFiles((prev) =>
+                                        prev.filter((item) => item !== filePath)
+                                      )
+                                    }
+                                  >
+                                    <X size={11} />
+                                  </button>
+                                </div>
+                              );
+                            })}
+                            {pendingTerminals.map((term) => (
+                              <div key={term.id} className="pending-terminal-chip">
+                                <button
+                                  type="button"
+                                  className="pending-image-preview-btn"
+                                  title={`${term.title} (${term.isSelection ? "selection" : "recent output"}, ${term.lineCount} lines) — click to preview`}
+                                  onClick={() =>
+                                    setInspector({
+                                      title: `Terminal · ${term.title} (${term.isSelection ? "selection" : `${term.lineCount} lines`})`,
+                                      text: term.text,
+                                    })
+                                  }
+                                >
+                                  <Terminal size={12} color="var(--accent)" />
+                                  <span className="pending-image-name mono">
+                                    {term.title}
+                                    {term.isSelection ? " sel" : ""} · {term.lineCount}L
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  className="pending-image-remove"
+                                  title="Remove terminal output"
+                                  onClick={() =>
+                                    setPendingTerminals((prev) =>
+                                      prev.filter((item) => item.id !== term.id)
+                                    )
+                                  }
+                                >
+                                  <X size={11} />
+                                </button>
+                              </div>
+                            ))}
                             {pendingImages.map((img) => (
                               <div key={img.id} className="pending-image-chip">
                                 <button
@@ -4777,26 +5163,39 @@ export const App: React.FC = () => {
                                   }
                                 }
                               }
-                            } else if (filePopoverOpen && fileResults.length > 0) {
+                            } else if (
+                              filePopoverOpen &&
+                              terminalMentionItems.length + fileResults.length > 0
+                            ) {
+                              const totalCount =
+                                terminalMentionItems.length + fileResults.length;
                               if (e.key === "ArrowDown") {
                                 e.preventDefault();
-                                setPopoverIndex((i) => (i + 1) % fileResults.length);
+                                setPopoverIndex((i) => (i + 1) % totalCount);
                                 return;
                               }
                               if (e.key === "ArrowUp") {
                                 e.preventDefault();
-                                setPopoverIndex(
-                                  (i) => (i - 1 + fileResults.length) % fileResults.length
-                                );
+                                setPopoverIndex((i) => (i - 1 + totalCount) % totalCount);
                                 return;
                               }
                               if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
-                                const picked =
-                                  fileResults[Math.min(popoverIndex, fileResults.length - 1)];
-                                if (picked) {
-                                  e.preventDefault();
-                                  insertMentionAtCaret(picked);
-                                  return;
+                                const clampedIdx = Math.min(popoverIndex, totalCount - 1);
+                                if (clampedIdx < terminalMentionItems.length) {
+                                  const special = terminalMentionItems[clampedIdx];
+                                  if (special) {
+                                    e.preventDefault();
+                                    pickSpecialMention(special);
+                                    return;
+                                  }
+                                } else {
+                                  const picked =
+                                    fileResults[clampedIdx - terminalMentionItems.length];
+                                  if (picked) {
+                                    e.preventDefault();
+                                    insertMentionAtCaret(picked);
+                                    return;
+                                  }
                                 }
                               }
                             }
@@ -5079,7 +5478,10 @@ export const App: React.FC = () => {
                             className="btn-primary composer-send-btn"
                             disabled={
                               opened.mode !== "live" ||
-                              (!draft.trim() && pendingImages.length === 0) ||
+                              (!draft.trim() &&
+                                pendingFiles.length === 0 &&
+                                pendingImages.length === 0 &&
+                                pendingTerminals.length === 0) ||
                               sending
                             }
                             title={
@@ -5168,6 +5570,8 @@ export const App: React.FC = () => {
           gitStatus={gitStatus}
           onRefreshGitStatus={() => refreshGitStatus(opened.session.workspace)}
           onInsertMention={isLive ? insertMentionAtCaret : undefined}
+          onRegisterTerminalHandle={registerTerminalHandle}
+          onAttachTerminal={isLive ? attachTerminalSnapshot : undefined}
         />
       )}
 
@@ -5199,9 +5603,6 @@ export const App: React.FC = () => {
           databasePath={bootstrap?.database}
           workspace={opened?.session.workspace ?? bootstrap?.default_workspace}
           sessionId={opened?.session.id ?? null}
-          sessionTitle={opened?.session.title ?? null}
-          threadId={selectedThreadId}
-          onOpenFullDiagnostics={() => setNav("diagnostics")}
           voiceStatus={voiceStatus}
           voiceInstallProgress={voiceInstallProgress}
           voiceListening={voiceState === "listening"}

@@ -1322,7 +1322,10 @@ impl DesktopState {
         let preview_json = if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
             model = val
                 .get("model")
-                .and_then(|v| v.as_str())
+                .and_then(|v| {
+                    v.as_str()
+                        .or_else(|| v.get("id").and_then(|id| id.as_str()))
+                })
                 .map(str::to_string);
             workspace = val
                 .get("workspace")
@@ -2469,6 +2472,7 @@ impl DesktopState {
         if let Some(watcher) = self.pair_watcher.lock().await.take() {
             watcher.abort();
         }
+        let _ = bob::daemon::cancel_pair_session().await;
         Ok(())
     }
 
@@ -2925,7 +2929,8 @@ async fn run_git(workspace: &Path, args: &[&str]) -> Option<std::process::Output
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
     #[cfg(target_os = "windows")]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -3055,9 +3060,13 @@ fn read_untracked_diff(workspace: &Path, rel: &str) -> Option<String> {
     if !target.starts_with(&root) || !target.is_file() {
         return None;
     }
-    let data = std::fs::read(&target).ok()?;
+    let file = std::fs::File::open(&target).ok()?;
+    let total_len = file.metadata().ok().map(|m| m.len()).unwrap_or(0);
+    let max_read = (MAX_GIT_DIFF_BYTES / 2) + 1;
+    let mut data = Vec::with_capacity(max_read.min(total_len as usize));
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, max_read as u64), &mut data).ok()?;
     if data.iter().take(4096).any(|&b| b == 0) {
-        return Some(format!("Binary file {rel} ({} bytes)\n", data.len()));
+        return Some(format!("Binary file {rel} ({total_len} bytes)\n"));
     }
     let text = truncate_utf8_lossy(&data, MAX_GIT_DIFF_BYTES / 2);
     let lines: Vec<&str> = text.lines().collect();

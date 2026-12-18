@@ -150,6 +150,7 @@ fn checked_helper(path: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+#[cfg(test)]
 pub async fn execute(
     helper: &Path,
     helper_sha256: &str,

@@ -199,7 +199,7 @@ fn effect_root(invocation: &Invocation, workspace: &Path) -> Result<PathBuf> {
     if path.starts_with(workspace) {
         return Ok(workspace.to_path_buf());
     }
-    if invocation.name == "write_file" {
+    if matches!(invocation.name.as_str(), "write_file" | "create_file") {
         return Ok(create::nearest_parent(path)?.path().to_path_buf());
     }
     let directory = if matches!(

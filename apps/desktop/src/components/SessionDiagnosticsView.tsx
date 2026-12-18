@@ -5,7 +5,6 @@ import {
   ChevronRight,
   Code2,
   Loader2,
-  Maximize2,
   RefreshCw,
 } from "lucide-react";
 import { api } from "../api/tauri";
@@ -26,8 +25,6 @@ interface SessionDiagnosticsViewProps {
   sessionId: string | null;
   sessionTitle?: string | null;
   initialThreadId?: string | null;
-  embedded?: boolean;
-  onExpandFull?: () => void;
 }
 
 type TurnFilter = "all" | "slow" | "issues";
@@ -41,8 +38,6 @@ export const SessionDiagnosticsView: React.FC<SessionDiagnosticsViewProps> = ({
   sessionId,
   sessionTitle,
   initialThreadId,
-  embedded = false,
-  onExpandFull,
 }) => {
   const [threadOverride, setThreadOverride] = useState<{
     sessionId: string | null;
@@ -295,7 +290,7 @@ export const SessionDiagnosticsView: React.FC<SessionDiagnosticsViewProps> = ({
 
   if (!sessionId) {
     return (
-      <div className={embedded ? "settings-empty-box" : "empty-state"}>
+      <div className="empty-state">
         <div style={{ fontWeight: 560, color: "var(--text)" }}>No session selected</div>
         <div style={{ fontSize: 12.2, color: "var(--text-3)" }}>
           Open any session (live or historical) to inspect request timings, cache hit trends, and
@@ -307,7 +302,7 @@ export const SessionDiagnosticsView: React.FC<SessionDiagnosticsViewProps> = ({
 
   if (loading && !trace) {
     return (
-      <div className="empty-state" style={{ minHeight: embedded ? 220 : undefined }}>
+      <div className="empty-state">
         <Loader2 size={20} color="var(--accent)" className="spin" />
         <div>Loading session trace…</div>
       </div>
@@ -340,18 +335,15 @@ export const SessionDiagnosticsView: React.FC<SessionDiagnosticsViewProps> = ({
   };
 
   const inner = (
-    <div className={embedded ? "settings-panel-stack" : "stats-container diag-container"}>
+    <div className="stats-container diag-container">
       {/* Header */}
-      <div
-        className="diag-head"
-        style={embedded ? { paddingRight: 34 } : undefined}
-      >
+      <div className="diag-head">
         <div className="diag-head-copy">
           <div className="diag-title-line">
             <Activity size={15} color="var(--accent)" />
             <h2 className="diag-title">
               Session Diagnostics
-              {!embedded && sessionTitle ? (
+              {sessionTitle ? (
                 <span className="diag-session-name"> — {sessionTitle}</span>
               ) : null}
             </h2>
@@ -379,18 +371,6 @@ export const SessionDiagnosticsView: React.FC<SessionDiagnosticsViewProps> = ({
                 </option>
               ))}
             </select>
-          )}
-          {embedded && onExpandFull && (
-            <button
-              type="button"
-              className="btn-secondary"
-              style={{ height: 27, fontSize: 11.6 }}
-              onClick={onExpandFull}
-              title="Open spacious full-canvas diagnostics view"
-            >
-              <Maximize2 size={12} />
-              <span>Full view</span>
-            </button>
           )}
           <button
             type="button"
@@ -434,7 +414,7 @@ export const SessionDiagnosticsView: React.FC<SessionDiagnosticsViewProps> = ({
       </div>
 
       {/* 3-Chart Health Strip */}
-      <div className={`diag-charts-grid ${embedded ? "compact" : ""}`}>
+      <div className="diag-charts-grid">
         {/* Chart 1: Where Time Went */}
         <div className="panel-card diag-chart-card">
           <div className="panel-card-title" style={{ marginBottom: 8 }}>
@@ -903,6 +883,5 @@ export const SessionDiagnosticsView: React.FC<SessionDiagnosticsViewProps> = ({
     </div>
   );
 
-  if (embedded) return inner;
   return <div className="stats-scroll">{inner}</div>;
 };

@@ -133,6 +133,7 @@ interface GitChangesDrawerProps {
   workspace: string;
   status: GitStatusDto | null;
   initialPath?: string | null;
+  initialPathToken?: number;
   onOpenSiblingTab?: (tab: WorkspaceDrawerTab, path: string) => void;
   onRefreshStatus: () => Promise<void> | void;
   onInsertMention?: (path: string) => void;
@@ -160,6 +161,7 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
   workspace,
   status,
   initialPath,
+  initialPathToken,
   onOpenSiblingTab,
   onRefreshStatus,
   onInsertMention,
@@ -300,7 +302,7 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
       hasAutoSelectedRef.current = true;
       setSelectedPath(initialPath);
     }
-  }, [initialPath, mode]);
+  }, [initialPath, initialPathToken, mode]);
 
   const fetchDir = useCallback(
     async (relPath: string, autoExpandSingleChild = false, depth = 0) => {
@@ -365,11 +367,11 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
 
   // Load workspace root directory whenever Files pane is active
   useEffect(() => {
-    if (mode !== "files" || !workspace) return;
+    if (mode !== "files" || !workspace || dirError) return;
     if (dirCache[""] === undefined && !loadingDirs.has("")) {
       void fetchDir("", false);
     }
-  }, [dirCache, fetchDir, loadingDirs, mode, workspace]);
+  }, [dirCache, dirError, fetchDir, loadingDirs, mode, workspace]);
 
   // Debounced repo-wide fuzzy filter for Files pane
   useEffect(() => {
@@ -542,7 +544,7 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
   // Default to the first dirty file initially or if the selected file disappeared,
   // while never snapping back if the user explicitly chose "All changes".
   useEffect(() => {
-    if (mode !== "changes") return;
+    if (mode !== "changes" || !status) return;
     if (selectedPath !== null && !files.some((f) => f.path === selectedPath)) {
       setSelectedPath(files[0]?.path ?? null);
     } else if (
@@ -555,7 +557,7 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
       hasAutoSelectedRef.current = true;
       setSelectedPath(files[0].path);
     }
-  }, [files, initialPath, mode, selectedPath]);
+  }, [files, initialPath, mode, selectedPath, status]);
 
   const loadDiff = useCallback(
     async (path: string | null) => {
@@ -584,7 +586,7 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
   useEffect(() => {
     if (mode !== "changes") return;
     void loadDiff(selectedPath);
-  }, [loadDiff, mode, selectedPath, status?.dirty]);
+  }, [loadDiff, mode, selectedPath, status]);
 
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -685,17 +687,29 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
               const slash = file.path.lastIndexOf("/");
               const name = slash >= 0 ? file.path.slice(slash + 1) : file.path;
               return (
-                <button
-                  key={file.path}
-                  type="button"
-                  className={`git-file-row compact ${selectedPath === file.path ? "selected" : ""}`}
-                  style={{ paddingLeft: 18 + (depth + 1) * 12 }}
-                  onClick={() => selectFileDiff(file.path)}
-                  title={file.path}
-                >
-                  <span className={`git-status-badge ${badge.cls} mono`}>{badge.code}</span>
-                  <span className="git-file-name mono">{name}</span>
-                </button>
+                <div key={file.path} className="git-row-wrap">
+                  <button
+                    type="button"
+                    className={`git-file-row compact ${selectedPath === file.path ? "selected" : ""}`}
+                    style={{ paddingLeft: 18 + (depth + 1) * 12 }}
+                    onClick={() => selectFileDiff(file.path)}
+                    title={file.path}
+                  >
+                    <span className={`git-status-badge ${badge.cls} mono`}>{badge.code}</span>
+                    <span className="git-file-name mono">{name}</span>
+                  </button>
+                  {onInsertMention && (
+                    <button
+                      type="button"
+                      className="git-row-mention"
+                      onClick={() => onInsertMention(file.path)}
+                      title={`Mention @${file.path} in chat`}
+                      aria-label={`Mention ${file.path} in chat`}
+                    >
+                      <AtSign size={11} />
+                    </button>
+                  )}
+                </div>
               );
             })}
           </div>
@@ -729,28 +743,41 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
 
         return (
           <div key={entry.path} className="git-tree-dir">
-            <button
-              type="button"
-              className={`git-dir-row ${entry.ignored ? "ignored" : ""}`}
-              style={{ paddingLeft: 6 + depth * 12 }}
-              onClick={() => toggleExplorerDir(entry.path, targetEntry.path)}
-              title={targetEntry.path}
-            >
-              {isLoading ? (
-                <Loader2 size={11} className="git-dir-caret spin" />
-              ) : isExpanded ? (
-                <ChevronDown size={11} className="git-dir-caret" />
-              ) : (
-                <ChevronRight size={11} className="git-dir-caret" />
+            <div className="git-row-wrap">
+              <button
+                type="button"
+                className={`git-dir-row ${entry.ignored ? "ignored" : ""}`}
+                style={{ paddingLeft: 6 + depth * 12 }}
+                onClick={() => toggleExplorerDir(entry.path, targetEntry.path)}
+                title={targetEntry.path}
+              >
+                {isLoading ? (
+                  <Loader2 size={11} className="git-dir-caret spin" />
+                ) : isExpanded ? (
+                  <ChevronDown size={11} className="git-dir-caret" />
+                ) : (
+                  <ChevronRight size={11} className="git-dir-caret" />
+                )}
+                {isExpanded ? (
+                  <FolderOpen size={13} className="git-dir-icon" />
+                ) : (
+                  <Folder size={13} className="git-dir-icon" />
+                )}
+                <span className="git-dir-label mono">{label}</span>
+                {hasDirty && <span className="fs-dirty-dot" title="Contains uncommitted changes" />}
+              </button>
+              {onInsertMention && (
+                <button
+                  type="button"
+                  className="git-row-mention"
+                  onClick={() => onInsertMention(`${targetEntry.path}/`)}
+                  title={`Mention @${targetEntry.path}/ in chat`}
+                  aria-label={`Mention ${targetEntry.path} in chat`}
+                >
+                  <AtSign size={11} />
+                </button>
               )}
-              {isExpanded ? (
-                <FolderOpen size={13} className="git-dir-icon" />
-              ) : (
-                <Folder size={13} className="git-dir-icon" />
-              )}
-              <span className="git-dir-label mono">{label}</span>
-              {hasDirty && <span className="fs-dirty-dot" title="Contains uncommitted changes" />}
-            </button>
+            </div>
             {isExpanded && children && (
               <div className="git-tree-children">
                 {children.length === 0 ? (
@@ -773,28 +800,40 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
       const badge = gitFile ? statusLetter(gitFile) : null;
       const isCode = Boolean(languageForPath(entry.path));
       return (
-        <button
-          key={entry.path}
-          type="button"
-          className={`git-file-row compact ${selectedFilePath === entry.path ? "selected" : ""} ${
-            entry.ignored ? "ignored" : ""
-          }`}
-          style={{ paddingLeft: 18 + depth * 12 }}
-          onClick={() => setSelectedFilePath(entry.path)}
-          title={entry.path}
-        >
-          {isCode ? (
-            <FileCode2 size={13} className="fs-file-icon" />
-          ) : (
-            <FileText size={13} className="fs-file-icon" />
+        <div key={entry.path} className="git-row-wrap">
+          <button
+            type="button"
+            className={`git-file-row compact ${selectedFilePath === entry.path ? "selected" : ""} ${
+              entry.ignored ? "ignored" : ""
+            }`}
+            style={{ paddingLeft: 18 + depth * 12 }}
+            onClick={() => setSelectedFilePath(entry.path)}
+            title={entry.path}
+          >
+            {isCode ? (
+              <FileCode2 size={13} className="fs-file-icon" />
+            ) : (
+              <FileText size={13} className="fs-file-icon" />
+            )}
+            <span className="git-file-name mono">{entry.name}</span>
+            {badge && (
+              <span className={`git-status-badge ${badge.cls} mono`} style={{ marginLeft: "auto" }}>
+                {badge.code}
+              </span>
+            )}
+          </button>
+          {onInsertMention && (
+            <button
+              type="button"
+              className="git-row-mention"
+              onClick={() => onInsertMention(entry.path)}
+              title={`Mention @${entry.path} in chat`}
+              aria-label={`Mention ${entry.path} in chat`}
+            >
+              <AtSign size={11} />
+            </button>
           )}
-          <span className="git-file-name mono">{entry.name}</span>
-          {badge && (
-            <span className={`git-status-badge ${badge.cls} mono`} style={{ marginLeft: "auto" }}>
-              {badge.code}
-            </span>
-          )}
-        </button>
+        </div>
       );
     });
   };
@@ -868,16 +907,28 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
                 {tree.rootFiles.map((file) => {
                   const badge = statusLetter(file);
                   return (
-                    <button
-                      key={file.path}
-                      type="button"
-                      className={`git-file-row compact ${selectedPath === file.path ? "selected" : ""}`}
-                      onClick={() => selectFileDiff(file.path)}
-                      title={file.path}
-                    >
-                      <span className={`git-status-badge ${badge.cls} mono`}>{badge.code}</span>
-                      <span className="git-file-name mono">{file.path}</span>
-                    </button>
+                    <div key={file.path} className="git-row-wrap">
+                      <button
+                        type="button"
+                        className={`git-file-row compact ${selectedPath === file.path ? "selected" : ""}`}
+                        onClick={() => selectFileDiff(file.path)}
+                        title={file.path}
+                      >
+                        <span className={`git-status-badge ${badge.cls} mono`}>{badge.code}</span>
+                        <span className="git-file-name mono">{file.path}</span>
+                      </button>
+                      {onInsertMention && (
+                        <button
+                          type="button"
+                          className="git-row-mention"
+                          onClick={() => onInsertMention(file.path)}
+                          title={`Mention @${file.path} in chat`}
+                          aria-label={`Mention ${file.path} in chat`}
+                        >
+                          <AtSign size={11} />
+                        </button>
+                      )}
+                    </div>
                   );
                 })}
               </>
@@ -888,19 +939,31 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
                 const name = slash >= 0 ? file.path.slice(slash + 1) : file.path;
                 const dir = slash >= 0 ? file.path.slice(0, slash) : "";
                 return (
-                  <button
-                    key={file.path}
-                    type="button"
-                    className={`git-file-row ${selectedPath === file.path ? "selected" : ""}`}
-                    onClick={() => selectFileDiff(file.path)}
-                    title={file.path}
-                  >
-                    <span className={`git-status-badge ${badge.cls} mono`}>{badge.code}</span>
-                    <div className="git-file-meta">
-                      <span className="git-file-name mono">{name}</span>
-                      {dir && <span className="git-file-dir mono">{dir}</span>}
-                    </div>
-                  </button>
+                  <div key={file.path} className="git-row-wrap">
+                    <button
+                      type="button"
+                      className={`git-file-row ${selectedPath === file.path ? "selected" : ""}`}
+                      onClick={() => selectFileDiff(file.path)}
+                      title={file.path}
+                    >
+                      <span className={`git-status-badge ${badge.cls} mono`}>{badge.code}</span>
+                      <div className="git-file-meta">
+                        <span className="git-file-name mono">{name}</span>
+                        {dir && <span className="git-file-dir mono">{dir}</span>}
+                      </div>
+                    </button>
+                    {onInsertMention && (
+                      <button
+                        type="button"
+                        className="git-row-mention"
+                        onClick={() => onInsertMention(file.path)}
+                        title={`Mention @${file.path} in chat`}
+                        aria-label={`Mention ${file.path} in chat`}
+                      >
+                        <AtSign size={11} />
+                      </button>
+                    )}
+                  </div>
                 );
               })
             )}
@@ -943,22 +1006,34 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
                   const gitFile = gitFileByPath.get(path);
                   const badge = gitFile ? statusLetter(gitFile) : null;
                   return (
-                    <button
-                      key={path}
-                      type="button"
-                      className={`git-file-row ${selectedFilePath === path ? "selected" : ""}`}
-                      onClick={() => setSelectedFilePath(path)}
-                      title={path}
-                    >
-                      <FileCode2 size={13} className="fs-file-icon" />
-                      <div className="git-file-meta">
-                        <span className="git-file-name mono">{name}</span>
-                        {dir && <span className="git-file-dir mono">{dir}</span>}
-                      </div>
-                      {badge && (
-                        <span className={`git-status-badge ${badge.cls} mono`}>{badge.code}</span>
+                    <div key={path} className="git-row-wrap">
+                      <button
+                        type="button"
+                        className={`git-file-row ${selectedFilePath === path ? "selected" : ""}`}
+                        onClick={() => setSelectedFilePath(path)}
+                        title={path}
+                      >
+                        <FileCode2 size={13} className="fs-file-icon" />
+                        <div className="git-file-meta">
+                          <span className="git-file-name mono">{name}</span>
+                          {dir && <span className="git-file-dir mono">{dir}</span>}
+                        </div>
+                        {badge && (
+                          <span className={`git-status-badge ${badge.cls} mono`}>{badge.code}</span>
+                        )}
+                      </button>
+                      {onInsertMention && (
+                        <button
+                          type="button"
+                          className="git-row-mention"
+                          onClick={() => onInsertMention(path)}
+                          title={`Mention @${path} in chat`}
+                          aria-label={`Mention ${path} in chat`}
+                        >
+                          <AtSign size={11} />
+                        </button>
                       )}
-                    </button>
+                    </div>
                   );
                 })
               )

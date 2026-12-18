@@ -163,11 +163,10 @@ pub async fn run_foreground(name: Option<String>, local_only: bool) -> Result<()
 
     println!("\nShutting down bob daemon…");
     ipc_task.abort();
+    let _ = ipc_task.await;
     reaper.abort();
     host.shutdown().await;
-    if let Ok(srv) = Arc::try_unwrap(server) {
-        srv.shutdown().await;
-    }
+    server.shutdown().await;
     Ok(())
 }
 
@@ -220,11 +219,10 @@ pub async fn start_embedded(
     let task = tokio::spawn(async move {
         wait_shutdown.notified().await;
         ipc_task.abort();
+        let _ = ipc_task.await;
         reaper.abort();
         host.shutdown().await;
-        if let Ok(srv) = Arc::try_unwrap(server) {
-            srv.shutdown().await;
-        }
+        server.shutdown().await;
     });
 
     Ok(EmbeddedDaemonHandle {
@@ -277,20 +275,32 @@ fn spawn_ipc_loop(
                             srv.cancel_pairing().await;
                             return;
                         }
-                        match tokio::time::timeout(ttl, rx).await {
-                            Ok(Ok(ev)) => {
-                                let _ = write_frame(
-                                    &mut stream,
-                                    &ControlResponse::PairComplete { device: ev.device },
-                                )
-                                .await;
+                        let mut eof_buf = [0u8; 1];
+                        tokio::select! {
+                            res = tokio::time::timeout(ttl, rx) => {
+                                match res {
+                                    Ok(Ok(ev)) => {
+                                        let _ = write_frame(
+                                            &mut stream,
+                                            &ControlResponse::PairComplete { device: ev.device },
+                                        )
+                                        .await;
+                                    }
+                                    _ => {
+                                        srv.cancel_pairing().await;
+                                        let _ =
+                                            write_frame(&mut stream, &ControlResponse::PairTimeout).await;
+                                    }
+                                }
                             }
-                            _ => {
+                            _ = tokio::io::AsyncReadExt::read(&mut stream, &mut eof_buf) => {
                                 srv.cancel_pairing().await;
-                                let _ =
-                                    write_frame(&mut stream, &ControlResponse::PairTimeout).await;
                             }
                         }
+                    }
+                    ControlRequest::CancelPair => {
+                        srv.cancel_pairing().await;
+                        let _ = write_frame(&mut stream, &ControlResponse::Ok).await;
                     }
                     ControlRequest::ReloadDevices => {
                         let resp = match srv.reload_devices() {
@@ -414,6 +424,14 @@ pub async fn start_pair_session(
     });
 
     Ok((ticket, rx))
+}
+
+pub async fn cancel_pair_session() -> Result<()> {
+    let paths = RemotePaths::default_dir()?;
+    if let Ok(mut stream) = ipc_platform::connect(&paths).await {
+        let _ = ipc::send_control(&mut stream, &ControlRequest::CancelPair).await;
+    }
+    Ok(())
 }
 
 pub async fn stop_daemon() -> Result<()> {

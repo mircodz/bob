@@ -375,9 +375,6 @@ impl Handle {
         self.tx.send(Input::Diagnosis(session, tx)).await?;
         rx.await?
     }
-    pub async fn thread_details(&self, session: SessionId) -> anyhow::Result<Vec<ThreadDetails>> {
-        self.reader.thread_details(session).await
-    }
     pub async fn controls(&self, thread: ThreadId) -> anyhow::Result<ControlSnapshot> {
         self.reader.controls(thread).await
     }
@@ -1292,6 +1289,7 @@ impl Actor {
                     for (id, name, state, input) in pending {
                         let id = OperationId(id);
                         self.deadlines.remove(&id);
+                        self.waiting.remove(&id);
                         let collected = if state == "waiting" {
                             let input: Value = serde_json::from_str(&input)?;
                             crate::kernel::delegation::result_on_stop(&tx, &id, &name, &input)?
@@ -1619,6 +1617,7 @@ impl Actor {
             }
             let approved: bool = self.store.db.query_row("SELECT EXISTS(SELECT 1 FROM decisions WHERE operation=?1 AND revision=?2 AND state='approved')", params![op.id, revision], |r| r.get(0))?;
             if decision != RuleDecision::Allow && !approved {
+                self.waiting.remove(&op.id);
                 let tx = self
                     .store
                     .db

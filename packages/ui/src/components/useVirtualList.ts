@@ -578,7 +578,7 @@ export function useVirtualList<T>({
     return cb;
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     refCallbacksRef.current.clear();
   }, [resetKey]);
 

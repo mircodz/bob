@@ -1578,7 +1578,10 @@ impl DaemonHost {
                 {
                     model = val
                         .get("model")
-                        .and_then(|v| v.as_str())
+                        .and_then(|v| {
+                            v.as_str()
+                                .or_else(|| v.get("id").and_then(|id| id.as_str()))
+                        })
                         .map(str::to_string);
                     workspace = val
                         .get("workspace")
@@ -1726,13 +1729,17 @@ fn external_active_ids_for(db: &Path, page: &SessionPage, owned: &HashSet<String
 }
 
 async fn run_git(root: &Path, args: &[&str]) -> Option<std::process::Output> {
-    tokio::process::Command::new("git")
-        .current_dir(root)
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.current_dir(root)
         .args(args)
         .stdin(std::process::Stdio::null())
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    tokio::time::timeout(Duration::from_secs(10), cmd.output())
         .await
         .ok()
+        .and_then(Result::ok)
 }
 
 async fn git_status_for(workspace: &str) -> GitStatusDto {

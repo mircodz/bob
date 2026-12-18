@@ -272,8 +272,9 @@ pub(crate) fn search_content(
                 r.get::<_, String>(5)?,
             ))
         })?;
+        let title_cap = (limit / 3).max(5).min(limit);
         for row in rows {
-            if matches.len() >= limit / 3 && matches.len() >= 5 {
+            if matches.len() >= title_cap {
                 break;
             }
             let (sid, tid, tname, workspace, updated_at, title) = row?;
@@ -387,6 +388,9 @@ pub(crate) fn search_content(
 
         if matches.len() >= limit {
             hit_row_cap = true;
+            if last_scanned_seq.is_none() {
+                last_scanned_seq = Some(seq.saturating_add(1));
+            }
             break;
         }
         last_scanned_seq = Some(seq);
@@ -498,11 +502,15 @@ pub(crate) fn search_content(
             .find(phrase)
             .or_else(|| terms.iter().filter_map(|t| lower.find(t)).min())
             .unwrap_or(0);
-        let match_at = text
-            .char_indices()
-            .zip(lower.char_indices())
-            .find(|(_, (lo, _))| *lo >= folded_at)
-            .map_or(0, |((orig, _), _)| orig);
+        let mut folded_pos = 0usize;
+        let mut match_at = 0usize;
+        for (orig, ch) in text.char_indices() {
+            if folded_pos >= folded_at {
+                match_at = orig;
+                break;
+            }
+            folded_pos += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+        }
         let start = boundary(text, match_at.saturating_sub(70));
         let end = boundary(text, (start + 220).min(text.len()));
         let core = text[start..end]

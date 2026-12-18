@@ -257,7 +257,7 @@ pub(crate) fn apply(
                 !busy,
                 "finish or stop the running turn, agents, jobs and queued input first"
             );
-            let last: Option<(i64, String, String, String)> = tx.query_row("SELECT e.seq,e.model,s.id,s.text FROM entries e JOIN submissions s ON s.id=e.submission WHERE e.thread=?1 AND e.kind='submission' AND e.model IS NOT NULL AND s.source='human' AND s.state IN ('in_use','settled') ORDER BY e.seq DESC LIMIT 1",[thread],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+            let last: Option<(i64, String, String, String)> = tx.query_row("SELECT e.seq,e.model,s.id,s.text FROM entries e JOIN submissions s ON s.id=e.submission WHERE e.thread=?1 AND e.kind='submission' AND e.model IS NOT NULL AND s.source IN ('human','steering') AND s.state IN ('in_use','settled') ORDER BY e.seq DESC LIMIT 1",[thread],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
             let Some((sequence, model, submission, text)) = last else {
                 bail!("no message to unwind");
             };

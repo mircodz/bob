@@ -163,7 +163,6 @@ impl Actor {
         bootstrap: Vec<Command>,
     ) -> anyhow::Result<Vec<Receipt>> {
         self.check_switch(Some(&session))?;
-        self.paused = true;
         ensure!(
             self.error.is_none(),
             "kernel is halted after storage/runtime failure"
@@ -183,6 +182,7 @@ impl Actor {
                 "bootstrap command must target the selected session"
             );
         }
+        self.paused = true;
         self.claim_target(&session)?;
         let mut receipts = Vec::with_capacity(bootstrap.len());
         for command in bootstrap {
@@ -193,6 +193,8 @@ impl Actor {
         self.selected_session = Some(session);
         self.cancel_titles(false)?;
         self.run_cursor = 0;
+        self.waiting.clear();
+        self.deadlines.clear();
         self.paused = false;
         Ok(receipts)
     }

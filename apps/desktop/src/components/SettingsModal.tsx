@@ -1,6 +1,5 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
-  Activity,
   Check,
   Copy,
   Database,
@@ -24,10 +23,9 @@ import type {
 import { McpModal } from "./McpModal";
 import { ProvidersPanel } from "./ProvidersPanel";
 import { RemoteModal } from "./RemoteModal";
-import { SessionDiagnosticsView } from "./SessionDiagnosticsView";
 import { VoiceModal } from "./VoiceModal";
 
-export type SettingsTab = "general" | "providers" | "mcp" | "voice" | "remote" | "diagnostics";
+export type SettingsTab = "general" | "providers" | "mcp" | "voice" | "remote";
 
 interface SettingsModalProps {
   initialTab?: SettingsTab;
@@ -36,9 +34,6 @@ interface SettingsModalProps {
   databasePath?: string | null;
   workspace?: string | null;
   sessionId?: string | null;
-  sessionTitle?: string | null;
-  threadId?: string | null;
-  onOpenFullDiagnostics?: () => void;
   voiceStatus: VoiceStatusDto | null;
   voiceInstallProgress: VoiceInstallProgressDto | null;
   voiceListening: boolean;
@@ -63,9 +58,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   databasePath,
   workspace,
   sessionId,
-  sessionTitle,
-  threadId,
-  onOpenFullDiagnostics,
   voiceStatus,
   voiceInstallProgress,
   voiceListening,
@@ -89,13 +81,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setTab(initialTab === "voice" && !voiceSupported ? "general" : initialTab);
   }, [initialTab, voiceSupported]);
 
+  const copyTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
   const handleCopyDb = () => {
     const raw = databasePath || "~/.bob/sessions.sqlite";
     navigator.clipboard
       ?.writeText(raw)
       .then(() => {
         setCopiedDb(true);
-        window.setTimeout(() => setCopiedDb(false), 1400);
+        if (copyTimerRef.current !== null) {
+          window.clearTimeout(copyTimerRef.current);
+        }
+        copyTimerRef.current = window.setTimeout(() => {
+          copyTimerRef.current = null;
+          setCopiedDb(false);
+        }, 1400);
       })
       .catch(() => {});
   };
@@ -130,7 +137,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       icon: <Smartphone size={14} />,
       dot: remoteRunning ? "live" : undefined,
     },
-    { id: "diagnostics", label: "Diagnostics", icon: <Activity size={14} /> },
   ];
 
   const shortcuts: Array<[string, string]> = [
@@ -300,23 +306,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             {tab === "remote" && (
               <RemoteModal
                 onStatusChange={onRemoteStatusChange}
-              />
-            )}
-
-            {tab === "diagnostics" && (
-              <SessionDiagnosticsView
-                sessionId={sessionId ?? null}
-                sessionTitle={sessionTitle}
-                initialThreadId={threadId}
-                embedded
-                onExpandFull={
-                  sessionId && onOpenFullDiagnostics
-                    ? () => {
-                        onClose();
-                        onOpenFullDiagnostics();
-                      }
-                    : undefined
-                }
               />
             )}
           </div>

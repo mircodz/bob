@@ -19,15 +19,33 @@ pub(crate) async fn create_with_options(
     let stored = crate::core::auth::AuthStore::load()
         .get("deepseek")
         .filter(|c| !c.token.is_empty())
-        .map(|c| c.token.clone());
-    let key = api_key(stored.or_else(|| std::env::var(API_KEY_VAR).ok()))?;
-    Ok(Arc::new(provider(model, key, timeouts)))
+        .map(|c| (c.token.clone(), c.base_url().map(str::to_string)));
+    let (key, base_url) = match stored {
+        Some((token, base_url)) => (api_key(Some(token))?, base_url),
+        None => (api_key(std::env::var(API_KEY_VAR).ok())?, None),
+    };
+    Ok(Arc::new(provider_with_base_url(
+        model,
+        key,
+        base_url.unwrap_or_else(|| BASE_URL.to_string()),
+        timeouts,
+    )))
 }
 
+#[cfg(test)]
 fn provider(model: Option<String>, key: String, timeouts: StreamTimeouts) -> OpenAiProvider {
+    provider_with_base_url(model, key, BASE_URL.to_string(), timeouts)
+}
+
+fn provider_with_base_url(
+    model: Option<String>,
+    key: String,
+    base_url: String,
+    timeouts: StreamTimeouts,
+) -> OpenAiProvider {
     OpenAiProvider::with_auth(
         model.unwrap_or_else(|| DEFAULT_MODEL.to_string()),
-        BASE_URL.to_string(),
+        base_url,
         Arc::new(StaticKey(key)),
     )
     .with_deepseek_dialect()

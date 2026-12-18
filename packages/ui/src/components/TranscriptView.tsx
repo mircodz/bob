@@ -13,6 +13,8 @@ import {
   ChevronRight,
   ChevronUp,
   FileDiff,
+  FileText,
+  Folder,
   Image as ImageIcon,
   Loader2,
   Maximize2,
@@ -739,6 +741,67 @@ const EntryAttachmentThumb: React.FC<{
 });
 EntryAttachmentThumb.displayName = "EntryAttachmentThumb";
 
+const FILE_MENTION_RE =
+  /(^|\s)@((?:[^\s@()[\]{}<>"'`]+\/[^\s@()[\]{}<>"'`]*|[^\s@()[\]{}<>"'`]+\.[a-zA-Z0-9]{1,10}))(?=$|\s|[.,!?;:)\]}](?:\s|$))/g;
+
+function mentionDisplayName(rawPath: string): { label: string; isDir: boolean } {
+  const isDir = rawPath.endsWith("/");
+  const clean = isDir ? rawPath.slice(0, -1) : rawPath;
+  const slash = Math.max(clean.lastIndexOf("/"), clean.lastIndexOf("\\"));
+  const base = slash >= 0 ? clean.slice(slash + 1) : clean;
+  return { label: isDir ? `${base}/` : base, isDir };
+}
+
+function renderHumanBodyWithMentions(body: string): React.ReactNode {
+  if (!body.includes("@")) return body;
+  // Leave fenced code blocks (such as <terminal-output> blocks) untouched.
+  const segments = body.split(/(```[\s\S]*?```)/g);
+  let foundAny = false;
+  const nodes: React.ReactNode[] = [];
+  segments.forEach((segment, segIdx) => {
+    if (!segment) return;
+    if (segment.startsWith("```") && segment.endsWith("```")) {
+      nodes.push(segment);
+      return;
+    }
+    let lastIdx = 0;
+    FILE_MENTION_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = FILE_MENTION_RE.exec(segment)) !== null) {
+      const lead = m[1] ?? "";
+      const rawPath = m[2];
+      // Strip any stray trailing sentence punctuation from the captured path
+      const trimmedPath = rawPath.replace(/[.,!?;:)\]}]+$/, "");
+      const trailingPunct = rawPath.slice(trimmedPath.length);
+      if (!trimmedPath) continue;
+      foundAny = true;
+      const tokenStart = m.index + lead.length;
+      if (tokenStart > lastIdx) {
+        nodes.push(segment.slice(lastIdx, tokenStart));
+      }
+      const { label, isDir } = mentionDisplayName(trimmedPath);
+      nodes.push(
+        <span
+          key={`mention-${segIdx}-${tokenStart}`}
+          className="mention-pill"
+          title={trimmedPath}
+        >
+          {isDir ? <Folder size={11} /> : <FileText size={11} />}
+          <span className="mention-pill-name">{label}</span>
+        </span>
+      );
+      if (trailingPunct) {
+        nodes.push(trailingPunct);
+      }
+      lastIdx = m.index + m[0].length;
+    }
+    if (lastIdx < segment.length) {
+      nodes.push(segment.slice(lastIdx));
+    }
+  });
+  return foundAny ? nodes : body;
+}
+
 const HumanEntryRow: React.FC<{
   entry: Entry;
   sessionId: string;
@@ -746,6 +809,7 @@ const HumanEntryRow: React.FC<{
   onInspectImage?: (title: string, imageUrl: string, meta?: string) => void;
 }> = React.memo(({ entry, sessionId, threadId, onInspectImage }) => {
   const body = useFullEntryText(entry, threadId);
+  const renderedBody = useMemo(() => renderHumanBodyWithMentions(body), [body]);
   const isGuidance = Boolean(entry.parent_guidance || entry.sender?.name);
   const senderLabel = entry.parent_guidance
     ? `Parent${entry.sender?.name ? ` · ${entry.sender.name}` : ""}`
@@ -778,7 +842,7 @@ const HumanEntryRow: React.FC<{
             ))}
           </div>
         )}
-        {body.trim().length > 0 && <div className="msg-human-body">{body}</div>}
+        {body.trim().length > 0 && <div className="msg-human-body">{renderedBody}</div>}
       </div>
     </div>
   );
@@ -1462,7 +1526,7 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
       alive = false;
       window.clearTimeout(timer);
     };
-  }, [earliestLoadedSeq, findFilter, findOpen, findQuery, hasMoreBefore, sessionId, threadId]);
+  }, [earliestLoadedSeq, findFilter, findOpen, findQuery, hasMoreBefore, sessionId, threadId, transport]);
 
   // Focus & select find input when Cmd/Ctrl+F is triggered.
   useEffect(() => {

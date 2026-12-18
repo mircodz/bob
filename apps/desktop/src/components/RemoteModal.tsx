@@ -106,13 +106,14 @@ export const RemoteModal: React.FC<RemoteModalProps> = ({ onStatusChange }) => {
     };
   }, [refresh]);
 
+  const countdownActive = Boolean(ticket) && remainingSecs > 0;
   useEffect(() => {
-    if (!ticket || remainingSecs <= 0) return;
+    if (!countdownActive) return;
     const id = window.setInterval(() => {
       setRemainingSecs((prev) => (prev > 1 ? prev - 1 : 0));
     }, 1000);
     return () => window.clearInterval(id);
-  }, [ticket, remainingSecs]);
+  }, [ticket, countdownActive]);
 
   const handleToggleHost = async () => {
     if (!status || busy) return;

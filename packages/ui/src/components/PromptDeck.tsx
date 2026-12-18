@@ -27,9 +27,7 @@ interface PromptDeckProps {
   mode: "live" | "read_only" | "connecting";
   decisions: Decision[];
   controls: ControlSnapshot | null;
-  fallbackTodos?: TodoItem[];
   jobs: JobSummary[];
-  hideTodos?: boolean;
   onRefresh: () => void;
   onError: (message: string) => void;
   onInspectJob?: (job: JobSummary) => void;

@@ -953,7 +953,7 @@ pub fn write_editable_config_file(path: &Path, content: &str) -> anyhow::Result<
         _ => {}
     }
     let target = update_path(path)?;
-    let _lock = FileLock::acquire(&sibling(&target, "lock"))?;
+    let _lock = FileLock::acquire(&sibling(&target, ".lock"))?;
     atomic_replace(&target, content.as_bytes(), false)?;
     Ok(())
 }

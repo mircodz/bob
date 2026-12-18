@@ -51,16 +51,30 @@ impl AnthropicProvider {
                 timeouts: StreamTimeouts::default(),
             });
         }
-        let api_key = crate::core::auth::anthropic::stored_api_key()
-            .or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
-            .unwrap_or_default();
+        let (api_key, stored_base_url) = match crate::core::auth::anthropic::stored_api_key() {
+            Some((key, base_url)) => (key, base_url),
+            None => (std::env::var("ANTHROPIC_API_KEY").unwrap_or_default(), None),
+        };
         if api_key.is_empty() {
             anyhow::bail!("no Anthropic auth — sign in with Claude or set an Anthropic API key");
         }
+        let base_url = match stored_base_url {
+            Some(url) => {
+                let trimmed = url.trim_end_matches('/');
+                if trimmed.ends_with("/messages") {
+                    trimmed.to_string()
+                } else if trimmed.ends_with("/v1") {
+                    format!("{trimmed}/messages")
+                } else {
+                    format!("{trimmed}/v1/messages")
+                }
+            }
+            None => API_URL.to_string(),
+        };
         Ok(AnthropicProvider {
             auth: AuthMode::ApiKey(api_key),
             model: model.unwrap_or_else(|| "claude-sonnet-4-5-20250929".to_string()),
-            base_url: API_URL.to_string(),
+            base_url,
             client: super::openai::http_client(),
             timeouts: StreamTimeouts::default(),
         })

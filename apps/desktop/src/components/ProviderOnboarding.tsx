@@ -176,7 +176,10 @@ export const ProviderOnboarding: React.FC<ProviderOnboardingProps> = ({
     };
   }, []);
 
+  const oauthReqIdRef = useRef(0);
+
   const startOAuth = useCallback(async (provider: OAuthProviderId) => {
+    const reqId = ++oauthReqIdRef.current;
     setSelectedProvider(provider);
     setMode("oauth");
     setStarting(true);
@@ -186,15 +189,23 @@ export const ProviderOnboarding: React.FC<ProviderOnboardingProps> = ({
     setConnectedProvider(null);
     try {
       const started = await api.providerStartLogin(provider);
+      if (!mountedRef.current || oauthReqIdRef.current !== reqId) {
+        void api.providerCancelLogin().catch(() => {});
+        return;
+      }
       setLogin(started);
     } catch (e) {
+      if (!mountedRef.current || oauthReqIdRef.current !== reqId) return;
       setError(String(e));
     } finally {
-      setStarting(false);
+      if (mountedRef.current && oauthReqIdRef.current === reqId) {
+        setStarting(false);
+      }
     }
   }, []);
 
   const handleBack = useCallback(async () => {
+    oauthReqIdRef.current += 1;
     setError(null);
     setLogin(null);
     setStarting(false);

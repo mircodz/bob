@@ -93,10 +93,14 @@ impl LspClient {
     }
 
     pub fn health(&self) -> Health {
+        let health = self.inner.health.lock().unwrap().clone();
         if self.inner.connection.is_closed() {
-            return Health::Failed("connection closed".into());
+            return match health {
+                Health::Failed(_) => health,
+                _ => Health::Failed("connection closed".into()),
+            };
         }
-        self.inner.health.lock().unwrap().clone()
+        health
     }
 
     /// Returns after initialization; indexing continues in the background.

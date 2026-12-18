@@ -1,8 +1,8 @@
 use crate::kernel::{
     ApprovalOptions, ArtifactId, AttachmentData, CommandId, ContextSnapshot, ControlSnapshot,
     Executor, JobId, JobSummary, MetadataSnapshot, ModelCatalogEntry, OperationId, QueueSnapshot,
-    QueuedInput, SessionId, SessionPage, SessionQuery, SessionSnapshot, TextPage, ThreadDetails,
-    ThreadId, ToolDescriptor, UsageSnapshot, View,
+    QueuedInput, SessionId, SessionPage, SessionQuery, SessionSnapshot, TextPage, ThreadId,
+    ToolDescriptor, UsageSnapshot, View,
 };
 use anyhow::{ensure, Context};
 use rusqlite::{params, Connection, OpenFlags};
@@ -89,10 +89,6 @@ enum Input {
     Usage(
         Option<SessionId>,
         oneshot::Sender<anyhow::Result<UsageSnapshot>>,
-    ),
-    ThreadDetails(
-        SessionId,
-        oneshot::Sender<anyhow::Result<Vec<ThreadDetails>>>,
     ),
     Controls(ThreadId, oneshot::Sender<anyhow::Result<ControlSnapshot>>),
     Context(ThreadId, oneshot::Sender<anyhow::Result<ContextSnapshot>>),
@@ -216,10 +212,6 @@ impl Reader {
                     Input::Usage(id, reply) => {
                         if reply.is_closed() { continue; }
                         let _ = reply.send(crate::kernel::sessions::usage(&store.db, id.as_ref()));
-                    }
-                    Input::ThreadDetails(id, reply) => {
-                        if reply.is_closed() { continue; }
-                        let _ = reply.send(crate::kernel::sessions::thread_details(&store.db, &id));
                     }
                     Input::Controls(thread, reply) => {
                         if reply.is_closed() { continue; }
@@ -471,15 +463,6 @@ impl Reader {
     pub(crate) async fn usage(&self, session: Option<SessionId>) -> anyhow::Result<UsageSnapshot> {
         let (tx, rx) = oneshot::channel();
         self.tx.send(Input::Usage(session, tx)).await?;
-        rx.await?
-    }
-
-    pub(crate) async fn thread_details(
-        &self,
-        session: SessionId,
-    ) -> anyhow::Result<Vec<ThreadDetails>> {
-        let (tx, rx) = oneshot::channel();
-        self.tx.send(Input::ThreadDetails(session, tx)).await?;
         rx.await?
     }
 

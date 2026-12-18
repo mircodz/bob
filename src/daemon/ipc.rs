@@ -16,6 +16,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 pub enum ControlRequest {
     Status,
     StartPair { timeout_secs: u64 },
+    CancelPair,
     ReloadDevices,
     Stop,
 }
@@ -157,7 +158,12 @@ pub mod platform {
         pub async fn accept(&self) -> Result<TcpStream> {
             loop {
                 let (mut stream, _) = self.listener.accept().await?;
-                if let Ok(Some(token)) = read_frame::<_, String>(&mut stream).await {
+                if let Ok(Ok(Some(token))) = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    read_frame::<_, String>(&mut stream),
+                )
+                .await
+                {
                     if token == self.secret {
                         return Ok(stream);
                     }

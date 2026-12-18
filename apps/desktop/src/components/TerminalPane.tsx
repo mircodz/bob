@@ -1,15 +1,31 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { RotateCcw } from "lucide-react";
+import { AtSign, Eraser, RotateCcw, Terminal as TerminalIcon } from "lucide-react";
 import { Terminal as XTerm, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { api } from "../api/tauri";
 
+export interface TerminalSnapshot {
+  tabId: string;
+  title: string;
+  text: string;
+  lineCount: number;
+  isSelection: boolean;
+}
+
+export interface TerminalPaneHandle {
+  readSnapshot: (maxLines?: number) => TerminalSnapshot | null;
+}
+
 interface TerminalPaneProps {
+  tabId: string;
+  title: string;
   workspace: string;
   theme: "dark" | "light";
   visible: boolean;
   onTitleChange?: (shellName: string) => void;
+  onRegisterHandle?: (tabId: string, handle: TerminalPaneHandle | null) => void;
+  onAttachToChat?: (snapshot: TerminalSnapshot) => void;
 }
 
 const DARK_THEME: ITheme = {
@@ -73,11 +89,60 @@ function decodeBase64ToBytes(b64: string): Uint8Array {
   return bytes;
 }
 
+function extractTerminalText(
+  term: XTerm,
+  maxLines = 150,
+  maxChars = 16_000
+): { text: string; lineCount: number; isSelection: boolean } | null {
+  const selection = term.getSelection();
+  if (selection && selection.trim().length > 0) {
+    const trimmed =
+      selection.length > maxChars
+        ? selection.slice(selection.length - maxChars)
+        : selection;
+    const clean = trimmed.trimEnd();
+    const lineCount = clean.split(/\r?\n/).length;
+    return { text: clean, lineCount, isSelection: true };
+  }
+
+  const buffer = term.buffer.active;
+  const logicalLines: string[] = [];
+  for (let i = 0; i < buffer.length; i++) {
+    const line = buffer.getLine(i);
+    if (!line) continue;
+    const piece = line.translateToString(true);
+    if (line.isWrapped && logicalLines.length > 0) {
+      logicalLines[logicalLines.length - 1] += piece;
+    } else {
+      logicalLines.push(piece);
+    }
+  }
+  while (logicalLines.length > 0 && logicalLines[logicalLines.length - 1].trim() === "") {
+    logicalLines.pop();
+  }
+  if (logicalLines.length === 0) return null;
+
+  const sliced = logicalLines.slice(-maxLines);
+  let text = sliced.join("\n");
+  if (text.length > maxChars) {
+    text = text.slice(text.length - maxChars);
+  }
+  return {
+    text,
+    lineCount: text.split("\n").length,
+    isSelection: false,
+  };
+}
+
 export const TerminalPane: React.FC<TerminalPaneProps> = ({
+  tabId,
+  title,
   workspace,
   theme,
   visible,
   onTitleChange,
+  onRegisterHandle,
+  onAttachToChat,
 }) => {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<XTerm | null>(null);
@@ -86,12 +151,50 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   const lastSizeRef = useRef<{ cols: number; rows: number } | null>(null);
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
+  const titleRef = useRef(title);
+  titleRef.current = title;
   const onTitleRef = useRef(onTitleChange);
   onTitleRef.current = onTitleChange;
 
   const [exited, setExited] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [hasSelection, setHasSelection] = useState(false);
+  const [attachFeedback, setAttachFeedback] = useState<string | null>(null);
   const [spawnNonce, setSpawnNonce] = useState(0);
+  const feedbackTimerRef = useRef<number | null>(null);
+
+  const readSnapshot = useCallback(
+    (maxLines = 150): TerminalSnapshot | null => {
+      const term = termRef.current;
+      if (!term) return null;
+      const captured = extractTerminalText(term, maxLines);
+      if (!captured) return null;
+      return {
+        tabId,
+        title: titleRef.current || "terminal",
+        text: captured.text,
+        lineCount: captured.lineCount,
+        isSelection: captured.isSelection,
+      };
+    },
+    [tabId]
+  );
+
+  useEffect(() => {
+    if (!onRegisterHandle) return;
+    onRegisterHandle(tabId, { readSnapshot });
+    return () => {
+      onRegisterHandle(tabId, null);
+    };
+  }, [onRegisterHandle, readSnapshot, tabId]);
+
+  useEffect(() => {
+    return () => {
+      if (feedbackTimerRef.current !== null) {
+        window.clearTimeout(feedbackTimerRef.current);
+      }
+    };
+  }, []);
 
   const syncSize = useCallback(() => {
     const term = termRef.current;
@@ -218,6 +321,11 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         void api.ptyWrite(id, data).catch(() => {});
       }
     });
+    const selSub = term.onSelectionChange(() => {
+      if (!disposed) {
+        setHasSelection(term.hasSelection());
+      }
+    });
 
     let unlistenOut: (() => void) | null = null;
     let unlistenExit: (() => void) | null = null;
@@ -230,24 +338,28 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
             ? crypto.randomUUID()
             : `pty-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 
-        const [uOut, uExit] = await Promise.all([
-          api.onPtyOutput((ev) => {
-            if (ev.id !== ptyId || disposed) return;
-            term.write(decodeBase64ToBytes(ev.data_base64));
-          }),
-          api.onPtyExit((ev) => {
-            if (ev.id !== ptyId || disposed) return;
-            hasExited = true;
-            setExited(true);
-            ptyIdRef.current = null;
-          }),
-        ]);
+        const uOut = await api.onPtyOutput((ev) => {
+          if (ev.id !== ptyId || disposed) return;
+          term.write(decodeBase64ToBytes(ev.data_base64));
+        });
         if (disposed) {
           uOut();
-          uExit();
           return;
         }
         unlistenOut = uOut;
+
+        const uExit = await api.onPtyExit((ev) => {
+          if (ev.id !== ptyId || disposed) return;
+          hasExited = true;
+          setExited(true);
+          ptyIdRef.current = null;
+        });
+        if (disposed) {
+          uExit();
+          unlistenOut();
+          unlistenOut = null;
+          return;
+        }
         unlistenExit = uExit;
 
         const cols = Math.max(20, term.cols || 80);
@@ -282,15 +394,23 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
     void start();
 
+    let resizeRafId: number | null = null;
     const observer = new ResizeObserver(() => {
-      window.requestAnimationFrame(syncSize);
+      if (resizeRafId !== null) window.cancelAnimationFrame(resizeRafId);
+      resizeRafId = window.requestAnimationFrame(() => {
+        resizeRafId = null;
+        syncSize();
+      });
     });
     observer.observe(host);
 
     return () => {
       disposed = true;
+      if (resizeRafId !== null) window.cancelAnimationFrame(resizeRafId);
       observer.disconnect();
       dataSub.dispose();
+      selSub.dispose();
+      setHasSelection(false);
       unlistenOut?.();
       unlistenExit?.();
       const id = ptyIdRef.current ?? pendingSpawnId;
@@ -323,41 +443,105 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     return () => window.cancelAnimationFrame(raf);
   }, [visible, syncSize]);
 
+  const handleAttachClick = () => {
+    if (!onAttachToChat) return;
+    const snap = readSnapshot();
+    if (!snap) {
+      setAttachFeedback("No output yet");
+    } else {
+      onAttachToChat(snap);
+      setAttachFeedback(
+        snap.isSelection ? `Added selection (${snap.lineCount}L)` : `Added ${snap.lineCount}L`
+      );
+    }
+    if (feedbackTimerRef.current !== null) {
+      window.clearTimeout(feedbackTimerRef.current);
+    }
+    feedbackTimerRef.current = window.setTimeout(() => {
+      setAttachFeedback(null);
+      feedbackTimerRef.current = null;
+    }, 1500);
+  };
+
+  const wsLeaf = workspace.split(/[\\/]/).filter(Boolean).pop() || workspace;
+
   return (
-    <div className="wb-terminal-wrap">
-      {error && (
-        <div className="wb-terminal-banner error">
-          <span>{error}</span>
+    <div className="wb-terminal-container">
+      <div className="wb-terminal-toolbar">
+        <div className="wb-terminal-toolbar-left">
+          <TerminalIcon size={11} color="var(--text-3)" />
+          <span className="mono wb-terminal-cwd" title={workspace}>
+            {wsLeaf}
+          </span>
+        </div>
+        <div className="wb-terminal-toolbar-actions">
+          {attachFeedback && (
+            <span className="wb-terminal-feedback mono">{attachFeedback}</span>
+          )}
+          {onAttachToChat && (
+            <button
+              type="button"
+              className={`btn-ghost wb-terminal-action-btn ${hasSelection ? "accent" : ""}`}
+              onClick={handleAttachClick}
+              title={
+                hasSelection
+                  ? "Attach selected terminal text to chat (or type @terminal)"
+                  : "Attach recent terminal output to chat (or type @terminal)"
+              }
+            >
+              <AtSign size={11} />
+              <span>{hasSelection ? "Send selection" : "Send to chat"}</span>
+            </button>
+          )}
           <button
             type="button"
-            className="btn-ghost"
-            style={{ height: 24, padding: "0 8px", fontSize: 11.5 }}
-            onClick={() => setSpawnNonce((n) => n + 1)}
+            className="btn-ghost wb-terminal-icon-btn"
+            onClick={() => {
+              termRef.current?.clear();
+              termRef.current?.focus();
+            }}
+            title="Clear terminal buffer"
           >
-            <RotateCcw size={11} />
-            Retry
+            <Eraser size={11} />
           </button>
         </div>
-      )}
-      <div
-        ref={hostRef}
-        className="wb-terminal-host"
-        onClick={() => termRef.current?.focus()}
-      />
-      {exited && (
-        <div className="wb-terminal-banner">
-          <span>Shell exited</span>
-          <button
-            type="button"
-            className="btn-ghost"
-            style={{ height: 24, padding: "0 8px", fontSize: 11.5 }}
-            onClick={() => setSpawnNonce((n) => n + 1)}
-          >
-            <RotateCcw size={11} />
-            Restart
-          </button>
-        </div>
-      )}
+      </div>
+
+      <div className="wb-terminal-wrap">
+        {error && (
+          <div className="wb-terminal-banner error">
+            <span>{error}</span>
+            <button
+              type="button"
+              className="btn-ghost"
+              style={{ height: 24, padding: "0 8px", fontSize: 11.5 }}
+              onClick={() => setSpawnNonce((n) => n + 1)}
+            >
+              <RotateCcw size={11} />
+              Retry
+            </button>
+          </div>
+        )}
+        <div
+          ref={hostRef}
+          className="wb-terminal-host"
+          onClick={() => termRef.current?.focus()}
+        />
+        {exited && (
+          <div className="wb-terminal-banner">
+            <span>Shell exited</span>
+            <button
+              type="button"
+              className="btn-ghost"
+              style={{ height: 24, padding: "0 8px", fontSize: 11.5 }}
+              onClick={() => setSpawnNonce((n) => n + 1)}
+            >
+              <RotateCcw size={11} />
+              Restart
+            </button>
+          </div>
+        )}
+      </div>
     </div>
   );
 };

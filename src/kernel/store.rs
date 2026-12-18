@@ -58,7 +58,7 @@ pub(crate) const PAGE_SQL: &str = "SELECT e.seq,e.kind,e.text,e.result,e.operati
         AND recipient.parent_run IS NOT NULL AND sender.session=recipient.session
         AND ((c.kind='message' AND (parent.thread=s.sender OR sender.parent_run IS NULL))
             OR (c.id IS NULL AND parent.thread=s.sender)),0),
-    CASE WHEN s.source='human' AND s.thread=e.thread THEN s.id END,s.state,s.rowid,visible.total_bytes
+    CASE WHEN s.source IN ('human','steering') AND s.thread=e.thread THEN s.id END,s.state,s.rowid,visible.total_bytes
     FROM entries e LEFT JOIN assistant_visible_text visible ON visible.source=COALESCE(e.model,e.result) AND e.kind='assistant' AND visible.version=1
     LEFT JOIN operations o ON o.id=e.operation
     LEFT JOIN submissions s ON s.id=e.submission
@@ -1296,7 +1296,7 @@ impl Store {
 
     pub fn thread_turns(&self, thread: &ThreadId) -> anyhow::Result<Vec<ThreadTurn>> {
         let mut stmt = self.db.prepare(
-            "SELECT e.seq, substr(e.text, 1, 320), CASE WHEN s.source='human' AND s.thread=e.thread THEN s.id END, s.state \
+            "SELECT e.seq, substr(e.text, 1, 320), CASE WHEN s.source IN ('human','steering') AND s.thread=e.thread THEN s.id END, s.state \
              FROM entries e \
              JOIN threads t ON t.id = e.thread \
              LEFT JOIN submissions s ON s.id = e.submission \

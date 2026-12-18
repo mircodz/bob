@@ -230,7 +230,6 @@ pub(super) struct StatsView {
     pub tab: Tab,
     pub range: Range,
     cache: [Option<Stats>; 4],
-    pub loading: Option<Range>,
     pub error: Option<String>,
     overview_scroll: usize,
     overview_max_scroll: usize,
@@ -254,7 +253,6 @@ impl StatsView {
     pub fn new(range: Range) -> Self {
         Self {
             range,
-            loading: Some(range),
             revision: 1,
             ..Self::default()
         }
@@ -265,12 +263,11 @@ impl StatsView {
     }
 
     pub fn accept(&mut self, range: Range, result: std::result::Result<Stats, String>) {
-        if self.loading == Some(range) {
-            self.loading = None;
-        }
         match result {
             Ok(stats) => {
-                self.error = None;
+                if range == self.range {
+                    self.error = None;
+                }
                 self.cache[range.index()] = Some(stats);
             }
             Err(error) => {
@@ -302,7 +299,6 @@ impl StatsView {
         self.error = None;
         self.revision += 1;
         if self.cache[self.range.index()].is_none() {
-            self.loading = Some(self.range);
             Some(self.range)
         } else {
             None

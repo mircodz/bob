@@ -363,9 +363,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ workspace }) => {
     return (
       <div
         key={item.id}
-        className={`memory-card ${!item.enabled ? "paused" : ""} ${
-          item.pinned ? "pinned" : ""
-        }`}
+        className={`memory-card ${!item.enabled ? "paused" : ""}`}
       >
         <div className="memory-card-top">
           <div className="memory-card-meta">

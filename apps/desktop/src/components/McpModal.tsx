@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
   Check,
@@ -105,6 +105,13 @@ export const McpModal: React.FC<McpModalProps> = ({
   const [configDto, setConfigDto] = useState<ConfigFileDto | null>(null);
   const [configDraft, setConfigDraft] = useState("");
   const [configLoading, setConfigLoading] = useState(false);
+  const configReqIdRef = useRef(0);
+
+  useEffect(() => {
+    if (mode.kind !== "config") {
+      configReqIdRef.current += 1;
+    }
+  }, [mode.kind]);
 
   const refresh = useCallback(async () => {
     try {
@@ -192,6 +199,7 @@ export const McpModal: React.FC<McpModalProps> = ({
     reloadServer: string | null,
     returnTo?: { kind: "form"; editing: McpServerViewDto | null }
   ) => {
+    const reqId = ++configReqIdRef.current;
     setError(null);
     setNotice(null);
     setMode({ kind: "config", path, title, reloadServer, returnTo });
@@ -200,12 +208,16 @@ export const McpModal: React.FC<McpModalProps> = ({
     setConfigDraft("");
     try {
       const dto = await api.readConfigFile(path, workspace);
+      if (configReqIdRef.current !== reqId) return;
       setConfigDto(dto);
       setConfigDraft(dto.content);
     } catch (err) {
+      if (configReqIdRef.current !== reqId) return;
       setError(String(err));
     } finally {
-      setConfigLoading(false);
+      if (configReqIdRef.current === reqId) {
+        setConfigLoading(false);
+      }
     }
   };
 

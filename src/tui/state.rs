@@ -2352,7 +2352,6 @@ impl App {
         self.stats_epoch += 1;
         let mut view = stats::StatsView::new(range);
         if self.database.is_none() {
-            view.loading = None;
             view.error = Some("Statistics database path is unavailable.".into());
         }
         self.stats = Some(view);

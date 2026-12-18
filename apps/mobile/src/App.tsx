@@ -41,6 +41,7 @@ export const App: React.FC = () => {
     Record<string, SessionStatusEventDto>
   >({});
   const autoConnectTried = useRef(false);
+  const connectReqIdRef = useRef(0);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -61,12 +62,15 @@ export const App: React.FC = () => {
 
   const connectToMachine = useCallback(
     async (endpointId: string) => {
+      const reqId = ++connectReqIdRef.current;
       const status = await remoteApi.connectMachine(endpointId);
+      if (connectReqIdRef.current !== reqId) return;
       setConnection(status);
       try {
         localStorage.setItem(LAST_MACHINE_KEY, endpointId);
       } catch {}
       await refreshMachines();
+      if (connectReqIdRef.current !== reqId) return;
       setRoute((prev) => (prev.kind === "machines" ? { kind: "sessions" } : prev));
     },
     [refreshMachines]

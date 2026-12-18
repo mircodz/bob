@@ -164,7 +164,7 @@ pub(crate) fn queue_snapshot_in_tx(
     let mut ids: std::collections::HashSet<_> = tracked.iter().collect();
     ids.extend(pending.iter().map(|input| &input.id));
     let mut stmt = snapshot.prepare(
-        "SELECT state,rowid FROM submissions WHERE id=?1 AND thread=?2 AND source='human'",
+        "SELECT state,rowid FROM submissions WHERE id=?1 AND thread=?2 AND source IN ('human','steering')",
     )?;
     let mut submissions = Vec::with_capacity(ids.len());
     for id in ids {
