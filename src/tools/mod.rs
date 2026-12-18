@@ -355,7 +355,7 @@ impl ToolService {
         match tool.invocation.name.as_str() {
             "bash" => native_worker::display_output(&outcome.text).map(Some),
             "grep" | "glob" | "list_dir" => {
-                presentation::repository_display(&outcome.text).map(Some)
+                Ok(presentation::repository_display_legacy(&outcome.text))
             }
             "read_file" => Ok(outcome
                 .text
@@ -702,7 +702,7 @@ impl ToolService {
                 .await
                 .context("repository worker failed")??;
                 return Ok(ToolOutcome {
-                    text: serde_json::to_string(&report)?,
+                    text: presentation::repository_text(&report),
                     is_error: report.cancelled
                         || (report.visited == 0 && !report.errors.is_empty()),
                     interrupted: false,

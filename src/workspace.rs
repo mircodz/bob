@@ -283,7 +283,11 @@ pub(crate) fn require_evidence<'a>(
         ))
         .context("read_file must return file content in this thread before editing")?;
     ensure!(
-        &evidence.snapshot == snapshot && digest(evidence.text.as_bytes()) == snapshot.sha256,
+        evidence.snapshot.identity == snapshot.identity
+            && evidence.snapshot.ancestors == snapshot.ancestors
+            && evidence.snapshot.len == snapshot.len
+            && evidence.snapshot.sha256 == snapshot.sha256
+            && digest(evidence.text.as_bytes()) == snapshot.sha256,
         "file changed since this thread read it; read it again"
     );
     if invocation.name == "write_file" {

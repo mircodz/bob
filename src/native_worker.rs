@@ -1217,7 +1217,7 @@ fn shell_text(
     };
     #[cfg(not(unix))]
     let (signal, core_dumped): (Option<i32>, bool) = (None, false);
-    json!({"outcome":reason, "exit_code":status.code(), "signal":signal, "core_dumped":core_dumped, "stdout":stream(stdout), "stderr":stream(stderr), "containment_limitation":CONTAINMENT}).to_string()
+    json!({"outcome":reason, "exit_code":status.code(), "signal":signal, "core_dumped":core_dumped, "stdout":stream(stdout), "stderr":stream(stderr)}).to_string()
 }
 
 #[derive(Deserialize)]

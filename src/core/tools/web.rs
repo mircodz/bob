@@ -19,9 +19,7 @@ impl WebRequest {
         let number = |name: &str, default: usize, maximum: usize| -> anyhow::Result<usize> {
             let value = match fields.get(name) {
                 None => default,
-                Some(value) => value
-                    .as_u64()
-                    .and_then(|n| usize::try_from(n).ok())
+                Some(value) => crate::types::schema::json_usize(value)
                     .ok_or_else(|| anyhow::anyhow!("{name} must be a positive integer"))?,
             };
             anyhow::ensure!(

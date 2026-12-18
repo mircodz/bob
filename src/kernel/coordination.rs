@@ -282,7 +282,7 @@ fn approval(decision: RuleDecision) -> bool {
 pub(crate) fn list(db: &Connection, source: &ThreadId, input: &Value) -> anyhow::Result<Value> {
     let caller = Caller::load(db, source)?;
     let limit = match input.get("limit") {
-        Some(value) => value.as_u64().context("limit must be an integer")?,
+        Some(value) => crate::types::schema::json_u64(value).context("limit must be an integer")?,
         None => MAX_PAGE,
     };
     ensure!((1..=MAX_PAGE).contains(&limit), "limit must be in 1..100");
@@ -633,7 +633,7 @@ pub(crate) fn read(
         if agent.parent.as_ref() == Some(source) {
             tx.execute("UPDATE agents SET reported=1 WHERE thread=?1", [&target])?;
         }
-        let offset = input["offset"].as_u64().unwrap_or(0) as usize;
+        let offset = crate::types::schema::json_usize(&input["offset"]).unwrap_or(0);
         return crate::kernel::lifecycle::report_page(tx, &target, offset);
     }
     let interrupted = agent.held && !agent.stopping;

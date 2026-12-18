@@ -64,6 +64,7 @@ fn system_prompt_for(
     profile: &Profile,
     workspace: &str,
     role: &str,
+    has_lsp: bool,
 ) -> anyhow::Result<String> {
     if let Some(staged) = db
         .query_row(
@@ -104,6 +105,10 @@ fn system_prompt_for(
         system.push_str("\n\n");
         system.push_str(crate::kernel::child_prompts::root_guidance());
     }
+    if has_lsp {
+        system.push_str("\n\n");
+        system.push_str(crate::core::agent::prompt::LSP_GUIDANCE);
+    }
     system.push_str(&format!(
         "\n\n# Session identity\nCurrent thread: {thread}\nParent thread: {parent}\nRoot thread: {root}"
     ));
@@ -136,12 +141,13 @@ pub(crate) fn model_spec_from(
         .unwrap_or_default();
     let budget = request_budget(&model, &caps);
     let role = crate::kernel::delegation::role(db, thread)?;
-    let allowed_tools =
+    let allowed_tools: Vec<ToolSpec> =
         allowed_tool_refs(db, executor, tools, thread, &profile, &workspace, &role)?
             .into_iter()
             .cloned()
             .collect();
-    let system = system_prompt_for(db, thread, &profile, &workspace, &role)?;
+    let has_lsp = allowed_tools.iter().any(|tool| tool.name == "lsp");
+    let system = system_prompt_for(db, thread, &profile, &workspace, &role, has_lsp)?;
     Ok(RequestSpec {
         model,
         workspace,
@@ -187,7 +193,8 @@ pub(crate) fn context_snapshot_from(
     let role = crate::kernel::delegation::role(db, thread)?;
     let allowed_tools =
         allowed_tool_refs(db, executor, tools, thread, &profile, &workspace, &role)?;
-    let system = system_prompt_for(db, thread, &profile, &workspace, &role)?;
+    let has_lsp = allowed_tools.iter().any(|tool| tool.name == "lsp");
+    let system = system_prompt_for(db, thread, &profile, &workspace, &role, has_lsp)?;
     let mut snapshot = crate::kernel::context::snapshot(db, thread, model, caps)?;
     snapshot.budget.output_reserve = max_tokens;
     snapshot.budget.input_limit = crate::kernel::context::input_limit(model, caps, max_tokens);
@@ -197,7 +204,7 @@ pub(crate) fn context_snapshot_from(
 }
 
 impl Actor {
-    fn model_spec(&self, thread: &ThreadId) -> anyhow::Result<RequestSpec> {
+    pub(super) fn model_spec(&self, thread: &ThreadId) -> anyhow::Result<RequestSpec> {
         model_spec_from(
             &self.store.db,
             self.executor.as_ref(),

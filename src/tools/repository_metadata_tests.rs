@@ -95,11 +95,13 @@ async fn prepared_external_gitdir_and_commondir_apply_exact_excludes() {
                 .unwrap();
             let outcome = run(&tools, prepared).await;
             assert!(!outcome.is_error, "{}", outcome.text);
-            let report: Value = serde_json::from_str(&outcome.text).unwrap();
-            assert_eq!(report["entries"].as_array().unwrap().len(), 1);
-            assert_eq!(report["entries"][0]["path"], "visible.txt");
-            assert_eq!(report["truncated"], false);
-            assert!(report.get("preparation_required").is_none());
+            let expected = if name == "grep" {
+                "visible.txt:1:hit visible"
+            } else {
+                "visible.txt"
+            };
+            assert_eq!(outcome.text, expected);
+            assert!(!outcome.text.contains("preparation_required"));
             assert_no_private_text(&outcome.text);
             assert_no_private_text(&serde_json::to_string(&outcome.presentation).unwrap());
         }
@@ -479,9 +481,7 @@ async fn metadata_approval_never_widens_external_search_effect_root() {
     assert_eq!(bound(&prepared).workspace_root, workspace.0);
     let outcome = run(&tools, prepared).await;
     assert!(!outcome.is_error, "{}", outcome.text);
-    let report: Value = serde_json::from_str(&outcome.text).unwrap();
-    assert_eq!(report["entries"].as_array().unwrap().len(), 1);
-    assert_eq!(report["entries"][0]["path"], "visible.txt");
+    assert_eq!(outcome.text, "visible.txt:1:hit visible");
     assert_no_private_text(&outcome.text);
 }
 
@@ -509,9 +509,7 @@ async fn internal_metadata_and_list_need_no_fresh_metadata_approval() {
         assert!(!caps.external_access && !caps.requires_approval);
         let outcome = run(&tools, prepared).await;
         assert!(!outcome.is_error, "{}", outcome.text);
-        let report: Value = serde_json::from_str(&outcome.text).unwrap();
-        assert_eq!(report["entries"].as_array().unwrap().len(), 1);
-        assert_eq!(report["entries"][0]["path"], "visible.txt");
+        assert_eq!(outcome.text, "visible.txt:1:hit");
     }
     let fixture = Worktree::new(true);
     let list = tools
@@ -531,8 +529,11 @@ async fn internal_metadata_and_list_need_no_fresh_metadata_approval() {
     );
     let outcome = run(&tools, list).await;
     assert!(!outcome.is_error, "{}", outcome.text);
-    let report: Value = serde_json::from_str(&outcome.text).unwrap();
-    assert_eq!(report["bytes_read"], 0);
+    assert!(
+        outcome.text.lines().any(|line| line == "visible.txt"),
+        "{}",
+        outcome.text
+    );
 }
 
 #[test]

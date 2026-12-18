@@ -1,5 +1,32 @@
 use serde_json::Value;
 
+/// Maximum exact integer representable in IEEE-754 f64 (2^53).
+const MAX_EXACT_F64_INT: f64 = 9_007_199_254_740_992.0;
+
+/// Extracts a nonnegative integer from JSON, accepting whole-number floats such
+/// as `1.0` to match JSON Schema's `"type": "integer"` semantics.
+pub fn json_u64(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| {
+        let number = value.as_f64()?;
+        ((0.0..=MAX_EXACT_F64_INT).contains(&number) && number.fract() == 0.0)
+            .then_some(number as u64)
+    })
+}
+
+/// Extracts a signed integer from JSON, accepting whole-number floats such as `1.0`.
+pub fn json_i64(value: &Value) -> Option<i64> {
+    value.as_i64().or_else(|| {
+        let number = value.as_f64()?;
+        ((-MAX_EXACT_F64_INT..=MAX_EXACT_F64_INT).contains(&number) && number.fract() == 0.0)
+            .then_some(number as i64)
+    })
+}
+
+/// Extracts a nonnegative `usize` from JSON, accepting whole-number floats such as `1.0`.
+pub fn json_usize(value: &Value) -> Option<usize> {
+    json_u64(value).and_then(|number| usize::try_from(number).ok())
+}
+
 pub struct CompiledSchema {
     validator: jsonschema::Validator,
 }
@@ -280,5 +307,23 @@ mod tests {
             .validate(&json!({"rows":[{"count":"wrong"}]}))
             .unwrap_err();
         assert!(error.starts_with("/rows/0/count:"), "{error}");
+    }
+
+    #[test]
+    fn json_integer_helpers_accept_whole_floats_and_reject_fractions_and_overflow() {
+        assert_eq!(json_u64(&json!(0)), Some(0));
+        assert_eq!(json_u64(&json!(42.0)), Some(42));
+        assert_eq!(json_u64(&json!(42.5)), None);
+        assert_eq!(json_u64(&json!(-1.0)), None);
+        assert_eq!(json_u64(&json!("42")), None);
+        assert_eq!(json_u64(&json!(1e20)), None);
+
+        assert_eq!(json_i64(&json!(-7)), Some(-7));
+        assert_eq!(json_i64(&json!(-7.0)), Some(-7));
+        assert_eq!(json_i64(&json!(3.0)), Some(3));
+        assert_eq!(json_i64(&json!(3.25)), None);
+
+        assert_eq!(json_usize(&json!(12.0)), Some(12));
+        assert_eq!(json_usize(&json!(-1)), None);
     }
 }

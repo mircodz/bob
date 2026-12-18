@@ -87,14 +87,7 @@ pub(super) fn optional_integer<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<usize>, D::Error> {
     let value = Value::deserialize(deserializer)?;
-    value
-        .as_u64()
-        .and_then(|number| usize::try_from(number).ok())
-        .or_else(|| {
-            let number = value.as_f64()?;
-            (number >= 0.0 && number < 2_f64.powi(usize::BITS as i32) && number.fract() == 0.0)
-                .then_some(number as usize)
-        })
+    crate::types::schema::json_usize(&value)
         .map(Some)
         .ok_or_else(|| serde::de::Error::custom("expected a nonnegative integer"))
 }

@@ -260,27 +260,20 @@ async fn search_honors_ignores_unicode_literals_regex_and_grants_no_evidence() {
     )
     .await;
     assert!(!result.is_error, "{}", result.text);
-    let report: Value = serde_json::from_str(&result.text).unwrap();
-    assert_eq!(
-        report["entries"].as_array().unwrap().len(),
-        3,
-        "{}",
-        result.text
-    );
-    assert_eq!(report["truncated"], false);
-    assert!(report["entries"]
-        .as_array()
-        .unwrap()
+    let lines: Vec<&str> = result.text.lines().collect();
+    assert_eq!(lines.len(), 3, "{}", result.text);
+    assert!(!result.text.contains("search incomplete"));
+    assert!(lines
         .iter()
-        .any(|entry| entry["path"] == "nested/日本語.txt" && entry["line"] == 1));
+        .any(|line| line.starts_with("nested/日本語.txt:1:")));
     let result = run(
         &tools,
         prepare(&root, &tools, &thread, "grep", json!({"pattern":"^a+b$"})).await,
     )
     .await;
-    let report: Value = serde_json::from_str(&result.text).unwrap();
-    assert_eq!(report["entries"].as_array().unwrap().len(), 1);
-    assert_eq!(report["entries"][0]["line"], 2);
+    let lines: Vec<&str> = result.text.lines().collect();
+    assert_eq!(lines.len(), 1, "{}", result.text);
+    assert!(lines[0].contains(":2:"), "{}", result.text);
     let result = run(
         &tools,
         prepare(
@@ -293,8 +286,7 @@ async fn search_honors_ignores_unicode_literals_regex_and_grants_no_evidence() {
         .await,
     )
     .await;
-    let report: Value = serde_json::from_str(&result.text).unwrap();
-    assert_eq!(report["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(result.text.lines().count(), 2, "{}", result.text);
     assert!(tools.files.lock().await.reads.is_empty());
     assert!(tools
         .prepare(root.invocation(
@@ -309,12 +301,11 @@ async fn search_honors_ignores_unicode_literals_regex_and_grants_no_evidence() {
         prepare(&root, &tools, &thread, "list_dir", json!({"path":"nested"})).await,
     )
     .await;
-    let report: Value = serde_json::from_str(&result.text).unwrap();
-    assert!(report["entries"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|entry| entry["path"] == "nested/hidden.skip"));
+    assert!(
+        result.text.lines().any(|line| line == "hidden.skip"),
+        "{}",
+        result.text
+    );
 }
 
 #[tokio::test]
@@ -344,14 +335,13 @@ async fn explicit_search_scopes_cannot_bypass_excluded_ancestors() {
                 input["path"] = json!(path);
                 let result = run(&tools, prepare(&root, &tools, &thread, name, input).await).await;
                 assert!(result.is_error, "{name} {path}: {}", result.text);
-                let report: Value = serde_json::from_str(&result.text).unwrap();
-                assert!(report["entries"].as_array().unwrap().is_empty());
-                assert_eq!(report["visited"], 0);
-                assert_eq!(report["truncated"], true);
-                assert!(report["errors"][0]
-                    .as_str()
-                    .unwrap()
-                    .contains("scope was not searched"));
+                assert!(!result.text.contains("file.txt"), "{}", result.text);
+                assert!(
+                    result.text.contains("scope was not searched"),
+                    "{}",
+                    result.text
+                );
+                assert!(result.text.contains("search incomplete"), "{}", result.text);
             }
         }
     }
@@ -380,7 +370,7 @@ async fn ignore_file_precedence_is_global_but_nested_rules_of_same_type_override
     }
     let tools = executor();
     let thread = ThreadId::new();
-    for path in [".", "nested"] {
+    for (path, prefix) in [(".", "nested/"), ("nested", "")] {
         let result = run(
             &tools,
             prepare(
@@ -394,19 +384,17 @@ async fn ignore_file_precedence_is_global_but_nested_rules_of_same_type_override
         )
         .await;
         assert!(!result.is_error, "{}", result.text);
-        let report: Value = serde_json::from_str(&result.text).unwrap();
-        let paths = report["entries"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|entry| entry["path"].as_str().unwrap())
-            .collect::<Vec<_>>();
+        let paths: Vec<&str> = result
+            .text
+            .lines()
+            .map(|line| line.split(':').next().unwrap())
+            .collect();
         assert_eq!(
             paths,
             [
-                "nested/keep.git",
-                "nested/keep.local",
-                "nested/keep.visible"
+                format!("{prefix}keep.git"),
+                format!("{prefix}keep.local"),
+                format!("{prefix}keep.visible"),
             ]
         );
     }
@@ -430,18 +418,30 @@ async fn search_reports_result_and_line_limits_errors_and_cancellation() {
         .await,
     )
     .await;
-    let report: Value = serde_json::from_str(&result.text).unwrap();
-    assert_eq!(report["entries"].as_array().unwrap().len(), 1);
-    assert_eq!(report["truncated"], true);
+    assert!(
+        result.text.starts_with("one.txt:1:match\n"),
+        "{}",
+        result.text
+    );
+    assert!(
+        result.text.contains("search incomplete (results)"),
+        "{}",
+        result.text
+    );
     fs::write(root.file("one.txt"), "語".repeat(10_000)).unwrap();
     let result = run(
         &tools,
         prepare(&root, &tools, &thread, "grep", json!({"pattern":"語"})).await,
     )
     .await;
-    let report: Value = serde_json::from_str(&result.text).unwrap();
-    assert_eq!(report["truncated"], true);
-    assert!(report["entries"][0]["text"].as_str().unwrap().len() <= 16 * 1024);
+    assert!(
+        result.text.contains("search incomplete (line_bytes)"),
+        "{}",
+        result.text
+    );
+    let first_line = result.text.lines().next().unwrap();
+    let matched_text = first_line.strip_prefix("one.txt:1:").unwrap();
+    assert!(matched_text.len() <= 16 * 1024);
     fs::write(root.file("one.txt"), b"\xffx\n").unwrap();
     let result = run(
         &tools,
@@ -449,9 +449,8 @@ async fn search_reports_result_and_line_limits_errors_and_cancellation() {
     )
     .await;
     assert!(!result.is_error, "{}", result.text);
-    let report: Value = serde_json::from_str(&result.text).unwrap();
-    assert!(report["errors"].as_array().unwrap().is_empty());
-    assert_eq!(report["entries"][0]["text"], "\u{fffd}x");
+    assert!(!result.text.contains("[!]"), "{}", result.text);
+    assert_eq!(result.text, "one.txt:1:\u{fffd}x");
     let Action::Repository {
         path, ancestors, ..
     } = repository::prepare(&root.0, "glob", json!({"pattern":"**"})).unwrap()
@@ -829,13 +828,11 @@ async fn search_output_and_native_directory_batches_are_bounded() {
         .await,
     )
     .await;
-    let report: Value = serde_json::from_str(&result.text).unwrap();
-    assert_eq!(report["truncated"], true);
-    assert!(report["limits_reached"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|limit| limit == "output_bytes"));
+    assert!(
+        result.text.contains("search incomplete (output_bytes)"),
+        "{}",
+        result.text
+    );
     assert!(result.text.len() <= 256 * 1024);
 }
 

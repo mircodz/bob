@@ -520,3 +520,70 @@ fn distant_edits_get_separate_diff_hunks() {
          @@ -598,7 +598,7 @@\n line 597\n line 598\n line 599\n-line 600\n+changed 600\n line 601\n line 602\n line 603\n"
     );
 }
+
+#[tokio::test]
+async fn edit_file_tolerates_metadata_only_ctime_change_and_suggests_nearest_match() {
+    let root = TestDir::new();
+    let tools = executor();
+    let thread = ThreadId::new();
+    let target = root.file("sample.rs");
+    fs::write(
+        &target,
+        "fn compute_total(items: &[u64]) -> u64 {\n    items.iter().sum()\n}\n",
+    )
+    .unwrap();
+    invoke(
+        &tools,
+        &root,
+        &thread,
+        "read_file",
+        json!({"path":"sample.rs"}),
+    )
+    .await;
+
+    // Nearest-match hint surfaces when old_string has a minor typo.
+    let err = tools
+        .prepare(root.invocation(
+            &thread,
+            "edit_file",
+            json!({
+                "path": "sample.rs",
+                "old_string": "fn compute_total(items: &[usize]) -> usize {",
+                "new_string": "fn compute_total(items: &[u64]) -> u64 {"
+            }),
+        ))
+        .await
+        .unwrap_err();
+    let message = format!("{err:#}");
+    assert!(message.contains("old_string not found"), "{message}");
+    assert!(
+        message.contains("closest match near line 1") && message.contains("fn compute_total"),
+        "{message}"
+    );
+
+    // Metadata-only ctime bump (same inode, same bytes) does not force a re-read.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = fs::metadata(&target).unwrap().permissions();
+        let mode = perms.mode();
+        fs::set_permissions(&target, fs::Permissions::from_mode(mode ^ 0o004)).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let edited = invoke(
+        &tools,
+        &root,
+        &thread,
+        "edit_file",
+        json!({
+            "path": "sample.rs",
+            "old_string": "items.iter().sum()",
+            "new_string": "items.iter().copied().sum()"
+        }),
+    )
+    .await;
+    assert!(!edited.is_error, "{}", edited.text);
+    assert!(fs::read_to_string(&target)
+        .unwrap()
+        .contains("items.iter().copied().sum()"));
+}

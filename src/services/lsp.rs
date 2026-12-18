@@ -693,8 +693,7 @@ fn required_string<'a>(input: &'a Value, key: &str) -> Result<&'a str> {
 }
 
 fn coordinate(input: &Value, key: &str) -> Result<usize> {
-    input[key]
-        .as_u64()
+    crate::types::schema::json_u64(&input[key])
         .and_then(|value| value.checked_sub(1))
         .and_then(|value| usize::try_from(value).ok())
         .with_context(|| format!("{key} must be a positive 1-based integer"))

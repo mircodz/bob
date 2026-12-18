@@ -528,12 +528,23 @@ impl Actor {
     }
     fn refresh_tools(&mut self) -> anyhow::Result<usize> {
         let (tools, validators) = Self::build_tool_registry(self.executor.as_ref())?;
+        let lsp_changed = self.tools.contains_key("lsp") != tools.contains_key("lsp");
         let count = tools.len();
         let tools = Arc::new(tools);
         self.tools = tools.clone();
         self.validators = validators;
         if let Ok(mut shared) = self.shared_tools.lock() {
             *shared = tools;
+        }
+        if lsp_changed {
+            if let Some(session) = &self.selected_session {
+                self.store.db.execute(
+                    "DELETE FROM model_context WHERE thread IN (SELECT id FROM threads WHERE session=?1)",
+                    [session],
+                )?;
+            } else {
+                self.store.db.execute("DELETE FROM model_context", [])?;
+            }
         }
         Ok(count)
     }
@@ -2410,8 +2421,7 @@ impl Actor {
             return Ok(());
         }
         let expired = matches!(op.name.as_str(), "read_agent" | "wait_message") && {
-            let timeout = op.input["timeout"]
-                .as_u64()
+            let timeout = crate::types::schema::json_u64(&op.input["timeout"])
                 .unwrap_or(crate::kernel::coordination::WAIT_TIMEOUT);
             let deadline = *self
                 .deadlines

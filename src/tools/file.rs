@@ -63,6 +63,7 @@ pub(super) fn replacement(text: &str, input: &EditInput) -> Result<String> {
     if matches.is_empty() {
         let hint = whitespace_mismatch_line(text, &input.old_string)
             .map(|line| format!(" (whitespace or indentation differs near line {line})"))
+            .or_else(|| nearest_match_hint(text, &input.old_string))
             .unwrap_or_default();
         anyhow::bail!("old_string not found{hint}");
     }
@@ -157,6 +158,101 @@ fn whitespace_mismatch_line(text: &str, needle: &str) -> Option<usize> {
         .windows(needle_lines.len())
         .position(|window| window == needle_lines.as_slice())
         .map(|index| index + 1)
+}
+
+fn nearest_match_hint(text: &str, needle: &str) -> Option<String> {
+    const MAX_SCAN_LINES: usize = 20_000;
+    const MAX_SNIPPET_CHARS: usize = 100;
+    let needle_lines: Vec<&str> = needle
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let anchor = needle_lines
+        .iter()
+        .copied()
+        .max_by_key(|line| line.len())
+        .filter(|line| line.chars().count() >= 4)?;
+    let hay: Vec<&str> = text.lines().take(MAX_SCAN_LINES).collect();
+    if hay.is_empty() {
+        return None;
+    }
+
+    // 1. If a multi-line needle has an exact anchor line in the file, report it.
+    if needle_lines.len() > 1 {
+        if let Some(idx) = hay.iter().position(|line| line.trim() == anchor) {
+            return Some(format_nearest_line(idx + 1, hay[idx], MAX_SNIPPET_CHARS));
+        }
+    }
+
+    // 2. Otherwise find the highest bigram Dice-similarity line (threshold >= 0.60).
+    let anchor_bigrams = char_bigrams(anchor);
+    if anchor_bigrams.is_empty() {
+        return None;
+    }
+    let mut best: Option<(usize, f64)> = None;
+    for (idx, raw) in hay.iter().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.chars().count() < 4 {
+            continue;
+        }
+        let score = if trimmed.contains(anchor) || anchor.contains(trimmed) {
+            let shorter = trimmed.len().min(anchor.len()) as f64;
+            let longer = trimmed.len().max(anchor.len()) as f64;
+            0.5 + 0.5 * (shorter / longer)
+        } else {
+            dice_similarity(&anchor_bigrams, &char_bigrams(trimmed))
+        };
+        if score >= 0.60 && best.is_none_or(|(_, best_score)| score > best_score) {
+            best = Some((idx, score));
+        }
+    }
+    let (idx, _) = best?;
+    Some(format_nearest_line(idx + 1, hay[idx], MAX_SNIPPET_CHARS))
+}
+
+fn char_bigrams(s: &str) -> Vec<(char, char)> {
+    let chars: Vec<char> = s.chars().take(256).collect();
+    if chars.len() < 2 {
+        return Vec::new();
+    }
+    let mut pairs: Vec<(char, char)> = chars.windows(2).map(|w| (w[0], w[1])).collect();
+    pairs.sort_unstable();
+    pairs
+}
+
+fn dice_similarity(a: &[(char, char)], b: &[(char, char)]) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let (mut i, mut j, mut overlap) = (0usize, 0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Equal => {
+                overlap += 1;
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+        }
+    }
+    (2.0 * overlap as f64) / ((a.len() + b.len()) as f64)
+}
+
+fn format_nearest_line(line: usize, raw: &str, max_chars: usize) -> String {
+    let clean: String = raw
+        .trim()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(max_chars)
+        .collect();
+    let ellipsis = if raw.trim().chars().count() > max_chars {
+        "..."
+    } else {
+        ""
+    };
+    format!(" (closest match near line {line}: `{clean}{ellipsis}`)")
 }
 
 pub(super) fn verify_file(

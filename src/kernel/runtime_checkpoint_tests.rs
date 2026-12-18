@@ -621,6 +621,33 @@ async fn refresh_tools_updates_live_registry_and_retains_valid_tools_on_error() 
     assert!(actor.tools.contains_key("mcp_beta"));
     assert!(actor.validators.contains_key("mcp_beta"));
     assert!(actor.shared_tools.lock().unwrap().contains_key("mcp_beta"));
+
+    // LSP prompt guidance tracks whether `lsp` is registered and invalidates cached model_context.
+    let before = actor.model_spec(&_root.thread).unwrap();
+    assert!(!before.system.contains("# Code intelligence (LSP)"));
+    actor
+        .store
+        .db
+        .execute(
+            "INSERT INTO model_context(thread,system,epoch,profile_revision) SELECT id,'stale',0,profile_revision FROM threads WHERE id=?1",
+            [&_root.thread],
+        )
+        .unwrap();
+    assert_eq!(actor.model_spec(&_root.thread).unwrap().system, "stale");
+    executor.tools.lock().unwrap().push(ToolDescriptor {
+        spec: crate::types::ToolSpec {
+            name: "lsp".into(),
+            description: "lsp".into(),
+            input_schema: json!({"type":"object"}),
+        },
+        effect: EffectClass::Read,
+    });
+    actor.refresh_tools().unwrap();
+    let after = actor.model_spec(&_root.thread).unwrap();
+    assert!(after.system.contains("# Code intelligence (LSP)"));
+    assert!(after
+        .system
+        .contains(crate::core::agent::prompt::LSP_GUIDANCE));
 }
 
 #[tokio::test]

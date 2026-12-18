@@ -517,6 +517,7 @@ async fn shell_reports_exact_dialect_exit_and_bounded_streams() {
     assert_eq!(value["exit_code"], 7);
     assert_eq!(value["stdout"]["text"], "out");
     assert_eq!(value["stderr"]["text"], "err");
+    assert!(value.get("containment_limitation").is_none());
     let prepared = executor.prepare(root.invocation(&thread, "bash", json!({"command":"head -c 300000 /dev/zero | tr '\\000' x; head -c 300000 /dev/zero | tr '\\000' y >&2", "timeout":5}))).await.unwrap();
     let output = run(&executor, prepared).await;
     assert!(!output.is_error, "{}", output.text);

@@ -99,10 +99,8 @@ async fn repository_display_handles_modes_empty_results_and_continuation() {
         let outcome = run(&tools, prepared.clone()).await;
         assert!(!outcome.is_error, "{}", outcome.text);
         let before = serde_json::to_value(&outcome).unwrap();
-        assert_eq!(
-            tools.display_text(&prepared, &outcome).unwrap().unwrap(),
-            expected
-        );
+        assert_eq!(outcome.text, expected);
+        assert!(tools.display_text(&prepared, &outcome).unwrap().is_none());
         assert_eq!(serde_json::to_value(&outcome).unwrap(), before);
     }
     let prepared = tools
@@ -116,10 +114,10 @@ async fn repository_display_handles_modes_empty_results_and_continuation() {
         .await
         .unwrap();
     let outcome = run(&tools, prepared.clone()).await;
-    let display = tools.display_text(&prepared, &outcome).unwrap().unwrap();
-    assert!(display.starts_with("日本語.rs:2:needle\n"));
-    assert!(display.contains("search incomplete (results)"));
-    assert!(display.contains("use offset=2"));
+    assert!(tools.display_text(&prepared, &outcome).unwrap().is_none());
+    assert!(outcome.text.starts_with("日本語.rs:2:needle\n"));
+    assert!(outcome.text.contains("search incomplete (results)"));
+    assert!(outcome.text.contains("use offset=2"));
     let mut unrelated = prepared.clone();
     unrelated.invocation.name = "read_file".into();
     assert!(tools.display_text(&unrelated, &outcome).unwrap().is_none());
@@ -199,10 +197,14 @@ impl Executor for RepositoryExecutor {
     ) -> Result<ToolOutcome> {
         let outcome = self.tools.execute(tool.clone(), cancel).await?;
         let before = serde_json::to_value(&outcome)?;
-        let display = self.display_text(&tool, &outcome)?.unwrap();
+        let display = self.display_text(&tool, &outcome)?;
+        assert!(display.is_none());
         assert_eq!(serde_json::to_value(&outcome)?, before);
-        self.observed.lock().unwrap().result =
-            Some((tool.invocation.operation_id, outcome.clone(), display));
+        self.observed.lock().unwrap().result = Some((
+            tool.invocation.operation_id,
+            outcome.clone(),
+            outcome.text.clone(),
+        ));
         Ok(outcome)
     }
 }
@@ -283,23 +285,13 @@ async fn repository_display_pages_full_utf8_results_and_reopens_read_only_withou
             let (operation, outcome, expected) =
                 executor.observed.lock().unwrap().result.clone().unwrap();
             assert!(!outcome.is_error, "{}", outcome.text);
-            let report: repository::SearchReport<String> =
-                serde_json::from_str(&outcome.text).unwrap();
-            assert!(!report.truncated);
-            assert_eq!(serde_json::to_string(&report).unwrap(), outcome.text);
-            assert_eq!(expected, repository::render(&report));
+            assert!(
+                serde_json::from_str::<repository::SearchReport<String>>(&outcome.text).is_err()
+            );
+            assert!(!outcome.text.contains("search incomplete"));
+            assert_eq!(expected, outcome.text);
             assert!(expected.len() > 16 * 1024);
-            let last = report.entries.last().unwrap();
-            let final_entry = if name == "grep" {
-                format!(
-                    "{}:{}:{}",
-                    last.path,
-                    last.line.unwrap(),
-                    last.text.as_deref().unwrap()
-                )
-            } else {
-                last.path.clone()
-            };
+            let final_entry = expected.lines().last().unwrap().to_owned();
             assert!(expected.ends_with(&final_entry));
             let preview = outcome
                 .presentation

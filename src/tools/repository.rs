@@ -51,21 +51,7 @@ fn integer<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<usize, D::Error> {
     let value = Value::deserialize(deserializer)?;
-    let number = value
-        .as_u64()
-        .and_then(|number| usize::try_from(number).ok())
-        .or_else(|| {
-            value
-                .as_f64()
-                .filter(|number| {
-                    number.is_finite()
-                        && *number >= 0.0
-                        && number.fract() == 0.0
-                        && *number < usize::MAX as f64
-                })
-                .map(|number| number as usize)
-        });
-    number.ok_or_else(|| {
+    crate::types::schema::json_usize(&value).ok_or_else(|| {
         serde::de::Error::custom("expected a nonnegative integer within platform range")
     })
 }
@@ -864,7 +850,7 @@ impl Walker<'_> {
             path.strip_prefix(self.root).unwrap_or(path).display()
         );
         let error = clip(&error, 1024).to_owned();
-        let bytes = serde_json::to_vec(&error).map_or(4096, |value| value.len());
+        let bytes = error.len() + 5;
         if self.output_bytes + bytes >= OUTPUT_LIMIT - REPORT_RESERVE {
             self.output_bytes = OUTPUT_LIMIT;
             self.limit("errors");
@@ -883,7 +869,12 @@ impl Walker<'_> {
             self.limit("results");
             return Ok(());
         }
-        let bytes = serde_json::to_vec(&entry)?.len() + 1;
+        let bytes = entry.path.len()
+            + entry
+                .line
+                .map_or(0, |line| line.checked_ilog10().unwrap_or(0) as usize + 2)
+            + entry.text.as_ref().map_or(0, |text| text.len() + 1)
+            + 5;
         if self.output_bytes + bytes >= OUTPUT_LIMIT - REPORT_RESERVE {
             self.output_bytes = OUTPUT_LIMIT;
             self.limit("output_bytes");

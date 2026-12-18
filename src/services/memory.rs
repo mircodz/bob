@@ -59,17 +59,14 @@ impl MemoryRequest {
             "list" => {
                 let offset = match input.get("offset") {
                     None => 0,
-                    Some(value) => value
-                        .as_u64()
-                        .and_then(|value| usize::try_from(value).ok())
+                    Some(value) => crate::types::schema::json_usize(value)
                         .ok_or_else(|| anyhow::anyhow!("offset must be a nonnegative integer"))?,
                 };
                 Self::List { scope, offset }
             }
             "forget" => Self::Forget {
                 scope,
-                id: input["id"]
-                    .as_i64()
+                id: crate::types::schema::json_i64(&input["id"])
                     .filter(|id| *id > 0)
                     .ok_or_else(|| anyhow::anyhow!("forget requires a positive id"))?,
             },

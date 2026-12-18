@@ -727,8 +727,8 @@ pub(crate) fn execute(
             return encode(&page(
                 db,
                 &JobId(id.into()),
-                input["offset"].as_u64().unwrap_or(0) as usize,
-                input["limit"].as_u64().unwrap_or(24000) as usize,
+                crate::types::schema::json_usize(&input["offset"]).unwrap_or(0),
+                crate::types::schema::json_usize(&input["limit"]).unwrap_or(24000),
             )?);
         }
         let job = list(db, &session)?

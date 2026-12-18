@@ -1,14 +1,27 @@
 use super::*;
 use crate::kernel::{ToolBody, ToolPresentation};
 
-pub(super) fn repository_display(text: &str) -> Result<String> {
-    let report: repository::SearchReport<String> = serde_json::from_str(text)?;
-    let mut display = String::new();
+pub(super) fn repository_text<S: AsRef<str>>(report: &repository::SearchReport<S>) -> String {
+    let mut text = String::new();
     if report.cancelled {
-        display.push_str("[!] Search cancelled.\n");
+        text.push_str("[!] Search cancelled.\n");
     }
-    display.push_str(&repository::render(&report));
-    Ok(display)
+    text.push_str(&repository::render(report));
+    text
+}
+
+#[cfg(test)]
+pub(super) fn repository_display(text: &str) -> Result<String> {
+    if let Ok(report) = serde_json::from_str::<repository::SearchReport<String>>(text) {
+        return Ok(repository_text(&report));
+    }
+    Ok(text.to_owned())
+}
+
+pub(super) fn repository_display_legacy(text: &str) -> Option<String> {
+    serde_json::from_str::<repository::SearchReport<String>>(text)
+        .ok()
+        .map(|report| repository_text(&report))
 }
 
 pub(super) fn repository_result(report: &repository::SearchReport) -> Option<String> {
