@@ -55,7 +55,7 @@ pub struct McpOAuthConfig {
     pub callback_port: u16,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LspServerConfig {
     /// Display name (e.g. "rust", "ts"). Namespaces the health indicator.
     pub name: String,
@@ -634,15 +634,19 @@ fn update_config_doc_at<T>(
     Ok(result)
 }
 
-/// The configured MCP servers from the global config file (empty if none).
-pub fn list_mcp_servers() -> anyhow::Result<Vec<McpServerConfig>> {
+fn load_global_config() -> anyhow::Result<BobConfig> {
     let path = global_config_path()?;
     if !path.exists() {
-        return Ok(vec![]);
+        return Ok(BobConfig::default());
     }
     let text = std::fs::read_to_string(&path)?;
     let parsed: PartialConfig = toml::from_str(&text)?;
-    Ok(merge(BobConfig::default(), parsed).mcp_servers)
+    Ok(merge(BobConfig::default(), parsed))
+}
+
+/// The configured MCP servers from the global config file (empty if none).
+pub fn list_mcp_servers() -> anyhow::Result<Vec<McpServerConfig>> {
+    Ok(load_global_config()?.mcp_servers)
 }
 
 fn set_mcp_servers(
@@ -971,6 +975,50 @@ fn project_config_path(cwd: &Path) -> anyhow::Result<std::path::PathBuf> {
     Ok(context.root.join(".bob.config.toml"))
 }
 
+/// The configured LSP servers from the global config file (empty if none).
+pub fn list_global_lsp_servers() -> anyhow::Result<Vec<LspServerConfig>> {
+    Ok(load_global_config()?.lsp_servers)
+}
+
+/// Add (or replace, by name) an LSP server in the global config file.
+/// Returns true if an existing global server with the same name was replaced.
+pub fn add_global_lsp_server(server: LspServerConfig) -> anyhow::Result<bool> {
+    update_config_doc_at(&global_config_path()?, |doc| {
+        let mut single = toml_edit::DocumentMut::new();
+        set_lsp_servers(&mut single, std::slice::from_ref(&server))?;
+        replace_named_server(
+            doc,
+            "lsp_servers",
+            &server.name,
+            single["lsp_servers"]
+                .as_array_of_tables()
+                .unwrap()
+                .get(0)
+                .unwrap()
+                .clone(),
+        )
+    })
+}
+
+/// Remove an LSP server by name from the global config file. Returns true if one was removed.
+pub fn remove_global_lsp_server(name: &str) -> anyhow::Result<bool> {
+    update_config_doc_at(&global_config_path()?, |doc| {
+        let Some(item) = doc.get_mut("lsp_servers") else {
+            return Ok(false);
+        };
+        let entries = item
+            .as_array_of_tables_mut()
+            .ok_or_else(|| anyhow::anyhow!("lsp_servers must be an array of tables"))?;
+        let before = entries.len();
+        entries.retain(|entry| entry.get("name").and_then(toml_edit::Item::as_str) != Some(name));
+        let removed = entries.len() != before;
+        if entries.is_empty() {
+            doc.remove("lsp_servers");
+        }
+        Ok(removed)
+    })
+}
+
 /// The configured LSP servers from the project config file (empty if none).
 pub fn list_lsp_servers(cwd: &Path) -> anyhow::Result<Vec<LspServerConfig>> {
     Ok(load_project_config(BobConfig::default(), cwd)?.lsp_servers)
@@ -1025,20 +1073,53 @@ pub fn add_lsp_server(cwd: &Path, server: LspServerConfig) -> anyhow::Result<boo
     })
 }
 
-/// Remove an LSP server by name. Returns true if one was removed.
+/// Remove an LSP server by name from the nearest project `.bob.config.toml`.
+/// Deletes a locally declared entry when no ancestor layer provides it, or writes
+/// a `disabled = true` tombstone when masking an inherited server.
 pub fn remove_lsp_server(cwd: &Path, name: &str) -> anyhow::Result<bool> {
-    update_config_doc_at(&project_config_path(cwd)?, |doc| {
-        if !list_lsp_servers(cwd)?
-            .iter()
-            .any(|server| server.name == name)
-        {
-            return Ok(false);
+    let path = project_config_path(cwd)?;
+    let inherited = {
+        let context = ProjectContext::discover(cwd)?;
+        let mut base = load_global_config()?;
+        for directory in context.directories() {
+            let candidate = directory.join(".bob.config.toml");
+            if candidate == path {
+                continue;
+            }
+            if let Ok(bounded) = context.bounded_path(&candidate) {
+                if bounded == path {
+                    continue;
+                }
+                if let Some(mut layer) = read_partial(&bounded)? {
+                    resolve_server_paths(&mut layer, &directory);
+                    base = merge(base, layer);
+                }
+            }
         }
-        let mut disabled = toml_edit::Table::new();
-        disabled["name"] = toml_edit::value(name);
-        disabled["disabled"] = toml_edit::value(true);
-        replace_named_server(doc, "lsp_servers", name, disabled)?;
-        Ok(true)
+        base.lsp_servers.iter().any(|s| s.name == name)
+    };
+    update_config_doc_at(&path, |doc| {
+        let mut removed_local = false;
+        if let Some(item) = doc.get_mut("lsp_servers") {
+            let entries = item
+                .as_array_of_tables_mut()
+                .ok_or_else(|| anyhow::anyhow!("lsp_servers must be an array of tables"))?;
+            let before = entries.len();
+            entries
+                .retain(|entry| entry.get("name").and_then(toml_edit::Item::as_str) != Some(name));
+            removed_local = entries.len() != before;
+            if entries.is_empty() {
+                doc.remove("lsp_servers");
+            }
+        }
+        if inherited {
+            let mut disabled = toml_edit::Table::new();
+            disabled["name"] = toml_edit::value(name);
+            disabled["disabled"] = toml_edit::value(true);
+            replace_named_server(doc, "lsp_servers", name, disabled)?;
+            return Ok(true);
+        }
+        Ok(removed_local)
     })
 }
 

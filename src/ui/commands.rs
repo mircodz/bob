@@ -18,6 +18,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "/yolo",
         "bypass permission prompts (denials and plan mode still apply)",
     ),
+    ("/plan", "toggle read-only plan mode"),
     ("/model", "show the current model"),
     ("/models", "list & switch models"),
     (
@@ -38,7 +39,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/memory", "show saved memories (repo + global)"),
     ("/init", "generate an AGENTS.md describing this project"),
     ("/mcp", "list or reload MCP servers"),
-    ("/lsp", "show language servers & their health"),
+    ("/lsp", "list or reload language servers"),
     ("/exit", "quit bob"),
 ];
 

@@ -754,7 +754,7 @@ fn sidebar_cells_match_production_roster_padding_and_agent_names() {
                 }
                 lines.push(Line::default());
                 lines.push(Line::styled(
-                    "  ↑↓ select · ^X stop · esc main · ⌃t close",
+                    "  ↑↓/jk select · ^X stop · esc main · ^T close",
                     bg.fg(Palette::FAINT()),
                 ));
                 frame.render_widget(Paragraph::new(lines).style(bg), pane);

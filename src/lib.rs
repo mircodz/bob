@@ -2,6 +2,7 @@ pub mod adapters;
 pub mod application;
 pub mod core;
 pub mod daemon;
+pub mod host;
 pub mod kernel;
 pub mod native_fs;
 pub mod native_worker;

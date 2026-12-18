@@ -115,24 +115,58 @@ fn route(text: &str, thread: &ThreadSummary, policy: Option<&SessionPolicy>) -> 
     let args: Vec<_> = words.collect();
     let id = CommandId::new();
     let command = match (verb, args.as_slice()) {
-        ("/stop", []) => Command::StopThread { id, thread: thread.id.clone() },
-        ("/resume", []) => resume_command(thread).unwrap_or(Command::Resume { id, thread: thread.id.clone() }),
+        ("/stop", []) => Command::StopThread {
+            id,
+            thread: thread.id.clone(),
+        },
+        ("/resume", []) => resume_command(thread).unwrap_or(Command::Resume {
+            id,
+            thread: thread.id.clone(),
+        }),
         ("/approve" | "/deny", [operation, revision]) => Command::Decide {
-            id, operation: OperationId((*operation).into()), revision: revision.parse().context("Revision must be an integer")?, approve: verb == "/approve",
+            id,
+            operation: OperationId((*operation).into()),
+            revision: revision.parse().context("Revision must be an integer")?,
+            approve: verb == "/approve",
         },
-        ("/resolve", [operation, evidence @ ..]) if !evidence.is_empty() => Command::ResolveUnknown {
-            id, operation: OperationId((*operation).into()), evidence: evidence.join(" "),
-        },
-        ("/artifact", [artifact]) => return Ok(Action::Artifact(ArtifactId((*artifact).into()), 0)),
-        ("/artifact", [artifact, offset]) => return Ok(Action::Artifact(ArtifactId((*artifact).into()), offset.parse().context("Offset must be a nonnegative integer")?)),
+        ("/resolve", [operation, evidence @ ..]) if !evidence.is_empty() => {
+            Command::ResolveUnknown {
+                id,
+                operation: OperationId((*operation).into()),
+                evidence: evidence.join(" "),
+            }
+        }
+        ("/artifact", [artifact]) => {
+            return Ok(Action::Artifact(ArtifactId((*artifact).into()), 0))
+        }
+        ("/artifact", [artifact, offset]) => {
+            return Ok(Action::Artifact(
+                ArtifactId((*artifact).into()),
+                offset
+                    .parse()
+                    .context("Offset must be a nonnegative integer")?,
+            ))
+        }
         ("/yolo", []) => {
-            let current = policy.context("Current session policy is unavailable; wait for a successful refresh")?;
+            let current = policy
+                .context("Current session policy is unavailable; wait for a successful refresh")?;
             let mut policy = current.policy.clone();
             policy.yolo = !policy.yolo;
-            Command::SetPolicy { id, session: thread.session.clone(), policy, expected_revision: current.revision }
+            Command::SetPolicy {
+                id,
+                session: thread.session.clone(),
+                policy,
+                expected_revision: current.revision,
+            }
         }
-        (verb, _) if verb.starts_with('/') => bail!("Commands: /stop, /resume, /yolo, /approve <operation> <revision>, /deny <operation> <revision>, /resolve <operation> <evidence>, /artifact <id> [offset], /quit"),
-        _ => Command::Submit { id, thread: thread.id.clone(), text: text.to_owned() },
+        (verb, _) if verb.starts_with('/') && verb.len() > 1 && !verb[1..].contains('/') => {
+            bail!("Unknown command '{verb}'. Type / to browse commands.")
+        }
+        _ => Command::Submit {
+            id,
+            thread: thread.id.clone(),
+            text: text.to_owned(),
+        },
     };
     Ok(Action::Command(command))
 }
@@ -816,7 +850,7 @@ mod tests {
         let screen = screen_text(&buffer);
         assert!(app.handle.is_none());
         assert!(app.selected.is_none());
-        assert!(screen.contains("Initializing Copilot and kernel"));
+        assert!(screen.contains("Initializing provider and kernel"));
         assert_eq!(buffer[(5, 37)].symbol(), "›");
         assert_eq!(buffer[(7, 37)].bg, Palette::INPUT_BG());
         assert_eq!(buffer[(7, 37)].modifier, Modifier::empty());
@@ -850,6 +884,14 @@ mod tests {
         };
         assert_eq!(thread, child.id);
         assert_eq!(text, "hello");
+        // Multi-segment filesystem paths or routes must submit as normal messages, not slash commands.
+        let Action::Command(Command::Submit { text, .. }) =
+            route("/Users/dev/project/main.rs please check", &child, None).unwrap()
+        else {
+            panic!("path message should submit")
+        };
+        assert_eq!(text, "/Users/dev/project/main.rs please check");
+        assert!(route("/unknowncmd", &child, None).is_err());
         let Action::Command(Command::StopThread { thread, .. }) =
             route("/stop", &child, None).unwrap()
         else {
@@ -990,5 +1032,141 @@ mod tests {
         draft.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
         draft.insert("λ");
         assert_eq!(draft.text, "aλé");
+    }
+
+    #[test]
+    fn submission_mentions_render_filename_only_and_skip_emails_and_fences() {
+        let mut app = App::new(80);
+        let root = thread("root");
+        app.select(root.id.clone());
+        app.threads.push(root.clone());
+        app.pane_mut().unwrap().view = Some(View {
+            policies: vec![],
+            sequence: 1,
+            entry_sequence: 1,
+            threads: vec![],
+            entries: vec![Entry {
+                sequence: 1,
+                sender: None,
+                parent_guidance: false,
+                submission: None,
+                thread: root.id,
+                kind: EntryKind::Submission,
+                text: "check @src/tui/render.rs and user@example.com\n```\n@src/raw/kept.rs\n```"
+                    .into(),
+                artifact: None,
+                operation: None,
+                tool: None,
+                is_preview: false,
+                visible_text_bytes: None,
+                thinking: None,
+                attachments: Vec::new(),
+            }],
+            decisions: vec![],
+            operations: vec![],
+            error: None,
+        });
+        let buffer = rendered(&mut app);
+        let screen = screen_text(&buffer);
+        assert!(screen.contains("@render.rs"), "{screen}");
+        assert!(!screen.contains("@src/tui/render.rs"), "{screen}");
+        assert!(screen.contains("user@example.com"), "{screen}");
+        assert!(screen.contains("@src/raw/kept.rs"), "{screen}");
+    }
+
+    #[test]
+    fn sidebar_mouse_scroll_click_focus_and_vim_keys_work() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        let mut app = App::new(80);
+        app.sidebar = true;
+        let root = thread("root");
+        app.threads.push(root.clone());
+        for i in 1..=50 {
+            let mut child = thread(&format!("agent-{i}"));
+            child.parent_thread = Some(root.id.clone());
+            child.state = ThreadState::Active;
+            app.threads.push(child);
+        }
+        app.select(root.id.clone());
+        let _ = rendered(&mut app);
+        assert!(app.sidebar_area.width > 0);
+        let col = app.sidebar_area.x + 2;
+        let row = app.sidebar_area.y + 3;
+        let mut jobs = JoinSet::new();
+
+        // Scrolling inside the sidebar scrolls sidebar_scroll without jumping back on redraw.
+        app.mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: col,
+                row,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut jobs,
+        );
+        assert!(app.sidebar_scroll > 0);
+        assert!(!app.sidebar_follow_selected);
+        let scrolled = app.sidebar_scroll;
+        let _ = rendered(&mut app);
+        assert_eq!(app.sidebar_scroll, scrolled);
+
+        // Clicking a thread row in the sidebar selects it while preserving composer focus.
+        let thread_hit = app
+            .hits
+            .iter()
+            .find(|hit| matches!(&hit.action, HitAction::Thread(id) if id.0 != "root"))
+            .unwrap();
+        let target_col = thread_hit.area.x + 1;
+        let target_row = thread_hit.area.y;
+        let target_id = match &thread_hit.action {
+            HitAction::Thread(id) => id.clone(),
+            _ => unreachable!(),
+        };
+        app.focus = Focus::Composer;
+        app.mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: target_col,
+                row: target_row,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut jobs,
+        );
+        assert_eq!(app.selected.as_ref(), Some(&target_id));
+        assert_eq!(app.focus, Focus::Composer);
+
+        // In Focus::Sidebar, j/k and PageUp/PageDown navigate threads.
+        app.focus = Focus::Sidebar;
+        let before = app.selected.clone();
+        app.key(
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+            &mut jobs,
+        );
+        assert_ne!(app.selected, before);
+        app.key(
+            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE),
+            &mut jobs,
+        );
+        assert_eq!(app.selected, before);
+    }
+
+    #[test]
+    fn status_bar_shows_model_and_clips_long_workspace_path() {
+        let mut app = App::new(80);
+        let root = thread("root");
+        app.threads.push(root.clone());
+        app.select(root.id.clone());
+        app.model = Some("claude-opus-4-6".into());
+        app.workspace = Some(PathBuf::from(
+            "/very/deep/nested/workspace/directory/path/that/should/clip/nicely/project-repo",
+        ));
+        app.branch = Some("main".into());
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let screen = screen_text(terminal.backend().buffer());
+        let footer = screen.lines().last().unwrap();
+        assert!(footer.contains("claude-opus-4-6"), "{footer}");
+        assert!(footer.contains("⎇ main"), "{footer}");
+        assert!(footer.contains("project-repo"), "{footer}");
     }
 }

@@ -20,7 +20,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 pub struct LspService {
-    manager: Arc<LspManager>,
+    manager: std::sync::RwLock<Arc<LspManager>>,
     workspace: PathBuf,
 }
 
@@ -42,18 +42,39 @@ enum Prepared {
 impl LspService {
     pub fn start(configs: &[LspServerConfig], workspace: &Path) -> Self {
         Self {
-            manager: LspManager::start(configs, workspace),
+            manager: std::sync::RwLock::new(LspManager::start(configs, workspace)),
             workspace: workspace.to_path_buf(),
         }
     }
 
+    fn manager(&self) -> Arc<LspManager> {
+        self.manager
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn reload(
+        &self,
+        configs: &[LspServerConfig],
+        force_target: Option<&str>,
+    ) -> Vec<(String, Health)> {
+        let next = {
+            let current = self.manager();
+            current.reload(configs, force_target)
+        };
+        let statuses = next.statuses();
+        *self.manager.write().unwrap_or_else(|e| e.into_inner()) = next;
+        statuses
+    }
+
     pub fn statuses(&self) -> Vec<(String, Health)> {
-        self.manager.statuses()
+        self.manager().statuses()
     }
 
     pub fn notify_changed(&self, path: &Path) {
         if path.starts_with(&self.workspace) {
-            if let Some(client) = self.manager.client_for(path) {
+            if let Some(client) = self.manager().client_for(path) {
                 client.defer_sync_file(path);
             }
         }
@@ -256,26 +277,25 @@ impl LspService {
             Ok((path, text))
         })
         .await?;
-        let client = cancellable(cancel, async {
-            Ok(self.manager.ensure_client_for(&path).await)
-        })
-        .await?
-        .with_context(|| {
-            let statuses = self.manager.statuses();
-            let detail = if statuses.is_empty() {
-                "no language servers are configured".to_owned()
-            } else {
-                statuses
-                    .iter()
-                    .map(|(name, health)| format!("{name}: {health:?}"))
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            };
-            format!(
-                "no initialized language server configured for {}; server status: {detail}",
-                path.display()
-            )
-        })?;
+        let manager = self.manager();
+        let client = cancellable(cancel, async { Ok(manager.ensure_client_for(&path).await) })
+            .await?
+            .with_context(|| {
+                let statuses = manager.statuses();
+                let detail = if statuses.is_empty() {
+                    "no language servers are configured".to_owned()
+                } else {
+                    statuses
+                        .iter()
+                        .map(|(name, health)| format!("{name}: {}", health.label()))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                };
+                format!(
+                    "no initialized language server configured for {}; server status: {detail}",
+                    path.display()
+                )
+            })?;
         let stamp = cancellable(cancel, client.sync_file(&path, &text)).await?;
         Ok((client, path, text, stamp))
     }
@@ -283,16 +303,20 @@ impl LspService {
     async fn query(&self, input: &Value, cancel: &watch::Receiver<bool>) -> Result<String> {
         let operation = required_string(input, "operation")?;
         if operation == "workspace_symbols" {
-            let statuses = self.manager.statuses();
+            let manager = self.manager();
+            let statuses = manager.statuses();
             ensure!(!statuses.is_empty(), "no language servers configured");
-            let results =
-                futures::future::join_all(statuses.into_iter().map(|(name, health)| async move {
+            let results = futures::future::join_all(statuses.into_iter().map(|(name, health)| {
+                let manager = manager.clone();
+                async move {
                     let result = async {
                         let client = cancellable(cancel, async {
-                            Ok(self.manager.ensure_client_by_name(&name).await)
+                            Ok(manager.ensure_client_by_name(&name).await)
                         })
                         .await?
-                        .with_context(|| format!("language server is unavailable: {health:?}"))?;
+                        .with_context(|| {
+                            format!("language server is unavailable: {}", health.label())
+                        })?;
                         cancellable(
                             cancel,
                             client.request(
@@ -304,8 +328,9 @@ impl LspService {
                     }
                     .await;
                     (name, result)
-                }))
-                .await;
+                }
+            }))
+            .await;
             return self.render_workspace_symbols(results);
         }
         let (client, path, text, stamp) = self.synchronized(input, cancel).await?;

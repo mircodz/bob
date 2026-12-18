@@ -25,6 +25,80 @@ struct DraftAttachment {
 
 const MAX_DRAFT_ATTACHMENTS: usize = bob::ui::clipboard::MAX_IMAGES;
 
+fn is_mention_lead(ch: Option<char>) -> bool {
+    match ch {
+        None => true,
+        Some(c) => {
+            c.is_whitespace() || matches!(c, '(' | '[' | '{' | ',' | ':' | ';' | '"' | '\'' | '`')
+        }
+    }
+}
+
+fn is_mention_trail(ch: Option<char>) -> bool {
+    match ch {
+        None => true,
+        Some(c) => {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '.' | ',' | '!' | '?' | ';' | ':' | ')' | ']' | '}' | '"' | '\'' | '`'
+                )
+        }
+    }
+}
+
+fn expand_mentions_and_pastes(
+    mut text: String,
+    pastes: &[(String, String)],
+    mentions: &[(String, String)],
+) -> Option<String> {
+    if !mentions.is_empty() {
+        let mut sorted: Vec<&(String, String)> = mentions.iter().collect();
+        sorted.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+        for (marker, full) in sorted {
+            if marker.is_empty() || marker == full || !text.contains(marker.as_str()) {
+                continue;
+            }
+            let mut out = String::with_capacity(text.len());
+            let mut pos = 0usize;
+            while let Some(rel) = text[pos..].find(marker.as_str()) {
+                let start = pos + rel;
+                let end = start + marker.len();
+                let before = text[..start].chars().next_back();
+                let after = text[end..].chars().next();
+                if is_mention_lead(before) && is_mention_trail(after) {
+                    out.push_str(&text[pos..start]);
+                    if out.len().saturating_add(full.len()) > composer::INPUT_LIMIT {
+                        return None;
+                    }
+                    out.push_str(full);
+                    pos = end;
+                } else {
+                    out.push_str(&text[pos..end]);
+                    pos = end;
+                }
+            }
+            out.push_str(&text[pos..]);
+            if out.len() > composer::INPUT_LIMIT {
+                return None;
+            }
+            text = out;
+        }
+    }
+    for (marker, content) in pastes {
+        let count = text.matches(marker).count();
+        let length = text
+            .len()
+            .saturating_sub(count * marker.len())
+            .saturating_add(count.saturating_mul(content.len()));
+        if length > composer::INPUT_LIMIT {
+            return None;
+        }
+        text = text.replace(marker, content);
+    }
+    Some(text)
+}
+
 #[derive(Default)]
 pub(super) struct Draft {
     pub text: String,
@@ -40,6 +114,7 @@ pub(super) struct Draft {
     saved: String,
     pastes: Vec<(String, String)>,
     paste_sequence: u64,
+    mentions: Vec<(String, String)>,
     attachments: Vec<DraftAttachment>,
 }
 impl Draft {
@@ -53,7 +128,7 @@ impl Draft {
             self.limit_reached = true;
             return false;
         }
-        if !self.pastes.is_empty() {
+        if !self.pastes.is_empty() || !self.mentions.is_empty() {
             let mut candidate = self.text.clone();
             candidate.replace_range(range.clone(), text);
             if self.resolve(candidate).is_none() {
@@ -67,22 +142,82 @@ impl Draft {
         self.revision += 1;
         true
     }
+    pub fn insert_mention(&mut self, range: std::ops::Range<usize>, full_path: &str) -> bool {
+        self.mentions
+            .retain(|(marker, _)| self.text.contains(marker));
+        let full_token = format!("@{full_path}");
+        let marker = self.unique_mention_marker(full_path, &full_token);
+        let trailing_space = !self
+            .text
+            .get(range.end..)
+            .and_then(|rest| rest.chars().next())
+            .is_some_and(char::is_whitespace);
+        let replacement = if trailing_space {
+            format!("{marker} ")
+        } else {
+            marker.clone()
+        };
+        if marker != full_token {
+            let mut probe = self.mentions.clone();
+            if !probe.iter().any(|(m, f)| m == &marker && f == &full_token) {
+                probe.push((marker.clone(), full_token.clone()));
+            }
+            let mut candidate = self.text.clone();
+            candidate.replace_range(range.clone(), &replacement);
+            if expand_mentions_and_pastes(candidate, &self.pastes, &probe).is_none() {
+                self.limit_reached = true;
+                return false;
+            }
+        }
+        if !self.replace(range, &replacement) {
+            return false;
+        }
+        if marker != full_token
+            && !self
+                .mentions
+                .iter()
+                .any(|(m, f)| m == &marker && f == &full_token)
+        {
+            self.mentions.push((marker, full_token));
+        }
+        self.history_index = None;
+        true
+    }
+    fn unique_mention_marker(&self, full_path: &str, full_token: &str) -> String {
+        if let Some((existing, _)) = self.mentions.iter().find(|(_, full)| full == full_token) {
+            return existing.clone();
+        }
+        let trailing_slash = full_path.ends_with('/');
+        let trimmed = full_path.trim_end_matches('/');
+        let parts: Vec<&str> = trimmed
+            .split(['/', '\\'])
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.is_empty() {
+            return full_token.to_owned();
+        }
+        for take in 1..=parts.len() {
+            let tail = parts[parts.len() - take..].join("/");
+            let candidate = if trailing_slash {
+                format!("@{tail}/")
+            } else {
+                format!("@{tail}")
+            };
+            let collides = self
+                .mentions
+                .iter()
+                .any(|(m, f)| m == &candidate && f != full_token);
+            if !collides {
+                return candidate;
+            }
+        }
+        full_token.to_owned()
+    }
     pub fn resolved_text(&self) -> Option<String> {
         self.resolve(self.text.clone())
     }
-    fn resolve(&self, mut text: String) -> Option<String> {
-        for (marker, content) in &self.pastes {
-            let count = text.matches(marker).count();
-            let length = text
-                .len()
-                .saturating_sub(count * marker.len())
-                .saturating_add(count.saturating_mul(content.len()));
-            if length > composer::INPUT_LIMIT {
-                return None;
-            }
-            text = text.replace(marker, content);
-        }
-        Some(text)
+    fn resolve(&self, text: String) -> Option<String> {
+        expand_mentions_and_pastes(text, &self.pastes, &self.mentions)
     }
     pub fn active_attachments(&self) -> Vec<bob::kernel::ImageAttachment> {
         let mut active: Vec<(usize, &DraftAttachment)> = self
@@ -199,6 +334,7 @@ impl Draft {
         self.history_index = None;
         self.saved.clear();
         self.pastes.clear();
+        self.mentions.clear();
         self.attachments.clear();
     }
     fn forget_history(&mut self) {
@@ -859,11 +995,14 @@ pub(super) struct App {
     files: Vec<String>,
     files_loading: bool,
     files_loaded: bool,
+    files_loaded_at: Option<std::time::Instant>,
     workspace_epoch: u64,
     workspace_loading: bool,
     workspace_loaded: bool,
     pub sidebar: bool,
     pub sidebar_scroll: usize,
+    pub sidebar_area: Rect,
+    pub sidebar_follow_selected: bool,
     pub show_todos: bool,
     pub focus: Focus,
     pub focus_epoch: u64,
@@ -1015,7 +1154,7 @@ impl App {
             panes: HashMap::new(),
             inline_cache: Default::default(),
             loading_draft: Draft::default(),
-            status: "Initializing Copilot and kernel; you can type while loading.".into(),
+            status: "Initializing provider and kernel; you can type while loading.".into(),
             startup_error: None,
             startup_notice: None,
             database: None,
@@ -1037,11 +1176,14 @@ impl App {
             files: Vec::new(),
             files_loading: false,
             files_loaded: false,
+            files_loaded_at: None,
             workspace_epoch: 0,
             workspace_loading: false,
             workspace_loaded: false,
             sidebar: false,
             sidebar_scroll: 0,
+            sidebar_area: Rect::default(),
+            sidebar_follow_selected: true,
             show_todos: true,
             focus: Focus::Composer,
             focus_epoch: 0,
@@ -1065,6 +1207,7 @@ impl App {
         self.dismiss_picker();
         self.workspace = Some(workspace);
         self.sidebar_scroll = 0;
+        self.sidebar_follow_selected = true;
         self.branch = None;
         self.model = (!model.is_empty()).then_some(model);
         self.workspace_epoch += 1;
@@ -1073,6 +1216,7 @@ impl App {
         self.files.clear();
         self.files_loading = false;
         self.files_loaded = false;
+        self.files_loaded_at = None;
         self.custom_commands.clear();
         self.refresh_completion();
     }
@@ -1171,7 +1315,10 @@ impl App {
         accepted
     }
     fn load_workspace(&mut self, jobs: &mut JoinSet<Reply>) {
-        if !self.files_loading && !self.files_loaded && self.workspace_loaded {
+        let files_stale = self
+            .files_loaded_at
+            .is_some_and(|at| at.elapsed() >= Duration::from_secs(15));
+        if !self.files_loading && (!self.files_loaded || files_stale) && self.workspace_loaded {
             let has_token =
                 completion::at_token(self.pane().map_or(&self.loading_draft, |pane| &pane.draft))
                     .is_some();
@@ -1234,6 +1381,7 @@ impl App {
         if self.selected.as_ref().and_then(session) != session(&id) {
             self.sidebar_scroll = 0;
         }
+        self.sidebar_follow_selected = true;
         if let Some(session) = session(&id).cloned() {
             self.titles.select(session);
         }
@@ -2835,8 +2983,10 @@ impl App {
                 }
             }
             Focus::Sidebar => match key.code {
-                KeyCode::Up => self.cycle(-1),
-                KeyCode::Down => self.cycle(1),
+                KeyCode::Up | KeyCode::Char('k') => self.cycle(-1),
+                KeyCode::Down | KeyCode::Char('j') => self.cycle(1),
+                KeyCode::PageUp => self.cycle(-5),
+                KeyCode::PageDown => self.cycle(5),
                 KeyCode::Enter => self.focus = Focus::Composer,
                 _ => {}
             },
@@ -3026,7 +3176,12 @@ impl App {
                     self.complete();
                 }
                 Some(HitAction::Picker(index)) if self.focus == Focus::Composer => {
-                    if let Some(picker) = self.picker.as_mut() {
+                    let confirm = self.picker.as_ref().is_some_and(|picker| {
+                        index < picker.items.len() && picker.selected == index
+                    });
+                    if confirm {
+                        self.confirm_picker(jobs);
+                    } else if let Some(picker) = self.picker.as_mut() {
                         if index < picker.items.len() {
                             picker.selected = index;
                             self.preview_theme();
@@ -3035,11 +3190,9 @@ impl App {
                 }
                 Some(HitAction::Thread(id)) => {
                     self.select(id);
-                    self.focus = if self.sidebar {
-                        Focus::Sidebar
-                    } else {
-                        Focus::Composer
-                    };
+                    if self.focus == Focus::Sidebar {
+                        self.focus = Focus::Composer;
+                    }
                 }
                 Some(HitAction::Question) => {
                     self.invalidate_control_focus();
@@ -3115,7 +3268,16 @@ impl App {
                 } else {
                     3
                 };
-                if matches!(action, Some(HitAction::Permission)) {
+                if self.sidebar && self.sidebar_area.contains((mouse.column, mouse.row).into()) {
+                    let total = self.visible_threads().len();
+                    let height = self.sidebar_area.height.saturating_sub(4) as usize;
+                    let max_scroll = total.saturating_sub(height);
+                    self.sidebar_scroll = self
+                        .sidebar_scroll
+                        .saturating_add_signed(delta as isize)
+                        .min(max_scroll);
+                    self.sidebar_follow_selected = false;
+                } else if matches!(action, Some(HitAction::Permission)) {
                     if let Some(p) = self.pane_mut().and_then(|p| p.permission.as_mut()) {
                         p.scroll = p.scroll.saturating_add_signed(delta);
                     }
@@ -3298,6 +3460,7 @@ impl App {
                 self.files = files;
                 self.files_loading = false;
                 self.files_loaded = true;
+                self.files_loaded_at = Some(std::time::Instant::now());
                 self.refresh_completion();
             }
             Reply::Preview(preview) => {
@@ -3454,6 +3617,11 @@ impl App {
                         }
                         if pane.question.is_none() && pane.plan.is_none() {
                             pane.prompt_backgrounded = false;
+                        }
+                        if self.selected.as_ref() == Some(&thread)
+                            && !context.profile.model.is_empty()
+                        {
+                            self.model = Some(context.profile.model.clone());
                         }
                         pane.context = Some(context);
                         pane.controls = Some(controls);
@@ -3784,6 +3952,9 @@ impl App {
                             }
                             Outcome::PermissionsUpdated(receipt) => {
                                 self.sequence_floor = self.sequence_floor.max(receipt.sequence);
+                                if submitted.trim() == "/plan" {
+                                    pane.notify_current(receipt.detail);
+                                }
                                 pane.receipt = None;
                                 pane.invalidate_metadata();
                             }

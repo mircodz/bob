@@ -1029,10 +1029,17 @@ fn entry_rows_with_attempt(
             let body_width = width.saturating_sub(BAND_INSET * 2 + 4).max(1) as usize;
             let mut next_line = 0usize;
             if !entry.text.is_empty() {
+                let mut in_fence = false;
                 for (line, source) in safe(&entry.text).split('\n').enumerate() {
-                    for (offset, mut content) in
-                        prose_wrap(&Line::styled(source.to_owned(), text()), body_width)
-                    {
+                    if source.trim_start().starts_with("```") {
+                        in_fence = !in_fence;
+                    }
+                    let styled_line = if in_fence {
+                        Line::styled(source.to_owned(), text())
+                    } else {
+                        format_submission_line(source)
+                    };
+                    for (offset, mut content) in prose_wrap(&styled_line, body_width) {
                         let marker = if line == 0 && offset == 0 {
                             "› "
                         } else {
@@ -1984,6 +1991,64 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
         .iter()
         .find(|t| Some(&t.id) == app.selected.as_ref());
     if main.height > 0 {
+        let bar = inset(Rect::new(main.x, main.bottom() - 1, main.width, 1), 3);
+        let waiting_agents = app.waiting_child_threads();
+        let mut hint_segments: Vec<(String, ratatui::style::Color)> = Vec::new();
+        match app.voice_state {
+            super::state::VoiceState::Loading => {
+                hint_segments.push(("◌ loading voice".into(), Palette::DIM()));
+            }
+            super::state::VoiceState::Listening => {
+                hint_segments.push((
+                    "● recording · ^R stop · esc cancel".into(),
+                    Palette::ERROR(),
+                ));
+            }
+            super::state::VoiceState::Transcribing => {
+                hint_segments.push(("◌ transcribing".into(), Palette::DIM()));
+            }
+            _ => {}
+        }
+        if app.has_child_threads() {
+            if waiting_agents > 0 {
+                hint_segments.push((
+                    format!("^T agents ({waiting_agents} waiting)"),
+                    Palette::WARN(),
+                ));
+            } else {
+                hint_segments.push(("^T agents".into(), Palette::FAINT()));
+            }
+        }
+        if app
+            .pane()
+            .and_then(|pane| pane.controls.as_ref())
+            .is_some_and(|controls| !controls.todos.is_empty())
+        {
+            hint_segments.push((
+                if app.show_todos {
+                    "^L hide todos".into()
+                } else {
+                    "^L show todos".into()
+                },
+                Palette::FAINT(),
+            ));
+        }
+        let mut hint_spans: Vec<Span<'static>> = Vec::new();
+        for (idx, (segment, color)) in hint_segments.into_iter().enumerate() {
+            if idx > 0 {
+                hint_spans.push(Span::styled("  ", text().fg(Palette::FAINT())));
+            }
+            hint_spans.push(Span::styled(segment, text().fg(color)));
+        }
+        let hint_line = Line::from(hint_spans);
+        let hint_width = hint_line.width();
+        let reserve = if hint_width > 0 && hint_width + 24 <= bar.width as usize {
+            hint_width as u16 + 2
+        } else {
+            0
+        };
+        let left_budget = bar.width.saturating_sub(reserve) as usize;
+
         let mut spans = Vec::new();
         let separator = || Span::styled("  ", text().fg(Palette::FAINT()));
         if let Some(thread) = selected {
@@ -2036,32 +2101,24 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
                     text().fg(Palette::DIM()),
                 ));
             }
+            if let Some((model_label, effort_label)) = status_model_badge(app) {
+                spans.push(separator());
+                spans.push(Span::styled(safe(&model_label), text().fg(Palette::DIM())));
+                if let Some(effort) = effort_label {
+                    spans.push(Span::styled(
+                        format!(" · {effort}"),
+                        text().fg(Palette::FAINT()),
+                    ));
+                }
+            }
         } else {
             spans.push(Span::styled("loading", text().fg(Palette::DIM())));
         }
-        if let Some(workspace) = &app.workspace {
-            let workspace = dunce::simplified(workspace);
-            spans.push(separator());
-            spans.push(Span::styled(
-                safe(
-                    &std::env::home_dir()
-                        .and_then(|home| {
-                            workspace.strip_prefix(home).ok().map(|rest| {
-                                if rest.as_os_str().is_empty() {
-                                    "~".to_owned()
-                                } else {
-                                    format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display())
-                                }
-                            })
-                        })
-                        .unwrap_or_else(|| workspace.display().to_string()),
-                ),
-                text().fg(Palette::ACCENT()),
-            ));
-        }
+
+        let mut tail_spans: Vec<Span<'static>> = Vec::new();
         if let Some(branch) = &app.branch {
-            spans.push(separator());
-            spans.push(Span::styled(
+            tail_spans.push(separator());
+            tail_spans.push(Span::styled(
                 format!("⎇ {}", safe(branch)),
                 text().fg(Palette::LINK()),
             ));
@@ -2078,48 +2135,37 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
                     Health::Ready => ("●", name, Palette::OK()),
                     Health::Failed(_) => ("●", name, Palette::ERROR()),
                 };
-                spans.push(separator());
-                spans.push(Span::styled(
+                tail_spans.push(separator());
+                tail_spans.push(Span::styled(
                     format!("{glyph} {}", safe(&label)),
                     text().fg(color),
                 ));
             }
         }
-        let bar = inset(Rect::new(main.x, main.bottom() - 1, main.width, 1), 3);
-        let mut hint = String::new();
-        match app.voice_state {
-            super::state::VoiceState::Loading => hint.push_str("◌ loading voice  "),
-            super::state::VoiceState::Listening => {
-                hint.push_str("● recording · ^R stop · esc cancel  ")
-            }
-            super::state::VoiceState::Transcribing => hint.push_str("◌ transcribing  "),
-            _ => {}
+        if let Some(workspace) = &app.workspace {
+            let workspace = dunce::simplified(workspace);
+            let full_ws = safe(
+                &std::env::home_dir()
+                    .and_then(|home| {
+                        workspace.strip_prefix(home).ok().map(|rest| {
+                            if rest.as_os_str().is_empty() {
+                                "~".to_owned()
+                            } else {
+                                format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display())
+                            }
+                        })
+                    })
+                    .unwrap_or_else(|| workspace.display().to_string()),
+            );
+            let used_width =
+                Line::from(spans.clone()).width() + Line::from(tail_spans.clone()).width() + 2;
+            let ws_budget = left_budget.saturating_sub(used_width).max(12);
+            let shown_ws = fit_left_path(&full_ws, ws_budget);
+            spans.push(separator());
+            spans.push(Span::styled(shown_ws, text().fg(Palette::ACCENT())));
         }
-        let waiting_agents = app.waiting_child_threads();
-        if app.has_child_threads() {
-            if waiting_agents > 0 {
-                hint.push_str(&format!("^T agents ({waiting_agents} waiting)  "));
-            } else {
-                hint.push_str("^T agents  ");
-            }
-        }
-        if app
-            .pane()
-            .and_then(|pane| pane.controls.as_ref())
-            .is_some_and(|controls| !controls.todos.is_empty())
-        {
-            hint.push_str(if app.show_todos {
-                "^L hide todos"
-            } else {
-                "^L show todos"
-            });
-        }
-        let hint_width = hint.chars().count();
-        let reserve = if hint_width + 24 <= bar.width as usize {
-            hint_width as u16 + 2
-        } else {
-            0
-        };
+        spans.extend(tail_spans);
+
         frame.render_widget(
             Paragraph::new(Line::from(spans)),
             Rect {
@@ -2129,21 +2175,19 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
         );
         if reserve > 0 {
             frame.render_widget(
-                Paragraph::new(hint.as_str()).style(text().fg(
-                    if app.voice_state == super::state::VoiceState::Listening {
-                        Palette::ERROR()
-                    } else if waiting_agents > 0 {
-                        Palette::WARN()
-                    } else {
-                        Palette::FAINT()
-                    },
-                )),
-                Rect::new(bar.right() - hint_width as u16, bar.y, hint_width as u16, 1),
+                Paragraph::new(hint_line),
+                Rect::new(
+                    bar.right().saturating_sub(hint_width as u16),
+                    bar.y,
+                    (hint_width as u16).min(bar.width),
+                    1,
+                ),
             );
         }
     }
     if side > 0 {
         let sidebar = Rect::new(main.right(), area.y, side, area.height);
+        app.sidebar_area = sidebar;
         let bg = Style::default().bg(Palette::INPUT_BG());
         frame.render_widget(ratatui::widgets::Clear, sidebar);
         frame.render_widget(Block::default().style(bg), sidebar);
@@ -2181,10 +2225,13 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
             .position(|t| Some(&t.id) == app.selected.as_ref())
             .unwrap_or(0);
         let height = sidebar.height.saturating_sub(4) as usize;
+        let max_scroll = threads.len().saturating_sub(height);
         let start = if height == 0 {
             0
-        } else {
+        } else if app.sidebar_follow_selected {
             bob::ui::widgets::keep_visible(app.sidebar_scroll, selected, height, threads.len())
+        } else {
+            app.sidebar_scroll.min(max_scroll)
         };
         for (y, thread) in threads.into_iter().skip(start).take(height).enumerate() {
             let (color, done) = sidebar_thread_style(thread);
@@ -2221,10 +2268,12 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
             .as_ref()
             .map_or("^X stop", |thread| app.toggle_hint(thread));
         lines.push(Line::styled(
-            format!("  ↑↓ select · {toggle} · esc main · ⌃t close"),
+            format!("  ↑↓/jk select · {toggle} · esc main · ^T close"),
             bg.fg(Palette::FAINT()),
         ));
         frame.render_widget(Paragraph::new(lines).style(bg), inset(sidebar, 1));
+    } else {
+        app.sidebar_area = Rect::default();
     }
     if app.focus == Focus::Composer && app.picker.is_none() && !app.completion.items.is_empty() {
         let height = (app.completion.items.len() as u16).min(composer.y.saturating_sub(main.y));
@@ -2240,16 +2289,18 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
         );
         frame.render_widget(ratatui::widgets::Clear, menu);
         frame.render_widget(Block::default().style(text().bg(Palette::POPUP_BG())), menu);
+        let max_inner = menu.width.saturating_sub(3) as usize;
         let label_width = app
             .completion
             .items
             .iter()
             .skip(start)
             .take(height as usize)
-            .map(|item| safe(&item.label).chars().count())
+            .map(|item| unicode_width::UnicodeWidthStr::width(safe(&item.label).as_str()))
             .max()
             .unwrap_or(8)
-            .max(8);
+            .max(8)
+            .min(max_inner);
         for (row, (index, item)) in app
             .completion
             .items
@@ -2275,16 +2326,25 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
                 text().fg(Palette::ACCENT()).bg(bg),
             )];
             if app.completion.kind == Some(completion::Kind::File) {
-                spans.push(Span::styled(safe(&item.label), command_style));
+                let label = fit_left_path(&safe(&item.label), max_inner);
+                spans.push(Span::styled(label, command_style));
             } else {
+                let raw_label = safe(&item.label);
+                let label = bob::ui::widgets::fit_text(&raw_label, label_width);
+                let pad = label_width
+                    .saturating_sub(unicode_width::UnicodeWidthStr::width(label.as_str()));
                 spans.push(Span::styled(
-                    format!("{:<width$}", safe(&item.label), width = label_width),
+                    format!("{label}{}", " ".repeat(pad)),
                     command_style,
                 ));
-                spans.push(Span::styled(
-                    format!("  {}", safe(&item.description)),
-                    text().fg(Palette::FAINT()).bg(bg),
-                ));
+                let desc_budget = max_inner.saturating_sub(label_width + 2);
+                if desc_budget > 0 {
+                    let desc = bob::ui::widgets::fit_text(&safe(&item.description), desc_budget);
+                    spans.push(Span::styled(
+                        format!("  {desc}"),
+                        text().fg(Palette::FAINT()).bg(bg),
+                    ));
+                }
             }
             let line = Line::from(spans);
             let rect = Rect::new(menu.x, menu.y + row as u16, menu.width, 1);
@@ -2384,4 +2444,117 @@ pub(super) fn sidebar_depths(
         depths.insert(thread.id.clone(), depth);
     }
     depths
+}
+
+fn format_submission_line(source: &str) -> Line<'static> {
+    if !source.contains('@') {
+        return Line::styled(source.to_owned(), text());
+    }
+    let mut spans = Vec::new();
+    let mut cursor = 0usize;
+    let bytes = source.as_bytes();
+    while let Some(rel) = source[cursor..].find('@') {
+        let at = cursor + rel;
+        let valid_lead = source[..at].chars().next_back().is_none_or(|c| {
+            c.is_whitespace() || matches!(c, '(' | '[' | '{' | ',' | ':' | ';' | '"' | '\'' | '`')
+        });
+        let rest = &source[at + 1..];
+        let token_len = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '}' | '"' | '\'' | '`'))
+            .unwrap_or(rest.len());
+        let token = &rest[..token_len];
+        let trimmed = token.trim_end_matches(['.', ',', '!', '?', ';', ':']);
+        let looks_like_file = !trimmed.is_empty()
+            && (trimmed.contains('/')
+                || trimmed.contains('\\')
+                || trimmed.rsplit_once('.').is_some_and(|(stem, ext)| {
+                    !stem.is_empty()
+                        && !ext.is_empty()
+                        && ext.len() <= 10
+                        && ext.chars().all(|c| c.is_ascii_alphanumeric())
+                }));
+        if valid_lead && looks_like_file {
+            if at > cursor {
+                spans.push(Span::styled(source[cursor..at].to_owned(), text()));
+            }
+            let is_dir = trimmed.ends_with('/') || trimmed.ends_with('\\');
+            let clean = trimmed.trim_end_matches(['/', '\\']);
+            let base = clean.rsplit(['/', '\\']).next().unwrap_or(clean);
+            let display = if is_dir {
+                format!("@{base}/")
+            } else {
+                format!("@{base}")
+            };
+            spans.push(Span::styled(display, text().fg(Palette::ACCENT())));
+            cursor = at + 1 + trimmed.len();
+        } else {
+            let next = (at + 1).min(bytes.len());
+            spans.push(Span::styled(source[cursor..next].to_owned(), text()));
+            cursor = next;
+        }
+    }
+    if cursor < source.len() {
+        spans.push(Span::styled(source[cursor..].to_owned(), text()));
+    }
+    if spans.is_empty() {
+        Line::styled(source.to_owned(), text())
+    } else {
+        Line::from(spans)
+    }
+}
+
+fn status_model_badge(app: &App) -> Option<(String, Option<&'static str>)> {
+    let profile = app
+        .pane()
+        .and_then(|pane| pane.context.as_ref())
+        .map(|c| &c.profile);
+    let raw_model = profile
+        .map(|p| p.model.as_str())
+        .filter(|m| !m.is_empty())
+        .or(app.model.as_deref())
+        .filter(|m| !m.is_empty())?;
+    let single_provider = app.provider.as_ref().and_then(|provider| {
+        let models = provider.models();
+        let mut iter = models.iter().map(|m| m.id.split_once(':'));
+        let (first, _) = iter.next()??;
+        (!first.is_empty() && iter.all(|pair| matches!(pair, Some((p, _)) if p == first)))
+            .then(|| first.to_owned())
+    });
+    let display = single_provider
+        .as_deref()
+        .and_then(|prefix| raw_model.strip_prefix(prefix)?.strip_prefix(':'))
+        .unwrap_or(raw_model)
+        .to_owned();
+    let effort = profile.and_then(|p| {
+        (p.reasoning != bob::types::ReasoningEffort::Off).then_some(p.reasoning.label())
+    });
+    Some((display, effort))
+}
+
+fn fit_left_path(path: &str, max_width: usize) -> String {
+    use unicode_width::UnicodeWidthStr;
+    if max_width == 0 || path.width() <= max_width {
+        return path.to_owned();
+    }
+    if max_width == 1 {
+        return "…".to_owned();
+    }
+    let budget = max_width - 1;
+    let mut width = 0usize;
+    let mut start = path.len();
+    for (idx, ch) in path.char_indices().rev() {
+        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if width + w > budget {
+            break;
+        }
+        width += w;
+        start = idx;
+    }
+    let tail = &path[start..];
+    if let Some(slash) = tail.find(['/', '\\']) {
+        if slash + 1 < tail.len() && tail[slash..].width() >= budget / 2 {
+            return format!("…{}", &tail[slash..]);
+        }
+    }
+    format!("…{tail}")
 }

@@ -1,8 +1,11 @@
 use super::{
     state::Draft,
-    style::{safe, wrap},
+    style::{safe, wrap, Palette},
 };
-use ratatui::text::Line;
+use ratatui::{
+    style::Style,
+    text::{Line, Span},
+};
 use std::sync::Arc;
 
 pub(super) const INPUT_LIMIT: usize = 64 * 1024;
@@ -15,6 +18,59 @@ pub(super) struct Layout {
     pub rows: Vec<Line<'static>>,
     pub cursor_row: usize,
     pub cursor_col: usize,
+}
+
+fn style_composer_line(logical: &str) -> Line<'static> {
+    if !logical.contains('@') {
+        return Line::raw(logical.to_owned());
+    }
+    let mut spans = Vec::new();
+    let mut cursor = 0usize;
+    let bytes = logical.as_bytes();
+    while let Some(rel) = logical[cursor..].find('@') {
+        let at = cursor + rel;
+        let valid_lead = logical[..at].chars().next_back().is_none_or(|c| {
+            c.is_whitespace() || matches!(c, '(' | '[' | '{' | ',' | ':' | ';' | '"' | '\'' | '`')
+        });
+        let rest = &logical[at + 1..];
+        let token_len = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '}' | '"' | '\'' | '`'))
+            .unwrap_or(rest.len());
+        let token = &rest[..token_len];
+        let trimmed = token.trim_end_matches(['.', ',', '!', '?', ';', ':']);
+        let looks_like_file = !trimmed.is_empty()
+            && (trimmed.contains('/')
+                || trimmed.contains('\\')
+                || trimmed.rsplit_once('.').is_some_and(|(stem, ext)| {
+                    !stem.is_empty()
+                        && !ext.is_empty()
+                        && ext.len() <= 10
+                        && ext.chars().all(|c| c.is_ascii_alphanumeric())
+                }));
+        if valid_lead && looks_like_file {
+            if at > cursor {
+                spans.push(Span::raw(logical[cursor..at].to_owned()));
+            }
+            let end = at + 1 + trimmed.len();
+            spans.push(Span::styled(
+                logical[at..end].to_owned(),
+                Style::default().fg(Palette::ACCENT()),
+            ));
+            cursor = end;
+        } else {
+            let next = (at + 1).min(bytes.len());
+            spans.push(Span::raw(logical[cursor..next].to_owned()));
+            cursor = next;
+        }
+    }
+    if cursor < logical.len() {
+        spans.push(Span::raw(logical[cursor..].to_owned()));
+    }
+    if spans.is_empty() {
+        Line::raw(logical.to_owned())
+    } else {
+        Line::from(spans)
+    }
 }
 
 pub(super) fn layout(draft: &mut Draft, width: usize) -> Arc<Layout> {
@@ -31,7 +87,7 @@ pub(super) fn layout(draft: &mut Draft, width: usize) -> Arc<Layout> {
     let mut cursor_col = 0;
     let mut start = 0;
     for logical in clean_draft.split('\n') {
-        let mut wrapped = wrap(&Line::raw(logical.to_owned()), width);
+        let mut wrapped = wrap(&style_composer_line(logical), width);
         if wrapped
             .last()
             .is_some_and(|(_, line)| line.width() == width)

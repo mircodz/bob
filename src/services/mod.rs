@@ -215,6 +215,14 @@ impl Services {
         self.lsp.statuses()
     }
 
+    pub fn reload_lsp(
+        &self,
+        configs: &[crate::core::config::LspServerConfig],
+        force_target: Option<&str>,
+    ) -> Vec<(String, crate::core::lsp::Health)> {
+        self.lsp.reload(configs, force_target)
+    }
+
     pub fn notify_changed(&self, path: &Path) {
         self.lsp.notify_changed(path);
     }

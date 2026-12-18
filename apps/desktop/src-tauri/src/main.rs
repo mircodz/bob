@@ -11,9 +11,10 @@ use bob::kernel::{
 use bridge::DesktopState;
 use dto::{
     BootstrapDto, ClipboardImageDto, ClipboardReadDto, ConfigFileDto, ConfigFileWriteResultDto,
-    GitStatusDto, ImageAttachmentInput, McpSnapshotDto, MemorySnapshotDto, OpenedSessionDto,
-    PreviewSessionDto, ProviderAuthStatusDto, ProviderLoginStartDto, SaveMcpServerInput,
-    SessionListDto, TraceManifestDto, VoiceStatusDto, WorkspaceDirEntryDto, WorkspaceFileDto,
+    GitStatusDto, ImageAttachmentInput, LspSnapshotDto, McpSnapshotDto, MemorySnapshotDto,
+    OpenedSessionDto, PreviewSessionDto, ProviderAuthStatusDto, ProviderLoginStartDto,
+    SaveLspServerInput, SaveMcpServerInput, SessionListDto, TraceManifestDto, VoiceStatusDto,
+    WorkspaceDirEntryDto, WorkspaceFileDto,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -883,6 +884,61 @@ async fn reload_mcp_servers(
 }
 
 #[tauri::command]
+async fn list_lsp_servers(
+    state: State<'_, Arc<DesktopState>>,
+    workspace: Option<String>,
+    session_id: Option<String>,
+) -> CmdResult<LspSnapshotDto> {
+    state
+        .list_lsp_servers(workspace, session_id)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn save_lsp_server(
+    app: AppHandle,
+    state: State<'_, Arc<DesktopState>>,
+    input: SaveLspServerInput,
+    workspace: Option<String>,
+    session_id: Option<String>,
+) -> CmdResult<LspSnapshotDto> {
+    state
+        .save_lsp_server(&app, input, workspace, session_id)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn remove_lsp_server(
+    app: AppHandle,
+    state: State<'_, Arc<DesktopState>>,
+    name: String,
+    scope: String,
+    workspace: Option<String>,
+    session_id: Option<String>,
+) -> CmdResult<LspSnapshotDto> {
+    state
+        .remove_lsp_server(&app, name, scope, workspace, session_id)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn reload_lsp_servers(
+    app: AppHandle,
+    state: State<'_, Arc<DesktopState>>,
+    server_name: Option<String>,
+    workspace: Option<String>,
+    session_id: Option<String>,
+) -> CmdResult<LspSnapshotDto> {
+    state
+        .reload_lsp_servers(&app, server_name, workspace, session_id)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
 async fn read_config_file(
     state: State<'_, Arc<DesktopState>>,
     path: String,
@@ -893,6 +949,7 @@ async fn read_config_file(
 
 #[tauri::command]
 async fn write_config_file(
+    app: AppHandle,
     state: State<'_, Arc<DesktopState>>,
     path: String,
     content: String,
@@ -901,7 +958,7 @@ async fn write_config_file(
     session_id: Option<String>,
 ) -> CmdResult<ConfigFileWriteResultDto> {
     state
-        .write_config_file(path, content, workspace, reload_server, session_id)
+        .write_config_file(&app, path, content, workspace, reload_server, session_id)
         .await
         .map_err(err)
 }
@@ -1146,6 +1203,10 @@ fn main() {
             save_mcp_server,
             remove_mcp_server,
             reload_mcp_servers,
+            list_lsp_servers,
+            save_lsp_server,
+            remove_lsp_server,
+            reload_lsp_servers,
             read_config_file,
             write_config_file,
             pty_spawn,

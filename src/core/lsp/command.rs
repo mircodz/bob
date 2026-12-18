@@ -1,5 +1,10 @@
 use std::path::{Path, PathBuf};
 
+pub fn is_command_available(command: &str) -> bool {
+    let resolved = resolve_command(command);
+    is_executable(&resolved)
+}
+
 pub(super) fn resolve_command(command: &str) -> PathBuf {
     let path_dirs = std::env::var_os("PATH")
         .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())

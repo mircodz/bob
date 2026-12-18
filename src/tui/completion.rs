@@ -84,7 +84,7 @@ impl Completion {
         let kind = self.kind?;
         let accepted = match kind {
             Kind::Slash => draft.replace(0..draft.text.len(), &item.label),
-            Kind::File => draft.replace(self.at?..draft.cursor, &format!("@{}", item.label)),
+            Kind::File => draft.insert_mention(self.at?..draft.cursor, &item.label),
         };
         if !accepted {
             return None;
@@ -153,6 +153,7 @@ fn slash_argument_items(text: &str, jobs: &[bob::kernel::JobSummary]) -> Option<
         "/stats" => [
             ("/stats 7d", "usage over the last 7 days"),
             ("/stats 30d", "usage over the last 30 days"),
+            ("/stats 90d", "usage over the last 90 days"),
             ("/stats all", "all-time usage statistics"),
         ]
         .into_iter()
@@ -161,6 +162,20 @@ fn slash_argument_items(text: &str, jobs: &[bob::kernel::JobSummary]) -> Option<
             description: description.into(),
         })
         .collect(),
+        "/mcp" => [("/mcp reload", "reload configured MCP servers")]
+            .into_iter()
+            .map(|(label, description)| Item {
+                label: label.into(),
+                description: description.into(),
+            })
+            .collect(),
+        "/lsp" => [("/lsp reload", "reload configured language servers")]
+            .into_iter()
+            .map(|(label, description)| Item {
+                label: label.into(),
+                description: description.into(),
+            })
+            .collect(),
         "/reasoning" => [
             ("/reasoning off", "disable extended thinking"),
             ("/reasoning low", "light reasoning effort"),
@@ -193,7 +208,11 @@ fn slash_argument_items(text: &str, jobs: &[bob::kernel::JobSummary]) -> Option<
 pub(super) fn at_token(draft: &Draft) -> Option<(usize, &str)> {
     for (offset, ch) in draft.text[..draft.cursor].char_indices().rev() {
         if ch == '@' {
-            return Some((offset, &draft.text[offset + 1..draft.cursor]));
+            let valid_boundary = draft.text[..offset].chars().next_back().is_none_or(|prev| {
+                prev.is_whitespace()
+                    || matches!(prev, '(' | '[' | '{' | ',' | ':' | ';' | '"' | '\'' | '`')
+            });
+            return valid_boundary.then_some((offset, &draft.text[offset + 1..draft.cursor]));
         }
         if ch.is_whitespace() {
             break;
@@ -359,11 +378,11 @@ mod tests {
         let mut draft = Draft::default();
         draft.insert("/");
         completion.refresh(&draft, &[], &[]);
-        assert_eq!(completion.items.len(), 23);
+        assert_eq!(completion.items.len(), 24);
         assert_eq!(completion.items[0].label, "/new");
         assert_eq!(completion.items[2].label, "/unwind");
         assert_eq!(completion.items[5].label, "/stats");
-        assert_eq!(completion.items[22].label, "/exit");
+        assert_eq!(completion.items[23].label, "/exit");
         draft.insert("co");
         completion.refresh(&draft, &[], &[]);
         assert_eq!(
@@ -466,8 +485,12 @@ mod tests {
     }
 
     #[test]
-    fn unicode_file_completion_replaces_only_token_before_cursor() {
-        let files = ["src/界.rs".to_owned(), "other.rs".to_owned()];
+    fn unicode_file_completion_uses_filename_shorthand_and_expands_on_resolve() {
+        let files = [
+            "src/界.rs".to_owned(),
+            "crates/界.rs".to_owned(),
+            "other.rs".to_owned(),
+        ];
         let mut completion = Completion::default();
         let mut draft = Draft::default();
         draft.insert("λ @界 suffix");
@@ -475,9 +498,56 @@ mod tests {
         completion.refresh(&draft, &[], &files);
         assert_eq!(completion.kind, Some(Kind::File));
         assert_eq!(completion.accept(&mut draft), Some(Kind::File));
-        assert_eq!(draft.text, "λ @src/界.rs suffix");
+        // Already followed by whitespace: no duplicate space, filename-only shorthand shown.
+        assert_eq!(draft.text, "λ @界.rs suffix");
         assert_eq!(&draft.text[draft.cursor..], " suffix");
+        assert_eq!(
+            draft.resolved_text().as_deref(),
+            Some("λ @src/界.rs suffix")
+        );
         assert!(completion.items.is_empty());
+
+        // Second file with the same basename disambiguates with parent directory and appends space.
+        draft.cursor = draft.text.len();
+        draft.insert(" @crates/界");
+        completion.refresh(&draft, &[], &files);
+        assert_eq!(completion.accept(&mut draft), Some(Kind::File));
+        assert_eq!(draft.text, "λ @界.rs suffix @crates/界.rs ");
+        assert_eq!(
+            draft.resolved_text().as_deref(),
+            Some("λ @src/界.rs suffix @crates/界.rs ")
+        );
+    }
+
+    #[test]
+    fn at_token_ignores_emails_and_midword_at_signs() {
+        let mut draft = Draft::default();
+        draft.insert("email user@example.com");
+        assert_eq!(at_token(&draft), None);
+
+        let mut draft = Draft::default();
+        draft.insert("check (@src");
+        assert_eq!(at_token(&draft), Some((7, "src")));
+    }
+
+    #[test]
+    fn slash_argument_completion_includes_stats_90d_and_lsp_reload() {
+        let mut completion = Completion::default();
+        let mut draft = Draft::default();
+        draft.insert("/stats ");
+        completion.refresh(&draft, &[], &[]);
+        assert!(completion
+            .items
+            .iter()
+            .any(|item| item.label == "/stats 90d"));
+
+        draft.clear();
+        draft.insert("/lsp ");
+        completion.refresh(&draft, &[], &[]);
+        assert!(completion
+            .items
+            .iter()
+            .any(|item| item.label == "/lsp reload"));
     }
 
     #[test]

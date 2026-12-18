@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   Check,
+  Code2,
   Copy,
   Database,
   KeyRound,
@@ -14,18 +15,19 @@ import {
   Sun,
   X,
 } from "lucide-react";
-import { type RemoteStatusDto } from "../api/tauri";
+import { type LspServerHealthDto, type RemoteStatusDto } from "../api/tauri";
 import type {
   ProviderAuthStatusDto,
   VoiceInstallProgressDto,
   VoiceStatusDto,
 } from "../types/bob";
+import { LspModal } from "./LspModal";
 import { McpModal } from "./McpModal";
 import { ProvidersPanel } from "./ProvidersPanel";
 import { RemoteModal } from "./RemoteModal";
 import { VoiceModal } from "./VoiceModal";
 
-export type SettingsTab = "general" | "providers" | "mcp" | "voice" | "remote";
+export type SettingsTab = "general" | "providers" | "mcp" | "lsp" | "voice" | "remote";
 
 interface SettingsModalProps {
   initialTab?: SettingsTab;
@@ -34,6 +36,7 @@ interface SettingsModalProps {
   databasePath?: string | null;
   workspace?: string | null;
   sessionId?: string | null;
+  lspServers?: LspServerHealthDto[];
   voiceStatus: VoiceStatusDto | null;
   voiceInstallProgress: VoiceInstallProgressDto | null;
   voiceListening: boolean;
@@ -58,6 +61,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   databasePath,
   workspace,
   sessionId,
+  lspServers = [],
   voiceStatus,
   voiceInstallProgress,
   voiceListening,
@@ -107,11 +111,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       .catch(() => {});
   };
 
+  const lspNavDot: "live" | "warn" | "danger" | undefined =
+    lspServers.length === 0
+      ? undefined
+      : lspServers.some((s) => s.state === "failed")
+        ? "danger"
+        : lspServers.some((s) => s.state === "indexing" || s.state === "starting")
+          ? "warn"
+          : "live";
+
   const navItems: Array<{
     id: SettingsTab;
     label: string;
     icon: React.ReactNode;
-    dot?: "live" | "danger";
+    dot?: "live" | "warn" | "danger";
   }> = [
     { id: "general", label: "General", icon: <SlidersHorizontal size={14} /> },
     {
@@ -121,6 +134,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       dot: authStatus && !authStatus.has_any_auth ? "danger" : undefined,
     },
     { id: "mcp", label: "MCP & Config", icon: <Plug size={14} /> },
+    {
+      id: "lsp",
+      label: "LSP",
+      icon: <Code2 size={14} />,
+      dot: lspNavDot,
+    },
     ...(voiceSupported
       ? [
           {
@@ -289,6 +308,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             {tab === "mcp" && (
               <McpModal
+                workspace={workspace}
+                sessionId={sessionId}
+              />
+            )}
+
+            {tab === "lsp" && (
+              <LspModal
                 workspace={workspace}
                 sessionId={sessionId}
               />

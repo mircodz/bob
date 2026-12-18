@@ -117,6 +117,61 @@ export interface SaveMcpServerInput {
   clear_auth?: boolean;
 }
 
+export interface LspServerHealthDto {
+  name: string;
+  state: "starting" | "indexing" | "ready" | "failed";
+  progress: number | null;
+  message: string | null;
+}
+
+export interface LspStatusEventDto {
+  session_id: string;
+  servers: LspServerHealthDto[];
+}
+
+export interface LspServerViewDto {
+  name: string;
+  scope: "global" | "project" | "override";
+  command: string;
+  args: string[];
+  extensions: string[];
+  root: string;
+  command_available: boolean;
+  state: "starting" | "indexing" | "ready" | "failed" | "not_loaded";
+  progress: number | null;
+  message: string | null;
+}
+
+export interface LspPresetDto {
+  name: string;
+  label: string;
+  command: string;
+  args: string[];
+  extensions: string[];
+  root: string;
+  command_available: boolean;
+  detected_in_workspace: boolean;
+  already_configured: boolean;
+}
+
+export interface LspSnapshotDto {
+  global_config_path: string;
+  project_config_path: string | null;
+  has_live_session: boolean;
+  servers: LspServerViewDto[];
+  presets: LspPresetDto[];
+}
+
+export interface SaveLspServerInput {
+  name: string;
+  previous_name?: string | null;
+  scope: "global" | "project" | "override";
+  command: string;
+  args: string[];
+  extensions: string[];
+  root: string;
+}
+
 export interface ConfigFileDto {
   path: string;
   resolved_path: string;
@@ -127,6 +182,7 @@ export interface ConfigFileDto {
 export interface ConfigFileWriteResultDto {
   file: ConfigFileDto;
   mcp: McpSnapshotDto | null;
+  lsp: LspSnapshotDto | null;
 }
 
 export const api = {
@@ -555,6 +611,47 @@ export const api = {
       sessionId: sessionId ?? null,
     }),
 
+  listLspServers: (workspace?: string | null, sessionId?: string | null) =>
+    invoke<LspSnapshotDto>("list_lsp_servers", {
+      workspace: workspace ?? null,
+      sessionId: sessionId ?? null,
+    }),
+
+  saveLspServer: (
+    input: SaveLspServerInput,
+    workspace?: string | null,
+    sessionId?: string | null
+  ) =>
+    invoke<LspSnapshotDto>("save_lsp_server", {
+      input,
+      workspace: workspace ?? null,
+      sessionId: sessionId ?? null,
+    }),
+
+  removeLspServer: (
+    name: string,
+    scope: string,
+    workspace?: string | null,
+    sessionId?: string | null
+  ) =>
+    invoke<LspSnapshotDto>("remove_lsp_server", {
+      name,
+      scope,
+      workspace: workspace ?? null,
+      sessionId: sessionId ?? null,
+    }),
+
+  reloadLspServers: (
+    serverName?: string | null,
+    workspace?: string | null,
+    sessionId?: string | null
+  ) =>
+    invoke<LspSnapshotDto>("reload_lsp_servers", {
+      serverName: serverName ?? null,
+      workspace: workspace ?? null,
+      sessionId: sessionId ?? null,
+    }),
+
   readConfigFile: (path: string, workspace?: string | null) =>
     invoke<ConfigFileDto>("read_config_file", {
       path,
@@ -632,6 +729,11 @@ export const api = {
     handler: (status: SessionStatusEventDto) => void
   ): Promise<UnlistenFn> =>
     listen<SessionStatusEventDto>("bob:session-status", (event) => handler(event.payload)),
+
+  onLspStatus: (
+    handler: (status: LspStatusEventDto) => void
+  ): Promise<UnlistenFn> =>
+    listen<LspStatusEventDto>("bob:lsp-status", (event) => handler(event.payload)),
 
   onVoiceEvent: (handler: (event: VoiceEventDto) => void): Promise<UnlistenFn> =>
     listen<VoiceEventDto>("bob:voice-event", (event) => handler(event.payload)),

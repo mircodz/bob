@@ -4,6 +4,7 @@ mod command;
 mod positions;
 pub(crate) mod transport;
 pub mod workspace_edit;
+pub use command::is_command_available;
 pub use positions::PositionEncoding;
 
 use crate::core::config::LspServerConfig;
@@ -26,6 +27,117 @@ pub enum Health {
     Indexing(Option<u8>),
     Ready,
     Failed(String),
+}
+
+impl Health {
+    pub fn label(&self) -> String {
+        match self {
+            Health::Starting => "starting".to_string(),
+            Health::Indexing(Some(pct)) => format!("indexing {pct}%"),
+            Health::Indexing(None) => "indexing".to_string(),
+            Health::Ready => "ready".to_string(),
+            Health::Failed(reason) => format!("failed: {reason}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct LspPreset {
+    pub name: String,
+    pub label: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub extensions: Vec<String>,
+    pub root: String,
+    pub installed: bool,
+    pub detected_in_workspace: bool,
+}
+
+pub fn detect_presets(workspace: &Path) -> Vec<LspPreset> {
+    struct Spec {
+        name: &'static str,
+        label: &'static str,
+        command: &'static str,
+        args: &'static [&'static str],
+        extensions: &'static [&'static str],
+        markers: &'static [&'static str],
+    }
+    const SPECS: &[Spec] = &[
+        Spec {
+            name: "rust",
+            label: "Rust (rust-analyzer)",
+            command: "rust-analyzer",
+            args: &[],
+            extensions: &["rs"],
+            markers: &["Cargo.toml"],
+        },
+        Spec {
+            name: "ts",
+            label: "TypeScript / JavaScript",
+            command: "typescript-language-server",
+            args: &["--stdio"],
+            extensions: &["ts", "tsx", "js", "jsx", "mjs", "cjs"],
+            markers: &["tsconfig.json", "package.json", "jsconfig.json"],
+        },
+        Spec {
+            name: "python",
+            label: "Python (pyright)",
+            command: "pyright-langserver",
+            args: &["--stdio"],
+            extensions: &["py", "pyi"],
+            markers: &[
+                "pyproject.toml",
+                "requirements.txt",
+                "setup.py",
+                "pyrightconfig.json",
+            ],
+        },
+        Spec {
+            name: "go",
+            label: "Go (gopls)",
+            command: "gopls",
+            args: &[],
+            extensions: &["go"],
+            markers: &["go.mod"],
+        },
+        Spec {
+            name: "cpp",
+            label: "C / C++ (clangd)",
+            command: "clangd",
+            args: &[],
+            extensions: &["c", "cc", "cpp", "cxx", "h", "hpp"],
+            markers: &["compile_commands.json", "CMakeLists.txt", ".clangd"],
+        },
+        Spec {
+            name: "zig",
+            label: "Zig (zls)",
+            command: "zls",
+            args: &[],
+            extensions: &["zig"],
+            markers: &["build.zig"],
+        },
+        Spec {
+            name: "lua",
+            label: "Lua (lua-language-server)",
+            command: "lua-language-server",
+            args: &[],
+            extensions: &["lua"],
+            markers: &[".luarc.json", ".luarc.jsonc"],
+        },
+    ];
+    SPECS
+        .iter()
+        .map(|spec| LspPreset {
+            name: spec.name.to_string(),
+            label: spec.label.to_string(),
+            command: spec.command.to_string(),
+            args: spec.args.iter().map(|s| (*s).to_string()).collect(),
+            extensions: spec.extensions.iter().map(|s| (*s).to_string()).collect(),
+            root: ".".to_string(),
+            installed: command::is_command_available(spec.command),
+            detected_in_workspace: spec.markers.iter().any(|m| workspace.join(m).exists()),
+        })
+        .collect()
 }
 
 #[derive(Clone, Default)]
@@ -605,7 +717,7 @@ fn language_id_for(path: &Path) -> String {
 }
 
 pub struct LspManager {
-    servers: Vec<ServerSlot>,
+    servers: Vec<Arc<ServerSlot>>,
     repo_root: std::path::PathBuf,
     startup: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
@@ -632,14 +744,16 @@ const LSP_RESTART_COOLDOWN: std::time::Duration = std::time::Duration::from_secs
 impl LspManager {
     /// Returns immediately; servers initialize concurrently.
     pub fn start(configs: &[LspServerConfig], repo_root: &Path) -> Arc<LspManager> {
-        let servers = configs
+        let servers: Vec<Arc<ServerSlot>> = configs
             .iter()
-            .map(|cfg| ServerSlot {
-                cfg: cfg.clone(),
-                client: Mutex::new(None),
-                health: Mutex::new(Health::Starting),
-                restart_lock: tokio::sync::Mutex::new(()),
-                last_restart_failure: Mutex::new(None),
+            .map(|cfg| {
+                Arc::new(ServerSlot {
+                    cfg: cfg.clone(),
+                    client: Mutex::new(None),
+                    health: Mutex::new(Health::Starting),
+                    restart_lock: tokio::sync::Mutex::new(()),
+                    last_restart_failure: Mutex::new(None),
+                })
             })
             .collect();
         let mgr = Arc::new(LspManager {
@@ -649,25 +763,81 @@ impl LspManager {
         });
 
         for i in 0..mgr.servers.len() {
-            let weak = Arc::downgrade(&mgr);
-            let cfg = mgr.servers[i].cfg.clone();
-            let repo_root = mgr.repo_root.clone();
-            let task = tokio::spawn(async move {
-                let result = LspClient::start(&cfg, &repo_root).await;
-                let Some(mgr) = weak.upgrade() else { return };
-                let slot = &mgr.servers[i];
-                match result {
-                    Ok(client) => {
-                        *slot.client.lock().unwrap() = Some(client);
-                    }
-                    Err(e) => {
-                        *slot.health.lock().unwrap() = Health::Failed(e.to_string());
-                    }
-                }
-            });
-            mgr.startup.lock().unwrap().push(task);
+            Self::spawn_slot_startup(&mgr, i);
         }
         mgr
+    }
+
+    /// Diff-aware hot reload: keeps healthy unchanged servers running and starts/restarts
+    /// new, modified, failed, or explicitly targeted servers concurrently.
+    /// Pass `force_target = Some("*")` to force-restart all configured servers.
+    pub fn reload(
+        &self,
+        configs: &[LspServerConfig],
+        force_target: Option<&str>,
+    ) -> Arc<LspManager> {
+        let mut servers = Vec::with_capacity(configs.len());
+        let mut to_start = Vec::new();
+        for (i, cfg) in configs.iter().enumerate() {
+            let forced = force_target.is_some_and(|name| name == "*" || name == cfg.name);
+            let reusable = if forced {
+                None
+            } else {
+                self.servers
+                    .iter()
+                    .find(|slot| {
+                        slot.cfg == *cfg
+                            && slot
+                                .client
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .is_some_and(|c| !c.is_closed())
+                    })
+                    .cloned()
+            };
+            if let Some(existing) = reusable {
+                servers.push(existing);
+            } else {
+                servers.push(Arc::new(ServerSlot {
+                    cfg: cfg.clone(),
+                    client: Mutex::new(None),
+                    health: Mutex::new(Health::Starting),
+                    restart_lock: tokio::sync::Mutex::new(()),
+                    last_restart_failure: Mutex::new(None),
+                }));
+                to_start.push(i);
+            }
+        }
+        let mgr = Arc::new(LspManager {
+            servers,
+            repo_root: self.repo_root.clone(),
+            startup: Mutex::new(Vec::new()),
+        });
+        for i in to_start {
+            Self::spawn_slot_startup(&mgr, i);
+        }
+        mgr
+    }
+
+    fn spawn_slot_startup(mgr: &Arc<LspManager>, index: usize) {
+        let weak = Arc::downgrade(mgr);
+        let cfg = mgr.servers[index].cfg.clone();
+        let repo_root = mgr.repo_root.clone();
+        let task = tokio::spawn(async move {
+            let result = LspClient::start(&cfg, &repo_root).await;
+            let Some(mgr) = weak.upgrade() else { return };
+            let slot = &mgr.servers[index];
+            match result {
+                Ok(client) => {
+                    *slot.client.lock().unwrap() = Some(client);
+                }
+                Err(e) => {
+                    *slot.health.lock().unwrap() = Health::Failed(e.to_string());
+                }
+            }
+        });
+        mgr.startup.lock().unwrap().push(task);
     }
 
     /// Route by extension and deepest matching root among started clients.

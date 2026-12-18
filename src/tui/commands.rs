@@ -35,7 +35,10 @@ pub(super) enum Request {
     Mcp {
         reload: Option<Option<String>>,
     },
-    Lsp,
+    Lsp {
+        reload: Option<Option<String>>,
+    },
+    TogglePlan,
     CycleMode,
 }
 
@@ -144,6 +147,21 @@ impl Picker {
     }
 }
 
+fn mcp_transport_label(kind: bob::services::McpTransportKind) -> &'static str {
+    match kind {
+        bob::services::McpTransportKind::Stdio => "stdio",
+        bob::services::McpTransportKind::Http => "http",
+    }
+}
+
+fn mcp_state_label(state: bob::services::McpState) -> &'static str {
+    match state {
+        bob::services::McpState::Ready => "ready",
+        bob::services::McpState::Failed => "failed",
+        bob::services::McpState::Disconnected => "disconnected",
+    }
+}
+
 fn format_context_window(tokens: usize) -> String {
     if tokens >= 1_000_000 && tokens.is_multiple_of(1_000_000) {
         format!("{}M ctx", tokens / 1_000_000)
@@ -213,7 +231,24 @@ pub(super) fn route(
                 _ => bail!("Usage: /mcp [reload [server-name]]"),
             }
         }
-        "/lsp" => Request::Lsp,
+        "/lsp" => {
+            let mut parts = arg.split_whitespace();
+            match parts.next() {
+                None => Request::Lsp { reload: None },
+                Some("reload") => {
+                    let target = parts.next().map(str::to_owned);
+                    if parts.next().is_some() {
+                        bail!("Usage: /lsp [reload [server-name]]");
+                    }
+                    Request::Lsp {
+                        reload: Some(target),
+                    }
+                }
+                _ => bail!("Usage: /lsp [reload [server-name]]"),
+            }
+        }
+        "/plan" if arg.is_empty() => Request::TogglePlan,
+        "/plan" => bail!("Usage: /plan"),
         "/init" => {
             return Ok(Action::Command(Command::Submit {
                 id: CommandId::new(),
@@ -342,17 +377,21 @@ pub(super) async fn execute_with_defaults(
             let mut integrations = Vec::new();
             if let Some(services) = &services {
                 for status in services.mcp_statuses() {
+                    let state_label = mcp_state_label(status.state);
                     let failed = !matches!(status.state, bob::services::McpState::Ready);
                     integrations.push(super::diagnose::Integration {
                         line: format!(
-                            "MCP       {} · {:?} · {} tools",
-                            status.name, status.state, status.tools
+                            "MCP       {} · {} · {} {}",
+                            status.name,
+                            state_label,
+                            status.tools,
+                            if status.tools == 1 { "tool" } else { "tools" }
                         ),
                         problem: failed.then(|| {
                             format!(
-                                "MCP server {} is {:?}{}; /mcp shows details.",
+                                "MCP server {} is {}{}; /mcp shows details.",
                                 status.name,
-                                status.state,
+                                state_label,
                                 status
                                     .message
                                     .as_deref()
@@ -364,7 +403,7 @@ pub(super) async fn execute_with_defaults(
                 }
                 for (name, health) in services.lsp_statuses() {
                     integrations.push(super::diagnose::Integration {
-                        line: format!("LSP       {name} · {health:?}"),
+                        line: format!("LSP       {name} · {}", health.label()),
                         problem: match &health {
                             bob::core::lsp::Health::Failed(error) => {
                                 Some(format!("Language server {name} failed: {error}"))
@@ -584,11 +623,12 @@ pub(super) async fn execute_with_defaults(
                     .into_iter()
                     .map(|status| {
                         format!(
-                            "{} · {:?} · {:?} · {} tools{}",
+                            "{} · {} · {} · {} {}{}",
                             status.name,
-                            status.transport,
-                            status.state,
+                            mcp_transport_label(status.transport),
+                            mcp_state_label(status.state),
                             status.tools,
+                            if status.tools == 1 { "tool" } else { "tools" },
                             status
                                 .message
                                 .map_or(String::new(), |message| format!(" · {message}"))
@@ -599,19 +639,57 @@ pub(super) async fn execute_with_defaults(
             };
             return Ok(Outcome::Notice(text));
         }
-        Request::Lsp => {
+        Request::Lsp { reload } => {
             let services = services.context("LSP service has not connected")?;
-            let statuses = services.lsp_statuses();
+            let statuses = if let Some(target) = reload {
+                let ws = workspace
+                    .clone()
+                    .unwrap_or_else(|| services.workspace().to_path_buf());
+                let cfg = tokio::task::spawn_blocking(move || bob::core::config::load_config(&ws))
+                    .await
+                    .context("load LSP config task failed")??;
+                let force = target.as_deref().or(Some("*"));
+                let statuses = services.reload_lsp(&cfg.lsp_servers, force);
+                handle.refresh_tools().await?;
+                statuses
+            } else {
+                services.lsp_statuses()
+            };
             let text = if statuses.is_empty() {
-                "No language servers started.".into()
+                "No language servers configured. Add [[lsp_servers]] to .bob.config.toml or run /lsp reload after editing.".into()
             } else {
                 statuses
                     .into_iter()
-                    .map(|(name, health)| format!("{name} · {health:?}"))
+                    .map(|(name, health)| format!("{name} · {}", health.label()))
                     .collect::<Vec<_>>()
                     .join("\n")
             };
             return Ok(Outcome::Notice(text));
+        }
+        Request::TogglePlan => {
+            let session = handle.session(thread.session.clone()).await?;
+            let mut permissions = session.permissions;
+            let entering = permissions.mode != bob::kernel::PermissionMode::Plan;
+            permissions.mode = if entering {
+                bob::kernel::PermissionMode::Plan
+            } else {
+                bob::kernel::PermissionMode::Normal
+            };
+            let mut receipt = handle
+                .command(Command::SetPermissions {
+                    id,
+                    session: thread.session.clone(),
+                    permissions,
+                    expected_revision: session.policy_revision,
+                })
+                .await?;
+            receipt.detail = if entering {
+                "Plan mode on — read-only exploration until you exit with /plan or Shift+Tab."
+            } else {
+                "Plan mode off — normal permissions restored."
+            }
+            .into();
+            return Ok(Outcome::PermissionsUpdated(receipt));
         }
         Request::CycleMode => {
             let session = handle.session(thread.session.clone()).await?;
