@@ -21,6 +21,7 @@ interface TerminalPaneProps {
   tabId: string;
   title: string;
   workspace: string;
+  hostId?: string;
   theme: "dark" | "light";
   visible: boolean;
   onTitleChange?: (shellName: string) => void;
@@ -138,6 +139,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   tabId,
   title,
   workspace,
+  hostId,
   theme,
   visible,
   onTitleChange,
@@ -367,7 +369,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         lastSizeRef.current = { cols, rows };
         pendingSpawnId = ptyId;
 
-        const spawned = await api.ptySpawn(ptyId, workspace, cols, rows);
+        const spawned = await api.ptySpawn(ptyId, workspace, cols, rows, hostId);
         pendingSpawnId = null;
         if (disposed) {
           void api.ptyKill(spawned.id).catch(() => {});
@@ -424,7 +426,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       fitRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [workspace, spawnNonce]);
+  }, [workspace, hostId, spawnNonce]);
 
   // React to light/dark theme flips without restarting shell
   useEffect(() => {

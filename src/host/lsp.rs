@@ -1,11 +1,10 @@
-use super::DesktopState;
-use crate::dto::{LspPresetDto, LspServerViewDto, LspSnapshotDto, SaveLspServerInput};
+use crate::host::dto::{LspPresetDto, LspServerViewDto, LspSnapshotDto, SaveLspServerInput};
+use crate::host::sessions::{lsp_status_event, HostEvent, LiveSessionInfo, SessionHost};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use tauri::AppHandle;
 
-impl DesktopState {
+impl SessionHost {
     pub async fn list_lsp_servers(
         &self,
         workspace: Option<String>,
@@ -18,25 +17,25 @@ impl DesktopState {
             .clone()
             .map(PathBuf::from)
             .or_else(|| live.as_ref().map(|s| s.workspace.clone()))
-            .unwrap_or_else(|| self.host.default_workspace.clone());
+            .unwrap_or_else(|| self.default_workspace.clone());
         let has_live_session = live.is_some();
         let live_statuses = live.map(|s| s.services.lsp_statuses()).unwrap_or_default();
 
         tokio::task::spawn_blocking(move || {
-            let global_path = bob::core::config::global_config_path()?;
+            let global_path = crate::core::config::global_config_path()?;
             let project_path = if effective_ws.is_dir() {
-                bob::core::config::project_config_file(&effective_ws).ok()
+                crate::core::config::project_config_file(&effective_ws).ok()
             } else {
                 None
             };
-            let global_servers = bob::core::config::list_global_lsp_servers().unwrap_or_default();
+            let global_servers = crate::core::config::list_global_lsp_servers().unwrap_or_default();
             let project_servers = if effective_ws.is_dir() {
-                bob::core::config::list_lsp_servers(&effective_ws).unwrap_or_default()
+                crate::core::config::list_lsp_servers(&effective_ws).unwrap_or_default()
             } else {
                 Vec::new()
             };
             let merged = if effective_ws.is_dir() {
-                bob::core::config::load_config(&effective_ws)?.lsp_servers
+                crate::core::config::load_config(&effective_ws)?.lsp_servers
             } else {
                 global_servers.clone()
             };
@@ -46,7 +45,7 @@ impl DesktopState {
             let project_names: HashSet<String> =
                 project_servers.iter().map(|s| s.name.clone()).collect();
             let configured_names: HashSet<String> = merged.iter().map(|s| s.name.clone()).collect();
-            let status_map: HashMap<String, bob::core::lsp::Health> =
+            let status_map: HashMap<String, crate::core::lsp::Health> =
                 live_statuses.into_iter().collect();
 
             let servers = merged
@@ -62,15 +61,15 @@ impl DesktopState {
                         "global"
                     };
                     let (state, progress, message) = match status_map.get(&cfg.name) {
-                        Some(bob::core::lsp::Health::Starting) => ("starting", None, None),
-                        Some(bob::core::lsp::Health::Indexing(pct)) => ("indexing", *pct, None),
-                        Some(bob::core::lsp::Health::Ready) => ("ready", None, None),
-                        Some(bob::core::lsp::Health::Failed(reason)) => {
+                        Some(crate::core::lsp::Health::Starting) => ("starting", None, None),
+                        Some(crate::core::lsp::Health::Indexing(pct)) => ("indexing", *pct, None),
+                        Some(crate::core::lsp::Health::Ready) => ("ready", None, None),
+                        Some(crate::core::lsp::Health::Failed(reason)) => {
                             ("failed", None, Some(reason.clone()))
                         }
                         None => ("not_loaded", None, None),
                     };
-                    let command_available = bob::core::lsp::is_command_available(&cfg.command);
+                    let command_available = crate::core::lsp::is_command_available(&cfg.command);
                     LspServerViewDto {
                         name: cfg.name,
                         scope: scope.into(),
@@ -87,7 +86,7 @@ impl DesktopState {
                 .collect();
 
             let presets = if effective_ws.is_dir() {
-                bob::core::lsp::detect_presets(&effective_ws)
+                crate::core::lsp::detect_presets(&effective_ws)
                     .into_iter()
                     .map(|p| LspPresetDto {
                         already_configured: configured_names.contains(&p.name),
@@ -119,7 +118,6 @@ impl DesktopState {
 
     pub async fn save_lsp_server(
         &self,
-        tauri_app: &AppHandle,
         input: SaveLspServerInput,
         workspace: Option<String>,
         session_id: Option<String>,
@@ -150,7 +148,7 @@ impl DesktopState {
                 trimmed.to_string()
             }
         };
-        let server = bob::core::config::LspServerConfig {
+        let server = crate::core::config::LspServerConfig {
             name: name.clone(),
             command,
             args: input.args,
@@ -166,21 +164,21 @@ impl DesktopState {
             .map(ToOwned::to_owned);
         let ws_for_save = workspace
             .clone()
-            .unwrap_or_else(|| self.host.default_workspace.display().to_string());
+            .unwrap_or_else(|| self.default_workspace.display().to_string());
 
         tokio::task::spawn_blocking(move || -> Result<()> {
             if scope == "global" {
                 if let Some(old) = prev_name {
-                    let _ = bob::core::config::remove_global_lsp_server(&old);
+                    let _ = crate::core::config::remove_global_lsp_server(&old);
                 }
-                bob::core::config::add_global_lsp_server(server)?;
+                crate::core::config::add_global_lsp_server(server)?;
             } else {
                 let ws_path = PathBuf::from(&ws_for_save);
                 anyhow::ensure!(ws_path.is_dir(), "workspace directory does not exist");
                 if let Some(old) = prev_name {
-                    let _ = bob::core::config::remove_lsp_server(&ws_path, &old);
+                    let _ = crate::core::config::remove_lsp_server(&ws_path, &old);
                 }
-                bob::core::config::add_lsp_server(&ws_path, server)?;
+                crate::core::config::add_lsp_server(&ws_path, server)?;
             }
             Ok(())
         })
@@ -192,14 +190,12 @@ impl DesktopState {
         } else {
             workspace.as_deref()
         };
-        self.hot_reload_lsp_sessions(tauri_app, only_ws, Some(&name))
-            .await?;
+        self.hot_reload_lsp_sessions(only_ws, Some(&name)).await?;
         self.list_lsp_servers(workspace, session_id).await
     }
 
     pub async fn remove_lsp_server(
         &self,
-        tauri_app: &AppHandle,
         name: String,
         scope: String,
         workspace: Option<String>,
@@ -209,13 +205,13 @@ impl DesktopState {
         let scope_clone = scope.clone();
         let ws_for_remove = workspace
             .clone()
-            .unwrap_or_else(|| self.host.default_workspace.display().to_string());
+            .unwrap_or_else(|| self.default_workspace.display().to_string());
         tokio::task::spawn_blocking(move || -> Result<()> {
             if scope_clone == "global" {
-                bob::core::config::remove_global_lsp_server(&name_clone)?;
+                crate::core::config::remove_global_lsp_server(&name_clone)?;
             } else {
                 let ws_path = PathBuf::from(&ws_for_remove);
-                bob::core::config::remove_lsp_server(&ws_path, &name_clone)?;
+                crate::core::config::remove_lsp_server(&ws_path, &name_clone)?;
             }
             Ok(())
         })
@@ -227,14 +223,12 @@ impl DesktopState {
         } else {
             workspace.as_deref()
         };
-        self.hot_reload_lsp_sessions(tauri_app, only_ws, None)
-            .await?;
+        self.hot_reload_lsp_sessions(only_ws, None).await?;
         self.list_lsp_servers(workspace, session_id).await
     }
 
     pub async fn reload_lsp_servers(
         &self,
-        tauri_app: &AppHandle,
         server_name: Option<String>,
         workspace: Option<String>,
         session_id: Option<String>,
@@ -244,7 +238,36 @@ impl DesktopState {
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let force = target.or(Some("*"));
-        self.hot_reload_lsp_sessions(tauri_app, None, force).await?;
+        self.hot_reload_lsp_sessions(None, force).await?;
         self.list_lsp_servers(workspace, session_id).await
+    }
+
+    pub(crate) async fn hot_reload_lsp_sessions(
+        &self,
+        only_workspace: Option<&str>,
+        force_target: Option<&str>,
+    ) -> Result<()> {
+        let target_ws = only_workspace.and_then(|w| std::fs::canonicalize(w).ok());
+        let targets: Vec<LiveSessionInfo> = self
+            .live_sessions()
+            .await
+            .into_iter()
+            .filter(|s| {
+                target_ws
+                    .as_ref()
+                    .is_none_or(|filter| filter == &s.workspace)
+            })
+            .collect();
+        for target in targets {
+            let ws = target.workspace.clone();
+            let cfg = tokio::task::spawn_blocking(move || crate::core::config::load_config(&ws))
+                .await
+                .context("reload config task failed")??;
+            target.services.reload_lsp(&cfg.lsp_servers, force_target);
+            let _ = target.handle.refresh_tools().await;
+            let event = lsp_status_event(&target.session_id.0, &target.services);
+            self.emit_event(HostEvent::LspStatus(event));
+        }
+        Ok(())
     }
 }

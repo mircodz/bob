@@ -49,6 +49,7 @@ mod composer;
 mod control_render;
 mod diagnose;
 mod exploration;
+mod handle;
 mod inline;
 #[cfg(test)]
 mod inline_tests;
@@ -190,6 +191,43 @@ async fn initialize(
     }
 }
 
+pub(crate) struct RemoteOptions {
+    pub client: std::sync::Arc<bob_p2p::P2pClient>,
+    pub session: std::sync::Arc<bob_p2p::P2pSession>,
+    pub machine_name: String,
+    pub opened: bob::host::dto::OpenedSessionDto,
+    pub page_size: usize,
+}
+
+pub(crate) async fn run_remote(options: RemoteOptions, terminal_titles: bool) -> Result<()> {
+    bob::ui::highlight::warm_up();
+    let crash_notice = crate::crash::directory().and_then(|directory| {
+        let notice = crate::crash::unseen_notice(&directory);
+        crate::crash::install(directory);
+        notice
+    });
+    let mut app = App::new(options.page_size);
+    app.startup_notice = crash_notice;
+    app.remote_host = Some(options.machine_name.clone());
+    let remote_handle = handle::RemoteHandle::new(
+        options.client,
+        options.session,
+        options.machine_name,
+        options.opened.session.id.clone(),
+        options.opened.session.thread.clone(),
+        options.opened.view.sequence,
+    );
+    app.reply(Reply::RemoteReady(Box::new(RemoteLaunchReady {
+        handle: remote_handle,
+        session: options.opened.session,
+        view: options.opened.view,
+        warning: options.opened.warning,
+    })));
+    let mut jobs = JoinSet::new();
+    app.refresh(&mut jobs);
+    run_event_loop(app, jobs, terminal_titles).await
+}
+
 pub(crate) async fn run(options: Options, terminal_titles: bool) -> Result<()> {
     bob::ui::highlight::warm_up();
     let crash_notice = crate::crash::directory().and_then(|directory| {
@@ -197,8 +235,6 @@ pub(crate) async fn run(options: Options, terminal_titles: bool) -> Result<()> {
         crate::crash::install(directory);
         notice
     });
-    let mut guard = TerminalGuard::activate_with_titles(terminal_titles)?;
-    let mut terminal = Terminal::new(output())?;
     let mut app = App::new(options.page_size);
     app.database = Some(options.database.clone());
     app.startup_notice = crash_notice;
@@ -207,9 +243,6 @@ pub(crate) async fn run(options: Options, terminal_titles: bool) -> Result<()> {
         options.model.clone().unwrap_or_default(),
     );
     let mut jobs = JoinSet::new();
-    guard.set_title(terminal.backend_mut(), &app.terminal_title());
-    present(&mut terminal, |frame| draw(frame, &mut app))?;
-    app.refresh_inline(&mut jobs);
     let preview = options.clone();
     jobs.spawn(async move {
         let preview = tokio::task::spawn_blocking(move || bob::application::preview(preview))
@@ -226,6 +259,19 @@ pub(crate) async fn run(options: Options, terminal_titles: bool) -> Result<()> {
                 .map_err(|error| format!("{error:#}")),
         ))
     });
+    run_event_loop(app, jobs, terminal_titles).await
+}
+
+async fn run_event_loop(
+    mut app: App,
+    mut jobs: JoinSet<Reply>,
+    terminal_titles: bool,
+) -> Result<()> {
+    let mut guard = TerminalGuard::activate_with_titles(terminal_titles)?;
+    let mut terminal = Terminal::new(output())?;
+    guard.set_title(terminal.backend_mut(), &app.terminal_title());
+    present(&mut terminal, |frame| draw(frame, &mut app))?;
+    app.refresh_inline(&mut jobs);
     let mut events = InputEvents {
         events: EventStream::new(),
         guard: &guard,
@@ -455,13 +501,17 @@ pub(crate) async fn run(options: Options, terminal_titles: bool) -> Result<()> {
         anyhow::bail!("{error}");
     }
     if let Some(session) = app.threads.first().map(|thread| &thread.session) {
-        let deleted = app
-            .database
-            .as_deref()
-            .and_then(|db| bob::kernel::delete_if_empty(db, session).ok())
-            .unwrap_or(false);
-        if !deleted {
-            println!("Resume this session with: bob --resume {session}");
+        if let Some(host) = &app.remote_host {
+            println!("Resume this session with: bob --remote {host} --resume {session}");
+        } else {
+            let deleted = app
+                .database
+                .as_deref()
+                .and_then(|db| bob::kernel::delete_if_empty(db, session).ok())
+                .unwrap_or(false);
+            if !deleted {
+                println!("Resume this session with: bob --resume {session}");
+            }
         }
     }
     Ok(())

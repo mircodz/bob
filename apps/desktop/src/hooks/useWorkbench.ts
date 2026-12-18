@@ -5,6 +5,7 @@ import type { TerminalPaneHandle, TerminalSnapshot } from "../components/Termina
 import type { GitStatusDto } from "../types/bob";
 
 interface UseWorkbenchParams {
+  activeHostId: string;
   activeWorkspace: string | null;
   defaultWorkspace: string | undefined;
   viewSequence: number | undefined;
@@ -12,6 +13,7 @@ interface UseWorkbenchParams {
 }
 
 export function useWorkbench({
+  activeHostId,
   activeWorkspace,
   defaultWorkspace,
   viewSequence,
@@ -26,6 +28,8 @@ export function useWorkbench({
   workbenchTabsRef.current = workbenchTabs;
   const activeWorkspaceRef = useRef<string | null>(activeWorkspace);
   activeWorkspaceRef.current = activeWorkspace;
+  const activeHostIdRef = useRef<string>(activeHostId);
+  activeHostIdRef.current = activeHostId;
   const onEnterSessionsNavRef = useRef(onEnterSessionsNav);
   onEnterSessionsNavRef.current = onEnterSessionsNav;
 
@@ -79,6 +83,7 @@ export function useWorkbench({
         kind: "terminal",
         title,
         workspace: activeWorkspaceRef.current ?? defaultWorkspace ?? "",
+        hostId: activeHostIdRef.current,
         terminalNumber: num,
       };
       setWorkbenchTabs((prev) => [...prev, nextTab]);
@@ -153,34 +158,39 @@ export function useWorkbench({
     [activeWorkbenchTabId]
   );
 
-  const refreshGitStatus = useCallback(async (workspaceOverride?: string) => {
-    const ws = workspaceOverride ?? activeWorkspaceRef.current;
-    if (!ws) {
-      setGitStatus(null);
-      return;
-    }
-    try {
-      const status = await api.getGitStatus(ws);
-      if (activeWorkspaceRef.current === ws) {
-        setGitStatus(status);
-      }
-    } catch {
-      if (activeWorkspaceRef.current === ws) {
+  const refreshGitStatus = useCallback(
+    async (workspaceOverride?: string, hostOverride?: string) => {
+      const ws = workspaceOverride ?? activeWorkspaceRef.current;
+      const host = hostOverride ?? activeHostIdRef.current;
+      if (!ws) {
         setGitStatus(null);
+        return;
       }
-    }
-  }, []);
+      try {
+        const status = await api.getGitStatus(ws, host);
+        if (activeWorkspaceRef.current === ws && activeHostIdRef.current === host) {
+          setGitStatus(status);
+        }
+      } catch {
+        if (activeWorkspaceRef.current === ws && activeHostIdRef.current === host) {
+          setGitStatus(null);
+        }
+      }
+    },
+    []
+  );
 
-  // Refresh git status when active workspace changes or view sequence settles.
+  // Refresh git status when active workspace/host changes or view sequence settles.
   useEffect(() => {
     const ws = activeWorkspace ?? null;
-    if (!ws) {
+    const key = ws ? `${activeHostId}:${ws}` : null;
+    if (!ws || !key) {
       lastGitWorkspaceRef.current = null;
       setGitStatus(null);
       return;
     }
-    if (lastGitWorkspaceRef.current !== ws) {
-      lastGitWorkspaceRef.current = ws;
+    if (lastGitWorkspaceRef.current !== key) {
+      lastGitWorkspaceRef.current = key;
       setGitStatus(null);
     }
     if (gitTimerRef.current !== null) {
@@ -188,7 +198,7 @@ export function useWorkbench({
     }
     gitTimerRef.current = window.setTimeout(() => {
       gitTimerRef.current = null;
-      void refreshGitStatus(ws);
+      void refreshGitStatus(ws, activeHostId);
     }, 320);
     return () => {
       if (gitTimerRef.current !== null) {
@@ -196,7 +206,7 @@ export function useWorkbench({
         gitTimerRef.current = null;
       }
     };
-  }, [activeWorkspace, viewSequence, refreshGitStatus]);
+  }, [activeHostId, activeWorkspace, viewSequence, refreshGitStatus]);
 
   return {
     agentsOpen,

@@ -1,10 +1,10 @@
-use super::DesktopState;
-use crate::dto::{McpServerViewDto, McpSnapshotDto, SaveMcpServerInput};
+use crate::host::dto::{McpServerViewDto, McpSnapshotDto, SaveMcpServerInput};
+use crate::host::sessions::{LiveSessionInfo, SessionHost};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-impl DesktopState {
+impl SessionHost {
     pub async fn list_mcp_servers(
         &self,
         workspace: Option<String>,
@@ -17,27 +17,27 @@ impl DesktopState {
             .clone()
             .map(PathBuf::from)
             .or_else(|| live.as_ref().map(|s| s.workspace.clone()))
-            .unwrap_or_else(|| self.host.default_workspace.clone());
+            .unwrap_or_else(|| self.default_workspace.clone());
         let has_live_session = live.is_some();
         let (live_statuses, live_tools) = live
             .map(|s| (s.services.mcp_statuses(), s.services.mcp_tool_names()))
             .unwrap_or_else(|| (Vec::new(), HashMap::new()));
 
         tokio::task::spawn_blocking(move || {
-            let global_path = bob::core::config::global_config_path()?;
+            let global_path = crate::core::config::global_config_path()?;
             let project_path = if effective_ws.is_dir() {
-                bob::core::config::project_config_file(&effective_ws).ok()
+                crate::core::config::project_config_file(&effective_ws).ok()
             } else {
                 None
             };
-            let global_servers = bob::core::config::list_mcp_servers().unwrap_or_default();
+            let global_servers = crate::core::config::list_mcp_servers().unwrap_or_default();
             let project_servers = if effective_ws.is_dir() {
-                bob::core::config::list_project_mcp_servers(&effective_ws).unwrap_or_default()
+                crate::core::config::list_project_mcp_servers(&effective_ws).unwrap_or_default()
             } else {
                 Vec::new()
             };
             let merged = if effective_ws.is_dir() {
-                bob::core::config::load_config(&effective_ws)?.mcp_servers
+                crate::core::config::load_config(&effective_ws)?.mcp_servers
             } else {
                 global_servers.clone()
             };
@@ -46,7 +46,7 @@ impl DesktopState {
                 global_servers.iter().map(|s| s.name.clone()).collect();
             let project_names: HashSet<String> =
                 project_servers.iter().map(|s| s.name.clone()).collect();
-            let status_map: HashMap<String, bob::services::McpStatus> = live_statuses
+            let status_map: HashMap<String, crate::services::McpStatus> = live_statuses
                 .into_iter()
                 .map(|s| (s.name.clone(), s))
                 .collect();
@@ -65,14 +65,14 @@ impl DesktopState {
                     };
                     let status = status_map.get(&cfg.name);
                     let state = match status.map(|s| s.state) {
-                        Some(bob::services::McpState::Ready) => "ready",
-                        Some(bob::services::McpState::Failed) => "failed",
-                        Some(bob::services::McpState::Disconnected) => "disconnected",
+                        Some(crate::services::McpState::Ready) => "ready",
+                        Some(crate::services::McpState::Failed) => "failed",
+                        Some(crate::services::McpState::Disconnected) => "disconnected",
                         None => "not_loaded",
                     };
                     let mut tool_names = live_tools.get(&cfg.name).cloned().unwrap_or_default();
                     tool_names.sort();
-                    let has_auth = bob::core::auth::mcp::stored_token(&cfg.name).is_some();
+                    let has_auth = crate::core::auth::mcp::stored_token(&cfg.name).is_some();
                     McpServerViewDto {
                         transport: if cfg.is_http() { "http" } else { "stdio" }.into(),
                         name: cfg.name,
@@ -136,7 +136,7 @@ impl DesktopState {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
-        let server = bob::core::config::McpServerConfig {
+        let server = crate::core::config::McpServerConfig {
             name: name.clone(),
             command,
             args: if is_http { Vec::new() } else { input.args },
@@ -154,21 +154,21 @@ impl DesktopState {
             .map(ToOwned::to_owned);
         let ws_for_save = workspace
             .clone()
-            .unwrap_or_else(|| self.host.default_workspace.display().to_string());
+            .unwrap_or_else(|| self.default_workspace.display().to_string());
 
         tokio::task::spawn_blocking(move || -> Result<()> {
             if scope == "project" || scope == "override" {
                 let ws_path = PathBuf::from(&ws_for_save);
                 anyhow::ensure!(ws_path.is_dir(), "workspace directory does not exist");
                 if let Some(old) = prev_name {
-                    let _ = bob::core::config::remove_mcp_server_in_project(&ws_path, &old);
+                    let _ = crate::core::config::remove_mcp_server_in_project(&ws_path, &old);
                 }
-                bob::core::config::add_mcp_server_in_project(&ws_path, server)?;
+                crate::core::config::add_mcp_server_in_project(&ws_path, server)?;
             } else {
                 if let Some(old) = prev_name {
-                    let _ = bob::core::config::remove_mcp_server(&old);
+                    let _ = crate::core::config::remove_mcp_server(&old);
                 }
-                bob::core::config::add_mcp_server(server)?;
+                crate::core::config::add_mcp_server(server)?;
             }
             Ok(())
         })
@@ -176,14 +176,14 @@ impl DesktopState {
         .context("save MCP server task failed")??;
 
         if input.clear_auth {
-            let _ = bob::core::auth::AuthStore::remove_credential(&format!("mcp:{name}")).await;
+            let _ = crate::core::auth::AuthStore::remove_credential(&format!("mcp:{name}")).await;
         } else if let Some(token) = input
             .bearer_token
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            bob::core::auth::mcp::store_static_token(&name, token).await?;
+            crate::core::auth::mcp::store_static_token(&name, token).await?;
         }
 
         let only_ws = if input.scope == "project" || input.scope == "override" {
@@ -191,7 +191,7 @@ impl DesktopState {
         } else {
             None
         };
-        self.hot_reload_mcp_sessions(only_ws, bob::services::McpReloadMode::ForceOne(name))
+        self.hot_reload_mcp_sessions(only_ws, crate::services::McpReloadMode::ForceOne(name))
             .await?;
         self.list_mcp_servers(workspace, session_id).await
     }
@@ -207,13 +207,13 @@ impl DesktopState {
         let scope_clone = scope.clone();
         let ws_for_remove = workspace
             .clone()
-            .unwrap_or_else(|| self.host.default_workspace.display().to_string());
+            .unwrap_or_else(|| self.default_workspace.display().to_string());
         tokio::task::spawn_blocking(move || -> Result<()> {
             if scope_clone == "project" || scope_clone == "override" {
                 let ws_path = PathBuf::from(&ws_for_remove);
-                bob::core::config::remove_mcp_server_in_project(&ws_path, &name_clone)?;
+                crate::core::config::remove_mcp_server_in_project(&ws_path, &name_clone)?;
             } else {
-                bob::core::config::remove_mcp_server(&name_clone)?;
+                crate::core::config::remove_mcp_server(&name_clone)?;
             }
             Ok(())
         })
@@ -221,14 +221,14 @@ impl DesktopState {
         .context("remove MCP server task failed")??;
 
         if scope == "global" {
-            let _ = bob::core::auth::AuthStore::remove_credential(&format!("mcp:{name}")).await;
+            let _ = crate::core::auth::AuthStore::remove_credential(&format!("mcp:{name}")).await;
         }
         let only_ws = if scope == "project" || scope == "override" {
             workspace.as_deref()
         } else {
             None
         };
-        self.hot_reload_mcp_sessions(only_ws, bob::services::McpReloadMode::Diff)
+        self.hot_reload_mcp_sessions(only_ws, crate::services::McpReloadMode::Diff)
             .await?;
         self.list_mcp_servers(workspace, session_id).await
     }
@@ -244,10 +244,40 @@ impl DesktopState {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(name) => bob::services::McpReloadMode::ForceOne(name.to_owned()),
-            None => bob::services::McpReloadMode::ForceAll,
+            Some(name) => crate::services::McpReloadMode::ForceOne(name.to_owned()),
+            None => crate::services::McpReloadMode::ForceAll,
         };
         self.hot_reload_mcp_sessions(None, mode).await?;
         self.list_mcp_servers(workspace, session_id).await
+    }
+
+    pub(crate) async fn hot_reload_mcp_sessions(
+        &self,
+        only_workspace: Option<&str>,
+        mode: crate::services::McpReloadMode,
+    ) -> Result<()> {
+        let target_ws = only_workspace.and_then(|w| std::fs::canonicalize(w).ok());
+        let targets: Vec<LiveSessionInfo> = self
+            .live_sessions()
+            .await
+            .into_iter()
+            .filter(|s| {
+                target_ws
+                    .as_ref()
+                    .is_none_or(|filter| filter == &s.workspace)
+            })
+            .collect();
+        for target in targets {
+            let ws = target.workspace.clone();
+            let cfg = tokio::task::spawn_blocking(move || crate::core::config::load_config(&ws))
+                .await
+                .context("reload config task failed")??;
+            target
+                .services
+                .reload_mcp(&cfg.mcp_servers, mode.clone())
+                .await;
+            let _ = target.handle.refresh_tools().await;
+        }
+        Ok(())
     }
 }

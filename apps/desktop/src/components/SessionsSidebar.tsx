@@ -1,22 +1,31 @@
-import React from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
+  Check,
   ChevronDown,
   ChevronRight,
   Folder,
   FolderOpen,
   GitBranch,
+  Laptop,
   Loader2,
   Plus,
   RefreshCw,
   Search,
+  Server,
   X,
 } from "lucide-react";
+import type { MachineStatusDto } from "../api/tauri";
 import type { WorkspaceGroupDto } from "../types/bob";
 import { formatRelativeTime } from "../utils/format";
 import type { GroupedWorkspaceSessions } from "../utils/storage";
 import type { OpenTab } from "./TabBar";
 
 interface SessionsSidebarProps {
+  machines: MachineStatusDto[];
+  activeHostId: string;
+  switchingHost: boolean;
+  onSelectHost: (hostId: string) => void;
+  onManageMachines: () => void;
   groupedSessions: GroupedWorkspaceSessions[];
   workspaceGroups: Record<string, WorkspaceGroupDto>;
   openTabs: OpenTab[];
@@ -38,6 +47,11 @@ interface SessionsSidebarProps {
 }
 
 export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({
+  machines,
+  activeHostId,
+  switchingHost,
+  onSelectHost,
+  onManageMachines,
   groupedSessions,
   workspaceGroups,
   openTabs,
@@ -57,6 +71,27 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({
   onStartResize,
   onResetWidth,
 }) => {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const switcherRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (switcherRef.current && !switcherRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocDown);
+    return () => document.removeEventListener("mousedown", onDocDown);
+  }, [menuOpen]);
+
+  const activeMachine =
+    activeHostId === "local"
+      ? null
+      : machines.find((m) => m.id === activeHostId) ?? null;
+  const activeLabel = activeMachine ? activeMachine.name : "Local";
+  const activeDotClass = activeMachine ? activeMachine.state : "local";
+
   return (
     <aside className="left-rail">
       <div className="rail-head">
@@ -83,13 +118,119 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({
         </div>
       </div>
 
+      <div className="machine-switcher-wrap" ref={switcherRef}>
+        <button
+          type="button"
+          className="machine-switcher-btn"
+          aria-expanded={menuOpen}
+          title={
+            activeMachine
+              ? `Remote machine: ${activeMachine.name} (${activeMachine.state})`
+              : "Local machine"
+          }
+          onClick={() => setMenuOpen((v) => !v)}
+        >
+          <span className="machine-switcher-btn-left">
+            {switchingHost ? (
+              <Loader2 size={12} className="spin" />
+            ) : (
+              <span className={`machine-dot ${activeDotClass}`} />
+            )}
+            {activeMachine ? (
+              <Server size={12} color="var(--text-3)" style={{ flexShrink: 0 }} />
+            ) : (
+              <Laptop size={12} color="var(--text-3)" style={{ flexShrink: 0 }} />
+            )}
+            <span className="machine-switcher-name">{activeLabel}</span>
+          </span>
+          <ChevronDown size={13} color="var(--text-3)" />
+        </button>
+
+        {menuOpen && (
+          <div className="machine-switcher-menu" role="menu" aria-label="Target machine">
+            <button
+              type="button"
+              role="menuitemradio"
+              aria-checked={activeHostId === "local"}
+              className={`machine-switcher-item ${activeHostId === "local" ? "active" : ""}`}
+              onClick={() => {
+                setMenuOpen(false);
+                onSelectHost("local");
+              }}
+            >
+              <span className="machine-switcher-item-left">
+                <span className="machine-dot local" />
+                <Laptop size={13} color="var(--text-2)" />
+                <span>Local</span>
+              </span>
+              {activeHostId === "local" ? (
+                <Check size={12} color="var(--accent-text)" />
+              ) : (
+                <span className="machine-switcher-meta">this device</span>
+              )}
+            </button>
+
+            {machines.map((m) => {
+              const selected = activeHostId === m.id;
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={selected}
+                  className={`machine-switcher-item ${selected ? "active" : ""}`}
+                  title={m.error || `${m.name} (${m.state})`}
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onSelectHost(m.id);
+                  }}
+                >
+                  <span className="machine-switcher-item-left">
+                    <span className={`machine-dot ${m.state}`} />
+                    <Server size={13} color="var(--text-2)" />
+                    <span className="machine-switcher-name">{m.name}</span>
+                  </span>
+                  {selected ? (
+                    <Check size={12} color="var(--accent-text)" />
+                  ) : (
+                    <span className="machine-switcher-meta mono">{m.state}</span>
+                  )}
+                </button>
+              );
+            })}
+
+            <div className="machine-switcher-divider" />
+            <button
+              type="button"
+              role="menuitem"
+              className="machine-switcher-item"
+              onClick={() => {
+                setMenuOpen(false);
+                onManageMachines();
+              }}
+            >
+              <span className="machine-switcher-item-left">
+                <Plus size={13} color="var(--accent-text)" />
+                <span style={{ color: "var(--accent-text)", fontWeight: 560 }}>
+                  Connect remote machine…
+                </span>
+              </span>
+            </button>
+          </div>
+        )}
+      </div>
+
       <div className="rail-search-wrap">
         <div className="search-box">
           <Search size={14} />
           <input
             type="text"
             className="search-input"
-            placeholder="Search sessions…"
+            placeholder={
+              activeMachine
+                ? `Search ${activeMachine.name} sessions…`
+                : "Search sessions…"
+            }
             value={search}
             onChange={(e) => onSearchChange(e.target.value)}
           />

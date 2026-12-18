@@ -1,38 +1,38 @@
-use super::DesktopState;
-use crate::dto::{ProviderAuthEntryDto, ProviderAuthStatusDto, ProviderLoginStartDto};
+use crate::host::dto::{
+    ProviderAuthEntryDto, ProviderAuthEventDto, ProviderAuthStatusDto, ProviderLoginStartDto,
+};
+use crate::host::sessions::{HostEvent, SessionHost};
 use anyhow::{Context, Result};
 use std::path::Path;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter};
+use tokio::sync::broadcast;
 
-impl DesktopState {
+impl SessionHost {
     pub fn provider_auth_status(&self) -> ProviderAuthStatusDto {
-        build_provider_auth_status(&self.host.default_workspace)
+        build_provider_auth_status(&self.default_workspace)
     }
 
     pub async fn provider_start_login(
         &self,
-        app: &AppHandle,
         provider: String,
+        open_browser: bool,
     ) -> Result<ProviderLoginStartDto> {
-        if let Some(watcher) = self.auth_watcher.lock().await.take() {
-            watcher.abort();
-        }
+        self.cancel_auth_watcher().await;
         let provider_id = provider.trim().to_ascii_lowercase();
-        let workspace = self.host.default_workspace.clone();
-        let app_handle = app.clone();
+        let workspace = self.default_workspace.clone();
+        let events_tx = self.events_sender();
 
         match provider_id.as_str() {
             "copilot" => {
-                let device = bob::core::auth::copilot::begin_login().await?;
+                let device = crate::core::auth::copilot::begin_login().await?;
                 let verification_uri = device.verification_uri.clone();
                 let user_code = device.user_code.clone();
-                let browser_opened = open_external_url(&verification_uri).is_ok();
+                let browser_opened = open_browser && open_external_url(&verification_uri).is_ok();
                 let watcher = tokio::spawn(async move {
-                    let result = bob::core::auth::copilot::finish_login(&device, || {}).await;
-                    emit_provider_auth_result(&app_handle, &workspace, "copilot", result);
+                    let result = crate::core::auth::copilot::finish_login(&device, || {}).await;
+                    emit_provider_auth_result(&events_tx, &workspace, "copilot", result);
                 });
-                *self.auth_watcher.lock().await = Some(watcher);
+                self.set_auth_watcher(watcher).await;
                 Ok(ProviderLoginStartDto {
                     provider: "copilot".to_string(),
                     flow: "device_code".to_string(),
@@ -42,15 +42,15 @@ impl DesktopState {
                 })
             }
             "openai" => {
-                let device = bob::core::auth::openai::begin_login().await?;
+                let device = crate::core::auth::openai::begin_login().await?;
                 let verification_uri = device.verification_uri.clone();
                 let user_code = device.user_code.clone();
-                let browser_opened = open_external_url(&verification_uri).is_ok();
+                let browser_opened = open_browser && open_external_url(&verification_uri).is_ok();
                 let watcher = tokio::spawn(async move {
-                    let result = bob::core::auth::openai::finish_login(&device, || {}).await;
-                    emit_provider_auth_result(&app_handle, &workspace, "openai", result);
+                    let result = crate::core::auth::openai::finish_login(&device, || {}).await;
+                    emit_provider_auth_result(&events_tx, &workspace, "openai", result);
                 });
-                *self.auth_watcher.lock().await = Some(watcher);
+                self.set_auth_watcher(watcher).await;
                 Ok(ProviderLoginStartDto {
                     provider: "openai".to_string(),
                     flow: "device_code".to_string(),
@@ -60,15 +60,15 @@ impl DesktopState {
                 })
             }
             "anthropic" => {
-                let handle = bob::core::auth::anthropic::begin_login();
+                let handle = crate::core::auth::anthropic::begin_login();
                 let verification_uri = handle.url.clone();
                 let watcher = tokio::spawn(async move {
-                    let result = bob::core::auth::anthropic::finish_login(handle).await;
-                    emit_provider_auth_result(&app_handle, &workspace, "anthropic", result);
+                    let result = crate::core::auth::anthropic::finish_login(handle).await;
+                    emit_provider_auth_result(&events_tx, &workspace, "anthropic", result);
                 });
-                *self.auth_watcher.lock().await = Some(watcher);
+                self.set_auth_watcher(watcher).await;
                 tokio::time::sleep(Duration::from_millis(60)).await;
-                let browser_opened = open_external_url(&verification_uri).is_ok();
+                let browser_opened = open_browser && open_external_url(&verification_uri).is_ok();
                 Ok(ProviderLoginStartDto {
                     provider: "anthropic".to_string(),
                     flow: "oauth_browser".to_string(),
@@ -84,9 +84,7 @@ impl DesktopState {
     }
 
     pub async fn provider_cancel_login(&self) -> Result<()> {
-        if let Some(watcher) = self.auth_watcher.lock().await.take() {
-            watcher.abort();
-        }
+        self.cancel_auth_watcher().await;
         Ok(())
     }
 
@@ -114,9 +112,9 @@ impl DesktopState {
                 anyhow::bail!("Base URL must start with http:// or https://");
             }
         }
-        let cred = bob::core::auth::Credential::api_key(key, base_url);
-        bob::core::auth::AuthStore::set_credential(&provider_id, cred).await?;
-        let _ = bob::core::config::set_default_provider_if_unset(&provider_id);
+        let cred = crate::core::auth::Credential::api_key(key, base_url);
+        crate::core::auth::AuthStore::set_credential(&provider_id, cred).await?;
+        let _ = crate::core::config::set_default_provider_if_unset(&provider_id);
         Ok(self.provider_auth_status())
     }
 
@@ -128,14 +126,14 @@ impl DesktopState {
         ) {
             anyhow::bail!("Unknown provider \"{provider_id}\".");
         }
-        bob::core::auth::AuthStore::remove_credential(&provider_id).await?;
+        crate::core::auth::AuthStore::remove_credential(&provider_id).await?;
         let status = self.provider_auth_status();
-        let configured = bob::core::config::load_config(&self.host.default_workspace)
+        let configured = crate::core::config::load_config(&self.default_workspace)
             .ok()
             .map(|c| c.provider);
         if configured.as_deref() == Some(provider_id.as_str()) {
             if let Some(next) = status.providers.iter().find(|p| p.connected) {
-                let _ = bob::core::config::set_default_model(&next.id, "");
+                let _ = crate::core::config::set_default_model(&next.id, "");
                 return Ok(self.provider_auth_status());
             }
         }
@@ -150,34 +148,32 @@ impl DesktopState {
         ) {
             anyhow::bail!("Unknown provider \"{provider_id}\".");
         }
-        bob::core::config::set_default_model(&provider_id, "")?;
+        crate::core::config::set_default_model(&provider_id, "")?;
         Ok(self.provider_auth_status())
     }
 }
 
 fn emit_provider_auth_result(
-    app: &AppHandle,
+    events_tx: &broadcast::Sender<HostEvent>,
     workspace: &Path,
     provider: &str,
     result: Result<()>,
 ) {
-    let payload = match result {
+    let event = match result {
         Ok(()) => {
-            let _ = bob::core::config::set_default_provider_if_unset(provider);
+            let _ = crate::core::config::set_default_provider_if_unset(provider);
             let status = build_provider_auth_status(workspace);
-            serde_json::json!({
-                "kind": "completed",
-                "provider": provider,
-                "status": status,
-            })
+            ProviderAuthEventDto::Completed {
+                provider: provider.to_string(),
+                status,
+            }
         }
-        Err(err) => serde_json::json!({
-            "kind": "error",
-            "provider": provider,
-            "message": format!("{err:#}"),
-        }),
+        Err(err) => ProviderAuthEventDto::Error {
+            provider: provider.to_string(),
+            message: format!("{err:#}"),
+        },
     };
-    let _ = app.emit("bob:provider-auth-event", payload);
+    let _ = events_tx.send(HostEvent::ProviderAuth(event));
 }
 
 fn non_empty_env(name: &str) -> Option<String> {
@@ -187,8 +183,8 @@ fn non_empty_env(name: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-fn build_provider_auth_status(default_workspace: &Path) -> ProviderAuthStatusDto {
-    let store = bob::core::auth::AuthStore::load();
+pub fn build_provider_auth_status(default_workspace: &Path) -> ProviderAuthStatusDto {
+    let store = crate::core::auth::AuthStore::load();
     let specs: &[(&str, &str, bool, bool, Option<&str>)] = &[
         ("copilot", "GitHub Copilot", true, false, None),
         (
@@ -250,7 +246,7 @@ fn build_provider_auth_status(default_workspace: &Path) -> ProviderAuthStatusDto
 
     let has_any_auth = providers.iter().any(|p| p.connected);
     let default_provider = if has_any_auth {
-        let configured = bob::core::config::load_config(default_workspace)
+        let configured = crate::core::config::load_config(default_workspace)
             .ok()
             .map(|c| c.provider);
         if let Some(ref prov) = configured {

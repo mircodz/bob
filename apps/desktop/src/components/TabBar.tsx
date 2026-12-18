@@ -6,6 +6,8 @@ import { workspaceName } from "../utils/format";
 
 export interface OpenTab {
   sessionId: string;
+  hostId?: string;
+  hostName?: string;
   title: string;
   workspace: string;
   mode: "live" | "read_only" | "connecting";
@@ -78,6 +80,8 @@ export const TabBar: React.FC<TabBarProps> = ({
           const active = tab.sessionId === activeTabId;
           const label = tab.title || "Untitled session";
           const ws = workspaceName(tab.workspace);
+          const isRemote = Boolean(tab.hostId && tab.hostId !== "local");
+          const hostPrefix = isRemote ? `[${tab.hostName || "remote"}] ` : "";
           const shortcutHint = index < 9 ? ` (${modKey}${index + 1})` : "";
           const statusTitle =
             tab.status === "working"
@@ -97,7 +101,7 @@ export const TabBar: React.FC<TabBarProps> = ({
               tabIndex={0}
               aria-selected={active}
               className={`session-tab ${active ? "active" : ""} ${tab.unread && !active ? "unread" : ""}`}
-              title={`${label} · ${ws} · ${statusTitle}${shortcutHint}`}
+              title={`${hostPrefix}${label} · ${ws} · ${statusTitle}${shortcutHint}`}
               onClick={() => onSelectTab(tab.sessionId)}
               onKeyDown={(e) => {
                 if (e.target !== e.currentTarget) return;
@@ -129,6 +133,12 @@ export const TabBar: React.FC<TabBarProps> = ({
                             : "idle"
                   }`}
                 />
+              )}
+
+              {isRemote && (
+                <span className="tab-host-badge mono" title={`Remote machine: ${tab.hostName || tab.hostId}`}>
+                  {tab.hostName || "remote"}
+                </span>
               )}
 
               <span className="tab-title">{label}</span>

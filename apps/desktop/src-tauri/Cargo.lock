@@ -485,6 +485,7 @@ dependencies = [
  "jsonschema",
  "libc",
  "once_cell",
+ "portable-pty",
  "pulldown-cmark",
  "qrcode",
  "ratatui",
@@ -512,8 +513,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bob",
+ "bob-p2p",
+ "bob-rpc",
  "dirs 5.0.1",
- "portable-pty",
  "serde",
  "serde_json",
  "tauri",

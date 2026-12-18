@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, type LspServerHealthDto } from "../api/tauri";
+import {
+  api,
+  getSessionHost,
+  registerSessionHost,
+  setActiveSessionHost,
+  setActiveSidebarHost,
+  type LspServerHealthDto,
+  type MachineStatusDto,
+} from "../api/tauri";
 import type { OpenTab } from "../components/TabBar";
 import type {
   BootstrapDto,
@@ -37,6 +45,8 @@ import {
 } from "../utils/transcript";
 
 export interface TabState {
+  hostId: string;
+  hostName?: string;
   opened: OpenedSessionDto;
   selectedThreadId: string;
   view: View;
@@ -76,6 +86,9 @@ export function useSessionTabs({
   onError,
   onEnterSessionsNav,
 }: UseSessionTabsParams) {
+  const [machines, setMachines] = useState<MachineStatusDto[]>([]);
+  const [sidebarHostId, setSidebarHostId] = useState<string>("local");
+  const [switchingHost, setSwitchingHost] = useState(false);
   const [workspaceGroups, setWorkspaceGroups] = useState<
     Record<string, WorkspaceGroupDto>
   >({});
@@ -158,6 +171,15 @@ export function useSessionTabs({
   liveRef.current = live;
   const openTabsRef = useRef(openTabs);
   openTabsRef.current = openTabs;
+  const sidebarHostIdRef = useRef(sidebarHostId);
+  sidebarHostIdRef.current = sidebarHostId;
+  const machinesRef = useRef(machines);
+  machinesRef.current = machines;
+
+  const hostNameFor = useCallback((hostId: string): string | undefined => {
+    if (!hostId || hostId === "local") return undefined;
+    return machinesRef.current.find((m) => m.id === hostId)?.name || hostId.slice(0, 8);
+  }, []);
 
   const lastSeqRef = useRef<number>(-1);
   const refreshTimerRef = useRef<number | null>(null);
@@ -170,7 +192,15 @@ export function useSessionTabs({
     const curView = viewRef.current;
     if (!curOpened || !curView) return;
     const draftSnap = callbacksRef.current.draftAdapter.readDraftSnapshot();
+    const existingTab = openTabsRef.current.find(
+      (t) => t.sessionId === curOpened.session.id
+    );
+    const prevState = tabStateRef.current.get(curOpened.session.id);
+    const hostId = existingTab?.hostId ?? prevState?.hostId ?? getSessionHost(curOpened.session.id);
+    const hostName = existingTab?.hostName ?? prevState?.hostName ?? hostNameFor(hostId);
     tabStateRef.current.set(curOpened.session.id, {
+      hostId,
+      hostName,
       opened: curOpened,
       selectedThreadId: selectedThreadRef.current || curOpened.session.thread,
       view: curView,
@@ -192,14 +222,22 @@ export function useSessionTabs({
     (
       session: OpenedSessionDto["session"],
       mode: OpenedSessionDto["mode"],
-      markRead = false
+      markRead = false,
+      hostIdOverride?: string,
+      hostNameOverride?: string
     ) => {
+      const resolvedHostId = hostIdOverride ?? getSessionHost(session.id);
+      registerSessionHost(session.id, resolvedHostId);
+      const resolvedHostName =
+        hostNameOverride ?? (resolvedHostId === "local" ? undefined : hostNameFor(resolvedHostId));
       setOpenTabs((prev) => {
         const idx = prev.findIndex((t) => t.sessionId === session.id);
         if (idx >= 0) {
           const next = [...prev];
           next[idx] = {
             ...next[idx],
+            hostId: resolvedHostId,
+            hostName: resolvedHostName ?? next[idx].hostName,
             title: session.title || next[idx].title,
             workspace: session.workspace || next[idx].workspace,
             mode,
@@ -211,6 +249,8 @@ export function useSessionTabs({
           ...prev,
           {
             sessionId: session.id,
+            hostId: resolvedHostId,
+            hostName: resolvedHostName,
             title: session.title || "Untitled session",
             workspace: session.workspace,
             mode,
@@ -221,10 +261,12 @@ export function useSessionTabs({
         ];
       });
     },
-    []
+    [hostNameFor]
   );
 
   const restoreTabState = useCallback((state: TabState) => {
+    registerSessionHost(state.opened.session.id, state.hostId);
+    setActiveSessionHost(state.hostId);
     setActiveTabId(state.opened.session.id);
     setOpened(state.opened);
     setSelectedThreadId(state.selectedThreadId);
@@ -257,9 +299,18 @@ export function useSessionTabs({
   }, []);
 
   const applyOpenedForTab = useCallback(
-    (res: OpenedSessionDto, focusIfActiveOnly = false) => {
+    (
+      res: OpenedSessionDto,
+      focusIfActiveOnly = false,
+      hostIdOverride?: string,
+      hostNameOverride?: string
+    ) => {
       const sid = res.session.id;
       const existing = tabStateRef.current.get(sid);
+      const tabHostId = hostIdOverride ?? existing?.hostId ?? getSessionHost(sid);
+      const tabHostName =
+        hostNameOverride ?? existing?.hostName ?? hostNameFor(tabHostId);
+      registerSessionHost(sid, tabHostId);
       const isFocused = !focusIfActiveOnly || activeTabIdRef.current === sid;
       const isFocusedActive = isFocused && activeTabIdRef.current === sid;
       const curSelectedThread = isFocusedActive
@@ -299,6 +350,8 @@ export function useSessionTabs({
         ? callbacksRef.current.draftAdapter.readDraftSnapshot()
         : null;
       const nextState: TabState = {
+        hostId: tabHostId,
+        hostName: tabHostName,
         opened: res,
         selectedThreadId: curSelectedThread,
         view: nextView,
@@ -324,9 +377,10 @@ export function useSessionTabs({
           : (existing?.pendingFiles ?? []),
       };
       tabStateRef.current.set(sid, nextState);
-      upsertTabMeta(res.session, res.mode, isFocused);
+      upsertTabMeta(res.session, res.mode, isFocused, tabHostId, tabHostName);
 
       if (isFocused) {
+        setActiveSessionHost(tabHostId);
         setActiveTabId(sid);
         setOpened(res);
         setSelectedThreadId(nextState.selectedThreadId);
@@ -353,19 +407,40 @@ export function useSessionTabs({
         callbacksRef.current.onEnterSessionsNav();
       }
     },
-    [upsertTabMeta]
+    [hostNameFor, upsertTabMeta]
   );
 
+  const refreshMachines = useCallback(async () => {
+    try {
+      const list = await api.listMachines();
+      setMachines(list);
+      setOpenTabs((prev) =>
+        prev.map((t) => {
+          if (!t.hostId || t.hostId === "local") return t;
+          const found = list.find((m) => m.id === t.hostId);
+          return found && found.name !== t.hostName
+            ? { ...t, hostName: found.name }
+            : t;
+        })
+      );
+    } catch {
+      // ignore if client store unavailable
+    }
+  }, []);
+
   const refreshSessionsList = useCallback(
-    async (opts?: { search?: string; appendBefore?: number }) => {
+    async (opts?: { search?: string; appendBefore?: number; hostId?: string }) => {
       const q = opts?.search ?? search;
+      const targetHost = opts?.hostId ?? sidebarHostIdRef.current;
       setLoadingSessions(true);
       try {
         const res = await api.listSessions({
           search: q,
           before: opts?.appendBefore,
           limit: 50,
+          hostId: targetHost,
         });
+        if (sidebarHostIdRef.current !== targetHost) return;
         if (res.workspace_groups) {
           setWorkspaceGroups((prev) => ({ ...prev, ...res.workspace_groups }));
         }
@@ -386,12 +461,56 @@ export function useSessionTabs({
           setSessions(res.page.sessions);
         }
       } catch (e) {
-        callbacksRef.current.onError(String(e));
+        if (sidebarHostIdRef.current === targetHost) {
+          callbacksRef.current.onError(String(e));
+        }
       } finally {
-        setLoadingSessions(false);
+        if (sidebarHostIdRef.current === targetHost) {
+          setLoadingSessions(false);
+        }
       }
     },
     [search]
+  );
+
+  const selectHost = useCallback(
+    async (nextHostId: string) => {
+      const normalized = nextHostId || "local";
+      sidebarHostIdRef.current = normalized;
+      setSidebarHostId(normalized);
+      setActiveSidebarHost(normalized);
+      setSwitchingHost(true);
+      setLoadingSessions(true);
+      callbacksRef.current.onError(null);
+      try {
+        const boot = await api.getBootstrap(normalized);
+        if (sidebarHostIdRef.current !== normalized) return;
+        setBootstrap(boot);
+        setAuthStatus(boot.auth ?? null);
+        setSessions(boot.sessions.sessions);
+        setWorkspaceGroups(boot.workspace_groups ?? {});
+        setActiveIds(new Set(boot.active_session_ids));
+        setNextBefore(boot.sessions.next_before);
+        if (normalized !== "local") {
+          void refreshMachines();
+        }
+      } catch (e) {
+        if (sidebarHostIdRef.current === normalized) {
+          setSessions([]);
+          setWorkspaceGroups({});
+          setActiveIds(new Set());
+          setNextBefore(null);
+          callbacksRef.current.onError(String(e));
+          void refreshMachines();
+        }
+      } finally {
+        if (sidebarHostIdRef.current === normalized) {
+          setSwitchingHost(false);
+          setLoadingSessions(false);
+        }
+      }
+    },
+    [refreshMachines]
   );
 
   // Instant multi-tab switch/open:
@@ -399,14 +518,32 @@ export function useSessionTabs({
   // 2) If already open in a tab, restores cached state in 0ms and silently refreshes.
   // 3) Otherwise previews in ~2ms, adds a tab, and attaches its runtime concurrently.
   const openSession = useCallback(
-    async (sessionId: string) => {
+    async (sessionId: string, hostIdOverride?: string) => {
+      const existingTab = openTabsRef.current.find((t) => t.sessionId === sessionId);
+      const cachedBefore = tabStateRef.current.get(sessionId);
+      const targetHost =
+        hostIdOverride ??
+        existingTab?.hostId ??
+        cachedBefore?.hostId ??
+        sidebarHostIdRef.current;
+      const targetHostName =
+        existingTab?.hostName ?? cachedBefore?.hostName ?? hostNameFor(targetHost);
+      registerSessionHost(sessionId, targetHost);
+      setActiveSessionHost(targetHost);
+
       if (
         activeTabIdRef.current === sessionId &&
         openedRef.current?.session.id === sessionId
       ) {
         callbacksRef.current.onError(null);
         callbacksRef.current.onEnterSessionsNav();
-        upsertTabMeta(openedRef.current.session, openedRef.current.mode, true);
+        upsertTabMeta(
+          openedRef.current.session,
+          openedRef.current.mode,
+          true,
+          targetHost,
+          targetHostName
+        );
         if (openedRef.current.mode === "live") {
           return;
         }
@@ -421,12 +558,18 @@ export function useSessionTabs({
         if (cached) {
           activeTabIdRef.current = sessionId;
           restoreTabState(cached);
-          upsertTabMeta(cached.opened.session, cached.opened.mode, true);
+          upsertTabMeta(
+            cached.opened.session,
+            cached.opened.mode,
+            true,
+            cached.hostId,
+            cached.hostName
+          );
         } else {
           activeTabIdRef.current = sessionId;
           setActiveTabId(sessionId);
           try {
-            const preview = await api.previewSession(sessionId);
+            const preview = await api.previewSession(sessionId, targetHost);
             const previewDto: OpenedSessionDto = {
               mode: preview.in_use ? "read_only" : "connecting",
               session: preview.session,
@@ -438,6 +581,8 @@ export function useSessionTabs({
                 : null,
             };
             const previewState: TabState = {
+              hostId: targetHost,
+              hostName: targetHostName,
               opened: previewDto,
               selectedThreadId: preview.session.thread,
               view: preview.view,
@@ -457,7 +602,9 @@ export function useSessionTabs({
             upsertTabMeta(
               preview.session,
               previewDto.mode,
-              activeTabIdRef.current === sessionId
+              activeTabIdRef.current === sessionId,
+              targetHost,
+              targetHostName
             );
             if (activeTabIdRef.current === sessionId) {
               restoreTabState(previewState);
@@ -482,22 +629,22 @@ export function useSessionTabs({
 
       // Phase 2: attach or refresh live runtime concurrently for this tab
       try {
-        const res = await api.openSession(sessionId);
+        const res = await api.openSession(sessionId, targetHost);
         if (!res) return;
         // Guard against race if the tab was closed while opening
         const stillOpen = openTabsRef.current.some((t) => t.sessionId === sessionId);
         if (!stillOpen && activeTabIdRef.current !== sessionId) {
-          void api.closeSession(sessionId);
+          void api.closeSession(sessionId, targetHost);
           return;
         }
-        applyOpenedForTab(res, true);
+        applyOpenedForTab(res, true, targetHost, targetHostName);
       } catch (e) {
         if (activeTabIdRef.current === sessionId) {
           callbacksRef.current.onError(String(e));
         }
       }
     },
-    [applyOpenedForTab, restoreTabState, saveActiveTabState, upsertTabMeta]
+    [applyOpenedForTab, hostNameFor, restoreTabState, saveActiveTabState, upsertTabMeta]
   );
 
   const closeTab = useCallback(
@@ -647,6 +794,8 @@ export function useSessionTabs({
       const payload = {
         tabs: persistable.slice(0, 20).map((t) => ({
           sessionId: t.sessionId,
+          hostId: t.hostId || "local",
+          hostName: t.hostName,
           title: t.title,
           workspace: t.workspace,
         })),
@@ -665,11 +814,33 @@ export function useSessionTabs({
     view?.entries,
   ]);
 
-  // Initial bootstrap
+  // Initial bootstrap + paired machines list
   useEffect(() => {
     let alive = true;
+    let unlistenMachine: (() => void) | null = null;
+
+    void refreshMachines();
     api
-      .getBootstrap()
+      .onMachineState((st) => {
+        if (!alive) return;
+        setMachines((prev) => {
+          const idx = prev.findIndex((m) => m.id === st.id);
+          if (idx >= 0) {
+            const next = [...prev];
+            next[idx] = st;
+            return next;
+          }
+          return [st, ...prev];
+        });
+      })
+      .then((fn) => {
+        if (!alive) fn();
+        else unlistenMachine = fn;
+      })
+      .catch(() => {});
+
+    api
+      .getBootstrap("local")
       .then((boot) => {
         if (!alive) return;
         setBootstrap(boot);
@@ -699,6 +870,8 @@ export function useSessionTabs({
             const parsed = JSON.parse(raw) as {
               tabs?: Array<{
                 sessionId?: string;
+                hostId?: string;
+                hostName?: string;
                 title?: string;
                 workspace?: string;
               }>;
@@ -709,9 +882,13 @@ export function useSessionTabs({
               const sid = typeof item?.sessionId === "string" ? item.sessionId : "";
               if (!sid || seen.has(sid)) continue;
               seen.add(sid);
-              const meta = knownById.get(sid);
+              const tabHost = typeof item?.hostId === "string" && item.hostId ? item.hostId : "local";
+              registerSessionHost(sid, tabHost);
+              const meta = tabHost === "local" ? knownById.get(sid) : undefined;
               restoredTabs.push({
                 sessionId: sid,
+                hostId: tabHost,
+                hostName: typeof item?.hostName === "string" ? item.hostName : undefined,
                 title: meta?.title || item.title || "Untitled session",
                 workspace: meta?.workspace || item.workspace || "",
                 mode: "connecting",
@@ -735,10 +912,11 @@ export function useSessionTabs({
         tabsHydratedRef.current = true;
         if (restoredTabs.length > 0) {
           setOpenTabs(restoredTabs);
-          const targetId = restoredActive ?? restoredTabs[0].sessionId;
-          openSession(targetId);
+          const targetTab =
+            restoredTabs.find((t) => t.sessionId === restoredActive) ?? restoredTabs[0];
+          openSession(targetTab.sessionId, targetTab.hostId);
         } else if (boot.sessions.sessions.length > 0) {
-          openSession(boot.sessions.sessions[0].id);
+          openSession(boot.sessions.sessions[0].id, "local");
         }
       })
       .catch((e) => {
@@ -748,6 +926,7 @@ export function useSessionTabs({
       });
     return () => {
       alive = false;
+      unlistenMachine?.();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -1379,11 +1558,15 @@ export function useSessionTabs({
   const handleCreateSession = useCallback(
     async (workspace: string, reasoning?: ReasoningEffort) => {
       saveActiveTabState();
-      const res = await api.createSession({ workspace, reasoning });
-      applyOpenedForTab(res, false);
-      refreshSessionsList();
+      const targetHost = sidebarHostIdRef.current;
+      const targetHostName = hostNameFor(targetHost);
+      const res = await api.createSession({ workspace, reasoning, hostId: targetHost });
+      registerSessionHost(res.session.id, targetHost);
+      setActiveSessionHost(targetHost);
+      applyOpenedForTab(res, false, targetHost, targetHostName);
+      refreshSessionsList({ hostId: targetHost });
     },
-    [applyOpenedForTab, refreshSessionsList, saveActiveTabState]
+    [applyOpenedForTab, hostNameFor, refreshSessionsList, saveActiveTabState]
   );
 
   const handleOnboardingComplete = useCallback(
@@ -1507,11 +1690,32 @@ export function useSessionTabs({
     [activeIds, openTabs, opened?.session.id, sessions, workspaceGroups]
   );
 
+  const activeSessionHostId = useMemo(() => {
+    if (!activeTabId) return sidebarHostId;
+    return openTabs.find((t) => t.sessionId === activeTabId)?.hostId || "local";
+  }, [activeTabId, openTabs, sidebarHostId]);
+
+  const sidebarHostName = useMemo(() => {
+    if (sidebarHostId === "local") return "Local";
+    return machines.find((m) => m.id === sidebarHostId)?.name || sidebarHostId.slice(0, 8);
+  }, [machines, sidebarHostId]);
+
   const onboardingActive = Boolean(
-    bootstrap && authStatus && !authStatus.has_any_auth
+    sidebarHostId === "local" &&
+      openTabs.length === 0 &&
+      bootstrap &&
+      authStatus &&
+      !authStatus.has_any_auth
   );
 
   return {
+    machines,
+    sidebarHostId,
+    sidebarHostName,
+    activeSessionHostId,
+    switchingHost,
+    selectHost,
+    refreshMachines,
     bootstrap,
     authStatus,
     setAuthStatus,

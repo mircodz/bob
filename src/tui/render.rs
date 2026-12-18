@@ -2051,6 +2051,26 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
 
         let mut spans = Vec::new();
         let separator = || Span::styled("  ", text().fg(Palette::FAINT()));
+        if let Some(host) = &app.remote_host {
+            let disconnected = app
+                .live_snapshot
+                .as_ref()
+                .and_then(|s| s.error.as_ref())
+                .is_some();
+            spans.push(Span::styled(
+                if disconnected { "○ " } else { "● " },
+                text().fg(if disconnected {
+                    Palette::ERROR()
+                } else {
+                    Palette::OK()
+                }),
+            ));
+            spans.push(Span::styled(
+                format!("@{}", safe(host)),
+                bold().fg(Palette::ACCENT()),
+            ));
+            spans.push(separator());
+        }
         if let Some(thread) = selected {
             if let Some(session) = app.pane().and_then(|pane| pane.session.as_ref()) {
                 let (mode, color) = if session.permissions.mode == bob::kernel::PermissionMode::Plan

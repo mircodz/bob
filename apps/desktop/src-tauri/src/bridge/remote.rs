@@ -27,9 +27,9 @@ impl DesktopState {
         if status.running {
             return Ok(status);
         }
-        let handle = bob::daemon::start_embedded(
-            self.host.database.clone(),
-            self.host.default_workspace.clone(),
+        let handle = bob::daemon::start_embedded_shared(
+            std::sync::Arc::clone(&self.host),
+            std::sync::Arc::clone(&self.pty),
             None,
         )
         .await?;

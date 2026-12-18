@@ -178,6 +178,69 @@ fn invalid_invocations_keep_actionable_errors() {
     }
 }
 
+#[test]
+fn remote_and_machine_cli_forms_parse_cleanly() {
+    use super::admin::MachinesAction;
+    let cli = Args::try_parse_from([
+        "bob",
+        "--remote",
+        "mac-mini",
+        "--workspace",
+        "/srv/repo",
+        "--resume",
+        "sess-42",
+    ])
+    .unwrap();
+    assert_eq!(cli.remote.as_deref(), Some("mac-mini"));
+    assert_eq!(
+        cli.workspace.as_deref(),
+        Some(std::path::Path::new("/srv/repo"))
+    );
+    assert_eq!(cli.resume.as_deref(), Some("sess-42"));
+
+    let pair_connect = Args::try_parse_from([
+        "bob",
+        "pair",
+        "--connect",
+        "bobpair://v2/test",
+        "--label",
+        "laptop",
+        "--local-only",
+    ])
+    .unwrap();
+    assert!(matches!(
+        pair_connect.command,
+        Some(Command::Pair {
+            connect: Some(ref link),
+            label: Some(ref label),
+            local_only: true,
+            ..
+        }) if link == "bobpair://v2/test" && label == "laptop"
+    ));
+
+    let machines_default = Args::try_parse_from(["bob", "machines"]).unwrap();
+    assert!(matches!(
+        machines_default.command,
+        Some(Command::Machines { action: None })
+    ));
+
+    let machines_ping = Args::try_parse_from(["bob", "machines", "ping", "gpu-box"]).unwrap();
+    assert!(matches!(
+        machines_ping.command,
+        Some(Command::Machines {
+            action: Some(MachinesAction::Ping { ref machine, local_only: false })
+        }) if machine == "gpu-box"
+    ));
+
+    let machines_remove = Args::try_parse_from(["bob", "machines", "remove", "gpu-box"]).unwrap();
+    assert!(matches!(
+        machines_remove.command,
+        Some(Command::Machines {
+            action: Some(MachinesAction::Remove { ref machine })
+        }) if machine == "gpu-box"
+    ));
+}
+
 #[tokio::test]
 async fn selection_defaults_new_and_continue_takes_precedence() {
     use bob::application::SessionSelection;

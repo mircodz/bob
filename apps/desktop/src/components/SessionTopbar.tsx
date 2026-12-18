@@ -7,6 +7,7 @@ import {
   Loader2,
   Minimize2,
   Search,
+  Server,
   Zap,
 } from "lucide-react";
 import type { LspServerHealthDto } from "../api/tauri";
@@ -16,6 +17,7 @@ import { summarizeLspServers } from "../utils/lsp";
 
 interface SessionTopbarProps {
   opened: OpenedSessionDto;
+  hostName?: string;
   gitStatus: GitStatusDto | null;
   lspServers: LspServerHealthDto[];
   budget: ContextBudget | null;
@@ -31,6 +33,7 @@ interface SessionTopbarProps {
 
 export const SessionTopbar: React.FC<SessionTopbarProps> = ({
   opened,
+  hostName,
   gitStatus,
   lspServers,
   budget,
@@ -51,6 +54,16 @@ export const SessionTopbar: React.FC<SessionTopbarProps> = ({
         <span className="topbar-title" title={opened.session.title}>
           {opened.session.title || "Untitled session"}
         </span>
+        {hostName && (
+          <span
+            className="badge badge-accent mono"
+            style={{ gap: 4 }}
+            title={`Running on remote machine ${hostName}`}
+          >
+            <Server size={10} />
+            {hostName}
+          </span>
+        )}
         <button
           type="button"
           className="badge badge-neutral badge-btn"

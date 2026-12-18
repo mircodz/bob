@@ -55,13 +55,18 @@ fn workspace_title(workspace: &Path) -> String {
 
 impl App {
     pub fn terminal_title(&self) -> String {
-        self.titles.current(self.runtime_epoch).map_or_else(
+        let base = self.titles.current(self.runtime_epoch).map_or_else(
             || {
                 self.workspace
                     .as_deref()
                     .map_or_else(|| "Bob".into(), workspace_title)
             },
             str::to_owned,
-        )
+        );
+        if let Some(host) = &self.remote_host {
+            format!("@{host} · {base}")
+        } else {
+            base
+        }
     }
 }

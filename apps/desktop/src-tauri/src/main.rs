@@ -2,20 +2,15 @@
 
 mod bridge;
 mod dto;
-mod pty;
 
-use bob::kernel::{
-    ApprovalOptions, AttachmentData, ContentSearchPage, Diagnosis, MetadataSnapshot,
-    PermissionGrant, PermissionMode, Receipt, SessionTrace, Stats, ThreadTurn, View,
-};
+use bob::kernel::{PermissionGrant, PermissionMode};
+use bob_p2p::MachineStatusDto;
 use bridge::DesktopState;
 use dto::{
-    BootstrapDto, ClipboardImageDto, ClipboardReadDto, ConfigFileDto, ConfigFileWriteResultDto,
-    GitStatusDto, ImageAttachmentInput, LspSnapshotDto, McpSnapshotDto, MemorySnapshotDto,
-    OpenedSessionDto, PreviewSessionDto, ProviderAuthStatusDto, ProviderLoginStartDto,
-    SaveLspServerInput, SaveMcpServerInput, SessionListDto, TraceManifestDto, VoiceStatusDto,
-    WorkspaceDirEntryDto, WorkspaceFileDto,
+    ClipboardImageDto, ClipboardReadDto, ImageAttachmentInput, PtySpawnDto, SaveLspServerInput,
+    SaveMcpServerInput, VoiceStatusDto,
 };
+use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -29,21 +24,75 @@ fn err(error: anyhow::Error) -> String {
     format!("{error:#}")
 }
 
+// ---------------------------------------------------------------------------
+// Multi-machine client management
+// ---------------------------------------------------------------------------
+
 #[tauri::command]
-async fn get_bootstrap(state: State<'_, Arc<DesktopState>>) -> CmdResult<BootstrapDto> {
-    state.bootstrap().await.map_err(err)
+async fn list_machines(state: State<'_, Arc<DesktopState>>) -> CmdResult<Vec<MachineStatusDto>> {
+    state.list_machines().await.map_err(err)
+}
+
+#[tauri::command]
+async fn pair_machine(
+    state: State<'_, Arc<DesktopState>>,
+    ticket_uri: String,
+    device_name: Option<String>,
+) -> CmdResult<MachineStatusDto> {
+    state
+        .pair_machine(ticket_uri, device_name)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn connect_machine(
+    state: State<'_, Arc<DesktopState>>,
+    endpoint_id: String,
+) -> CmdResult<MachineStatusDto> {
+    state.connect_machine(endpoint_id).await.map_err(err)
+}
+
+#[tauri::command]
+async fn disconnect_machine(
+    state: State<'_, Arc<DesktopState>>,
+    endpoint_id: String,
+) -> CmdResult<()> {
+    state.disconnect_machine(endpoint_id).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn remove_machine(
+    state: State<'_, Arc<DesktopState>>,
+    endpoint_id: String,
+) -> CmdResult<bool> {
+    state.remove_machine(endpoint_id).await.map_err(err)
+}
+
+// ---------------------------------------------------------------------------
+// Routed machine commands (local or remote via optional `host_id`)
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+async fn get_bootstrap(
+    state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
+) -> CmdResult<Value> {
+    state.bootstrap(host_id).await.map_err(err)
 }
 
 #[tauri::command]
 async fn list_sessions(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     search: Option<String>,
     workspace: Option<String>,
     before: Option<i64>,
     limit: Option<usize>,
-) -> CmdResult<SessionListDto> {
+) -> CmdResult<Value> {
     state
-        .list_sessions(search, workspace, before, limit)
+        .list_sessions(host_id, search, workspace, before, limit)
         .await
         .map_err(err)
 }
@@ -51,51 +100,62 @@ async fn list_sessions(
 #[tauri::command]
 async fn preview_session(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     session_id: String,
-) -> CmdResult<PreviewSessionDto> {
-    state.preview_session(session_id).await.map_err(err)
-}
-
-#[tauri::command]
-async fn open_session(
-    app: AppHandle,
-    state: State<'_, Arc<DesktopState>>,
-    session_id: String,
-) -> CmdResult<Option<OpenedSessionDto>> {
-    state.open_session(&app, session_id).await.map_err(err)
-}
-
-#[tauri::command]
-async fn close_session(state: State<'_, Arc<DesktopState>>, session_id: String) -> CmdResult<()> {
-    state.close_session(session_id).await.map_err(err)
-}
-
-#[tauri::command]
-async fn create_session(
-    app: AppHandle,
-    state: State<'_, Arc<DesktopState>>,
-    workspace: String,
-    model: Option<String>,
-    reasoning: Option<String>,
-) -> CmdResult<OpenedSessionDto> {
+) -> CmdResult<Value> {
     state
-        .create_session(&app, workspace, model, reasoning)
+        .preview_session(host_id, session_id)
         .await
         .map_err(err)
 }
 
 #[tauri::command]
+async fn open_session(
+    state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
+    session_id: String,
+) -> CmdResult<Value> {
+    state.open_session(host_id, session_id).await.map_err(err)
+}
+
+#[tauri::command]
+async fn close_session(
+    state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
+    session_id: String,
+) -> CmdResult<()> {
+    state.close_session(host_id, session_id).await.map_err(err)
+}
+
+#[tauri::command]
+async fn create_session(
+    state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
+    workspace: String,
+    model: Option<String>,
+    reasoning: Option<String>,
+) -> CmdResult<Value> {
+    state
+        .create_session(host_id, workspace, model, reasoning)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn search_content(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     query: String,
     workspace: Option<String>,
     session_id: Option<String>,
     thread_id: Option<String>,
     before_sequence: Option<i64>,
     limit: Option<usize>,
-) -> CmdResult<ContentSearchPage> {
+) -> CmdResult<Value> {
     state
         .search_content(
+            host_id,
             query,
             workspace,
             session_id,
@@ -121,17 +181,19 @@ async fn read_image_files(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn get_view(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     session_id: Option<String>,
     thread_id: String,
     before: Option<i64>,
     after: Option<i64>,
     around: Option<i64>,
     limit: Option<usize>,
-) -> CmdResult<View> {
+) -> CmdResult<Value> {
     state
-        .get_view(session_id, thread_id, before, after, around, limit)
+        .get_view(host_id, session_id, thread_id, before, after, around, limit)
         .await
         .map_err(err)
 }
@@ -139,45 +201,62 @@ async fn get_view(
 #[tauri::command]
 async fn get_metadata(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     session_id: Option<String>,
     thread_id: String,
-) -> CmdResult<Option<MetadataSnapshot>> {
-    state.get_metadata(session_id, thread_id).await.map_err(err)
+) -> CmdResult<Value> {
+    state
+        .get_metadata(host_id, session_id, thread_id)
+        .await
+        .map_err(err)
 }
 
 #[tauri::command]
 async fn get_thread_turns(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     thread_id: String,
-) -> CmdResult<Vec<ThreadTurn>> {
-    state.get_thread_turns(thread_id).await.map_err(err)
+) -> CmdResult<Value> {
+    state
+        .get_thread_turns(host_id, thread_id)
+        .await
+        .map_err(err)
 }
 
 #[tauri::command]
 async fn get_entry_text(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     thread_id: String,
     sequence: i64,
-) -> CmdResult<String> {
-    state.get_entry_text(thread_id, sequence).await.map_err(err)
+) -> CmdResult<Value> {
+    state
+        .get_entry_text(host_id, thread_id, sequence)
+        .await
+        .map_err(err)
 }
 
 #[tauri::command]
 async fn get_tool_output(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     operation_id: String,
-) -> CmdResult<String> {
-    state.get_tool_output(operation_id).await.map_err(err)
+) -> CmdResult<Value> {
+    state
+        .get_tool_output(host_id, operation_id)
+        .await
+        .map_err(err)
 }
 
 #[tauri::command]
 async fn get_attachment(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     session_id: Option<String>,
     attachment_id: String,
-) -> CmdResult<AttachmentData> {
+) -> CmdResult<Value> {
     state
-        .get_attachment(session_id, attachment_id)
+        .get_attachment(host_id, session_id, attachment_id)
         .await
         .map_err(err)
 }
@@ -185,12 +264,13 @@ async fn get_attachment(
 #[tauri::command]
 async fn get_approval_options(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     session_id: Option<String>,
     operation_id: String,
     revision: i64,
-) -> CmdResult<ApprovalOptions> {
+) -> CmdResult<Value> {
     state
-        .get_approval_options(session_id, operation_id, revision)
+        .get_approval_options(host_id, session_id, operation_id, revision)
         .await
         .map_err(err)
 }
@@ -198,14 +278,15 @@ async fn get_approval_options(
 #[tauri::command]
 async fn submit_message(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     session_id: Option<String>,
     thread_id: String,
     text: String,
     steer: bool,
     attachments: Option<Vec<ImageAttachmentInput>>,
-) -> CmdResult<Receipt> {
+) -> CmdResult<Value> {
     state
-        .submit_message(session_id, thread_id, text, steer, attachments)
+        .submit_message(host_id, session_id, thread_id, text, steer, attachments)
         .await
         .map_err(err)
 }
@@ -213,11 +294,12 @@ async fn submit_message(
 #[tauri::command]
 async fn steer_submission(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     session_id: Option<String>,
     submission_id: String,
-) -> CmdResult<Receipt> {
+) -> CmdResult<Value> {
     state
-        .steer_submission(session_id, submission_id)
+        .steer_submission(host_id, session_id, submission_id)
         .await
         .map_err(err)
 }
@@ -225,11 +307,12 @@ async fn steer_submission(
 #[tauri::command]
 async fn recall_submission(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     session_id: Option<String>,
     submission_id: String,
-) -> CmdResult<Receipt> {
+) -> CmdResult<Value> {
     state
-        .recall_submission(session_id, submission_id)
+        .recall_submission(host_id, session_id, submission_id)
         .await
         .map_err(err)
 }
@@ -237,20 +320,25 @@ async fn recall_submission(
 #[tauri::command]
 async fn stop_thread(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     session_id: Option<String>,
     thread_id: String,
-) -> CmdResult<Receipt> {
-    state.stop_thread(session_id, thread_id).await.map_err(err)
+) -> CmdResult<Value> {
+    state
+        .stop_thread(host_id, session_id, thread_id)
+        .await
+        .map_err(err)
 }
 
 #[tauri::command]
 async fn resume_thread(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     session_id: Option<String>,
     thread_id: String,
-) -> CmdResult<Receipt> {
+) -> CmdResult<Value> {
     state
-        .resume_thread(session_id, thread_id)
+        .resume_thread(host_id, session_id, thread_id)
         .await
         .map_err(err)
 }
@@ -258,11 +346,12 @@ async fn resume_thread(
 #[tauri::command]
 async fn compact_thread(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     session_id: Option<String>,
     thread_id: String,
-) -> CmdResult<Receipt> {
+) -> CmdResult<Value> {
     state
-        .compact_thread(session_id, thread_id)
+        .compact_thread(host_id, session_id, thread_id)
         .await
         .map_err(err)
 }
@@ -270,20 +359,25 @@ async fn compact_thread(
 #[tauri::command]
 async fn clear_thread(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     session_id: Option<String>,
     thread_id: String,
-) -> CmdResult<Receipt> {
-    state.clear_thread(session_id, thread_id).await.map_err(err)
+) -> CmdResult<Value> {
+    state
+        .clear_thread(host_id, session_id, thread_id)
+        .await
+        .map_err(err)
 }
 
 #[tauri::command]
 async fn unwind_thread(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     session_id: Option<String>,
     thread_id: String,
-) -> CmdResult<Receipt> {
+) -> CmdResult<Value> {
     state
-        .unwind_thread(session_id, thread_id)
+        .unwind_thread(host_id, session_id, thread_id)
         .await
         .map_err(err)
 }
@@ -291,32 +385,41 @@ async fn unwind_thread(
 #[tauri::command]
 async fn get_job_output(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     session_id: Option<String>,
     job_id: String,
-) -> CmdResult<String> {
-    state.get_job_output(session_id, job_id).await.map_err(err)
+) -> CmdResult<Value> {
+    state
+        .get_job_output(host_id, session_id, job_id)
+        .await
+        .map_err(err)
 }
 
 #[tauri::command]
 async fn stop_job(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     session_id: Option<String>,
     job_id: String,
-) -> CmdResult<Receipt> {
-    state.stop_job(session_id, job_id).await.map_err(err)
+) -> CmdResult<Value> {
+    state
+        .stop_job(host_id, session_id, job_id)
+        .await
+        .map_err(err)
 }
 
 #[tauri::command]
 async fn decide_approval(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     session_id: Option<String>,
     operation_id: String,
     revision: i64,
     approve: bool,
     grant: Option<PermissionGrant>,
-) -> CmdResult<Receipt> {
+) -> CmdResult<Value> {
     state
-        .decide_approval(session_id, operation_id, revision, approve, grant)
+        .decide_approval(host_id, session_id, operation_id, revision, approve, grant)
         .await
         .map_err(err)
 }
@@ -324,13 +427,14 @@ async fn decide_approval(
 #[tauri::command]
 async fn answer_question(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     session_id: Option<String>,
     operation_id: String,
     revision: i64,
     answer: String,
-) -> CmdResult<Receipt> {
+) -> CmdResult<Value> {
     state
-        .answer_question(session_id, operation_id, revision, answer)
+        .answer_question(host_id, session_id, operation_id, revision, answer)
         .await
         .map_err(err)
 }
@@ -338,14 +442,22 @@ async fn answer_question(
 #[tauri::command]
 async fn decide_plan(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     session_id: Option<String>,
     operation_id: String,
     revision: i64,
     approve: bool,
     feedback: Option<String>,
-) -> CmdResult<Receipt> {
+) -> CmdResult<Value> {
     state
-        .decide_plan(session_id, operation_id, revision, approve, feedback)
+        .decide_plan(
+            host_id,
+            session_id,
+            operation_id,
+            revision,
+            approve,
+            feedback,
+        )
         .await
         .map_err(err)
 }
@@ -353,11 +465,12 @@ async fn decide_plan(
 #[tauri::command]
 async fn set_permission_mode(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     session_id: Option<String>,
     mode: PermissionMode,
-) -> CmdResult<Receipt> {
+) -> CmdResult<Value> {
     state
-        .set_permission_mode(session_id, mode)
+        .set_permission_mode(host_id, session_id, mode)
         .await
         .map_err(err)
 }
@@ -365,47 +478,58 @@ async fn set_permission_mode(
 #[tauri::command]
 async fn set_yolo(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     session_id: Option<String>,
     enabled: bool,
-) -> CmdResult<Receipt> {
-    state.set_yolo(session_id, enabled).await.map_err(err)
-}
-
-#[tauri::command]
-async fn set_model(
-    state: State<'_, Arc<DesktopState>>,
-    session_id: Option<String>,
-    thread_id: String,
-    model: String,
-    reasoning: Option<String>,
-) -> CmdResult<bob::kernel::SessionSnapshot> {
+) -> CmdResult<Value> {
     state
-        .set_model(session_id, thread_id, model, reasoning)
+        .set_yolo(host_id, session_id, enabled)
         .await
         .map_err(err)
 }
 
 #[tauri::command]
-async fn get_stats(state: State<'_, Arc<DesktopState>>, days: Option<u32>) -> CmdResult<Stats> {
-    state.get_stats(days).await.map_err(err)
+async fn set_model(
+    state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
+    session_id: Option<String>,
+    thread_id: String,
+    model: String,
+    reasoning: Option<String>,
+) -> CmdResult<Value> {
+    state
+        .set_model(host_id, session_id, thread_id, model, reasoning)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn get_stats(
+    state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
+    days: Option<u32>,
+) -> CmdResult<Value> {
+    state.get_stats(host_id, days).await.map_err(err)
 }
 
 #[tauri::command]
 async fn get_diagnose(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     session_id: Option<String>,
-) -> CmdResult<Diagnosis> {
-    state.get_diagnose(session_id).await.map_err(err)
+) -> CmdResult<Value> {
+    state.get_diagnose(host_id, session_id).await.map_err(err)
 }
 
 #[tauri::command]
 async fn get_session_trace(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     session_id: String,
     thread_id: Option<String>,
-) -> CmdResult<SessionTrace> {
+) -> CmdResult<Value> {
     state
-        .get_session_trace(session_id, thread_id)
+        .get_session_trace(host_id, session_id, thread_id)
         .await
         .map_err(err)
 }
@@ -413,9 +537,13 @@ async fn get_session_trace(
 #[tauri::command]
 async fn get_trace_manifest(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     artifact_id: String,
-) -> CmdResult<TraceManifestDto> {
-    state.get_trace_manifest(artifact_id).await.map_err(err)
+) -> CmdResult<Value> {
+    state
+        .get_trace_manifest(host_id, artifact_id)
+        .await
+        .map_err(err)
 }
 
 #[tauri::command]
@@ -524,36 +652,41 @@ async fn remote_set_service(
 #[tauri::command]
 async fn provider_auth_status(
     state: State<'_, Arc<DesktopState>>,
-) -> CmdResult<ProviderAuthStatusDto> {
-    Ok(state.provider_auth_status())
+    host_id: Option<String>,
+) -> CmdResult<Value> {
+    state.provider_auth_status(host_id).await.map_err(err)
 }
 
 #[tauri::command]
 async fn provider_start_login(
-    app: AppHandle,
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     provider: String,
-) -> CmdResult<ProviderLoginStartDto> {
+) -> CmdResult<Value> {
     state
-        .provider_start_login(&app, provider)
+        .provider_start_login(host_id, provider)
         .await
         .map_err(err)
 }
 
 #[tauri::command]
-async fn provider_cancel_login(state: State<'_, Arc<DesktopState>>) -> CmdResult<()> {
-    state.provider_cancel_login().await.map_err(err)
+async fn provider_cancel_login(
+    state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
+) -> CmdResult<()> {
+    state.provider_cancel_login(host_id).await.map_err(err)
 }
 
 #[tauri::command]
 async fn provider_set_api_key(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     provider: String,
     api_key: String,
     base_url: Option<String>,
-) -> CmdResult<ProviderAuthStatusDto> {
+) -> CmdResult<Value> {
     state
-        .provider_set_api_key(provider, api_key, base_url)
+        .provider_set_api_key(host_id, provider, api_key, base_url)
         .await
         .map_err(err)
 }
@@ -561,17 +694,22 @@ async fn provider_set_api_key(
 #[tauri::command]
 async fn provider_logout(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     provider: String,
-) -> CmdResult<ProviderAuthStatusDto> {
-    state.provider_logout(provider).await.map_err(err)
+) -> CmdResult<Value> {
+    state.provider_logout(host_id, provider).await.map_err(err)
 }
 
 #[tauri::command]
 async fn provider_set_default(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     provider: String,
-) -> CmdResult<ProviderAuthStatusDto> {
-    state.provider_set_default(provider).await.map_err(err)
+) -> CmdResult<Value> {
+    state
+        .provider_set_default(host_id, provider)
+        .await
+        .map_err(err)
 }
 
 #[tauri::command]
@@ -647,28 +785,34 @@ $n.Dispose()
 #[tauri::command]
 async fn get_git_status(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     workspace: String,
-) -> CmdResult<GitStatusDto> {
-    state.get_git_status(workspace).await.map_err(err)
+) -> CmdResult<Value> {
+    state.get_git_status(host_id, workspace).await.map_err(err)
 }
 
 #[tauri::command]
 async fn get_git_diff(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     workspace: String,
     path: Option<String>,
-) -> CmdResult<String> {
-    state.get_git_diff(workspace, path).await.map_err(err)
+) -> CmdResult<Value> {
+    state
+        .get_git_diff(host_id, workspace, path)
+        .await
+        .map_err(err)
 }
 
 #[tauri::command]
 async fn list_workspace_files(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     workspace: String,
     query: String,
-) -> CmdResult<Vec<String>> {
+) -> CmdResult<Value> {
     state
-        .list_workspace_files(workspace, query)
+        .list_workspace_files(host_id, workspace, query)
         .await
         .map_err(err)
 }
@@ -676,11 +820,12 @@ async fn list_workspace_files(
 #[tauri::command]
 async fn list_workspace_dir(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     workspace: String,
     rel_path: Option<String>,
-) -> CmdResult<Vec<WorkspaceDirEntryDto>> {
+) -> CmdResult<Value> {
     state
-        .list_workspace_dir(workspace, rel_path)
+        .list_workspace_dir(host_id, workspace, rel_path)
         .await
         .map_err(err)
 }
@@ -688,11 +833,24 @@ async fn list_workspace_dir(
 #[tauri::command]
 async fn read_workspace_file(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     workspace: String,
     rel_path: String,
-) -> CmdResult<WorkspaceFileDto> {
+) -> CmdResult<Value> {
     state
-        .read_workspace_file(workspace, rel_path)
+        .read_workspace_file(host_id, workspace, rel_path)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn list_host_directories(
+    state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
+    path: Option<String>,
+) -> CmdResult<Value> {
+    state
+        .list_host_directories(host_id, path)
         .await
         .map_err(err)
 }
@@ -700,23 +858,34 @@ async fn read_workspace_file(
 #[tauri::command]
 async fn list_memories(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     workspace: Option<String>,
-) -> CmdResult<MemorySnapshotDto> {
-    state.list_memories(workspace).await.map_err(err)
+) -> CmdResult<Value> {
+    state.list_memories(host_id, workspace).await.map_err(err)
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn create_memory(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     scope: String,
     directory: Option<String>,
     content: String,
     pinned: Option<bool>,
     enabled: Option<bool>,
     active_workspace: Option<String>,
-) -> CmdResult<MemorySnapshotDto> {
+) -> CmdResult<Value> {
     state
-        .create_memory(scope, directory, content, pinned, enabled, active_workspace)
+        .create_memory(
+            host_id,
+            scope,
+            directory,
+            content,
+            pinned,
+            enabled,
+            active_workspace,
+        )
         .await
         .map_err(err)
 }
@@ -724,12 +893,13 @@ async fn create_memory(
 #[tauri::command]
 async fn update_memory(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     id: i64,
     content: String,
     active_workspace: Option<String>,
-) -> CmdResult<MemorySnapshotDto> {
+) -> CmdResult<Value> {
     state
-        .update_memory(id, content, active_workspace)
+        .update_memory(host_id, id, content, active_workspace)
         .await
         .map_err(err)
 }
@@ -737,12 +907,13 @@ async fn update_memory(
 #[tauri::command]
 async fn set_memory_pinned(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     id: i64,
     pinned: bool,
     active_workspace: Option<String>,
-) -> CmdResult<MemorySnapshotDto> {
+) -> CmdResult<Value> {
     state
-        .set_memory_pinned(id, pinned, active_workspace)
+        .set_memory_pinned(host_id, id, pinned, active_workspace)
         .await
         .map_err(err)
 }
@@ -750,12 +921,13 @@ async fn set_memory_pinned(
 #[tauri::command]
 async fn set_memory_enabled(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     id: i64,
     enabled: bool,
     active_workspace: Option<String>,
-) -> CmdResult<MemorySnapshotDto> {
+) -> CmdResult<Value> {
     state
-        .set_memory_enabled(id, enabled, active_workspace)
+        .set_memory_enabled(host_id, id, enabled, active_workspace)
         .await
         .map_err(err)
 }
@@ -763,13 +935,14 @@ async fn set_memory_enabled(
 #[tauri::command]
 async fn move_memory_scope(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     id: i64,
     scope: String,
     directory: Option<String>,
     active_workspace: Option<String>,
-) -> CmdResult<MemorySnapshotDto> {
+) -> CmdResult<Value> {
     state
-        .move_memory_scope(id, scope, directory, active_workspace)
+        .move_memory_scope(host_id, id, scope, directory, active_workspace)
         .await
         .map_err(err)
 }
@@ -777,10 +950,14 @@ async fn move_memory_scope(
 #[tauri::command]
 async fn delete_memory(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     id: i64,
     active_workspace: Option<String>,
-) -> CmdResult<MemorySnapshotDto> {
-    state.delete_memory(id, active_workspace).await.map_err(err)
+) -> CmdResult<Value> {
+    state
+        .delete_memory(host_id, id, active_workspace)
+        .await
+        .map_err(err)
 }
 
 #[tauri::command]
@@ -834,11 +1011,12 @@ async fn pick_folder() -> CmdResult<Option<String>> {
 #[tauri::command]
 async fn list_mcp_servers(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     workspace: Option<String>,
     session_id: Option<String>,
-) -> CmdResult<McpSnapshotDto> {
+) -> CmdResult<Value> {
     state
-        .list_mcp_servers(workspace, session_id)
+        .list_mcp_servers(host_id, workspace, session_id)
         .await
         .map_err(err)
 }
@@ -846,12 +1024,13 @@ async fn list_mcp_servers(
 #[tauri::command]
 async fn save_mcp_server(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     input: SaveMcpServerInput,
     workspace: Option<String>,
     session_id: Option<String>,
-) -> CmdResult<McpSnapshotDto> {
+) -> CmdResult<Value> {
     state
-        .save_mcp_server(input, workspace, session_id)
+        .save_mcp_server(host_id, input, workspace, session_id)
         .await
         .map_err(err)
 }
@@ -859,13 +1038,14 @@ async fn save_mcp_server(
 #[tauri::command]
 async fn remove_mcp_server(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     name: String,
     scope: String,
     workspace: Option<String>,
     session_id: Option<String>,
-) -> CmdResult<McpSnapshotDto> {
+) -> CmdResult<Value> {
     state
-        .remove_mcp_server(name, scope, workspace, session_id)
+        .remove_mcp_server(host_id, name, scope, workspace, session_id)
         .await
         .map_err(err)
 }
@@ -873,12 +1053,13 @@ async fn remove_mcp_server(
 #[tauri::command]
 async fn reload_mcp_servers(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     server_name: Option<String>,
     workspace: Option<String>,
     session_id: Option<String>,
-) -> CmdResult<McpSnapshotDto> {
+) -> CmdResult<Value> {
     state
-        .reload_mcp_servers(server_name, workspace, session_id)
+        .reload_mcp_servers(host_id, server_name, workspace, session_id)
         .await
         .map_err(err)
 }
@@ -886,54 +1067,55 @@ async fn reload_mcp_servers(
 #[tauri::command]
 async fn list_lsp_servers(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     workspace: Option<String>,
     session_id: Option<String>,
-) -> CmdResult<LspSnapshotDto> {
+) -> CmdResult<Value> {
     state
-        .list_lsp_servers(workspace, session_id)
+        .list_lsp_servers(host_id, workspace, session_id)
         .await
         .map_err(err)
 }
 
 #[tauri::command]
 async fn save_lsp_server(
-    app: AppHandle,
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     input: SaveLspServerInput,
     workspace: Option<String>,
     session_id: Option<String>,
-) -> CmdResult<LspSnapshotDto> {
+) -> CmdResult<Value> {
     state
-        .save_lsp_server(&app, input, workspace, session_id)
+        .save_lsp_server(host_id, input, workspace, session_id)
         .await
         .map_err(err)
 }
 
 #[tauri::command]
 async fn remove_lsp_server(
-    app: AppHandle,
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     name: String,
     scope: String,
     workspace: Option<String>,
     session_id: Option<String>,
-) -> CmdResult<LspSnapshotDto> {
+) -> CmdResult<Value> {
     state
-        .remove_lsp_server(&app, name, scope, workspace, session_id)
+        .remove_lsp_server(host_id, name, scope, workspace, session_id)
         .await
         .map_err(err)
 }
 
 #[tauri::command]
 async fn reload_lsp_servers(
-    app: AppHandle,
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     server_name: Option<String>,
     workspace: Option<String>,
     session_id: Option<String>,
-) -> CmdResult<LspSnapshotDto> {
+) -> CmdResult<Value> {
     state
-        .reload_lsp_servers(&app, server_name, workspace, session_id)
+        .reload_lsp_servers(host_id, server_name, workspace, session_id)
         .await
         .map_err(err)
 }
@@ -941,24 +1123,28 @@ async fn reload_lsp_servers(
 #[tauri::command]
 async fn read_config_file(
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     path: String,
     workspace: Option<String>,
-) -> CmdResult<ConfigFileDto> {
-    state.read_config_file(path, workspace).await.map_err(err)
+) -> CmdResult<Value> {
+    state
+        .read_config_file(host_id, path, workspace)
+        .await
+        .map_err(err)
 }
 
 #[tauri::command]
 async fn write_config_file(
-    app: AppHandle,
     state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     path: String,
     content: String,
     workspace: Option<String>,
     reload_server: Option<String>,
     session_id: Option<String>,
-) -> CmdResult<ConfigFileWriteResultDto> {
+) -> CmdResult<Value> {
     state
-        .write_config_file(&app, path, content, workspace, reload_server, session_id)
+        .write_config_file(host_id, path, content, workspace, reload_server, session_id)
         .await
         .map_err(err)
 }
@@ -966,53 +1152,37 @@ async fn write_config_file(
 #[tauri::command]
 async fn pty_spawn(
     app: AppHandle,
-    pty: State<'_, Arc<pty::PtyManager>>,
+    state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
     id: String,
     workspace: String,
     cols: u16,
     rows: u16,
-) -> CmdResult<pty::PtySpawnDto> {
-    let pty = Arc::clone(pty.inner());
-    tokio::task::spawn_blocking(move || pty.spawn(app, id, &workspace, cols, rows))
+) -> CmdResult<PtySpawnDto> {
+    state
+        .pty_spawn(&app, host_id, id, workspace, cols, rows)
         .await
-        .map_err(|e| format!("pty spawn task failed: {e}"))?
         .map_err(err)
 }
 
 #[tauri::command]
-async fn pty_write(
-    pty: State<'_, Arc<pty::PtyManager>>,
-    id: String,
-    data: String,
-) -> CmdResult<()> {
-    let pty = Arc::clone(pty.inner());
-    tokio::task::spawn_blocking(move || pty.write(&id, &data))
-        .await
-        .map_err(|e| format!("pty write task failed: {e}"))?
-        .map_err(err)
+async fn pty_write(state: State<'_, Arc<DesktopState>>, id: String, data: String) -> CmdResult<()> {
+    state.pty_write(id, data).await.map_err(err)
 }
 
 #[tauri::command]
 async fn pty_resize(
-    pty: State<'_, Arc<pty::PtyManager>>,
+    state: State<'_, Arc<DesktopState>>,
     id: String,
     cols: u16,
     rows: u16,
 ) -> CmdResult<()> {
-    let pty = Arc::clone(pty.inner());
-    tokio::task::spawn_blocking(move || pty.resize(&id, cols, rows))
-        .await
-        .map_err(|e| format!("pty resize task failed: {e}"))?
-        .map_err(err)
+    state.pty_resize(id, cols, rows).await.map_err(err)
 }
 
 #[tauri::command]
-async fn pty_kill(pty: State<'_, Arc<pty::PtyManager>>, id: String) -> CmdResult<()> {
-    let pty = Arc::clone(pty.inner());
-    tokio::task::spawn_blocking(move || pty.kill(&id))
-        .await
-        .map_err(|e| format!("pty kill task failed: {e}"))?;
-    Ok(())
+async fn pty_kill(state: State<'_, Arc<DesktopState>>, id: String) -> CmdResult<()> {
+    state.pty_kill(id).await.map_err(err)
 }
 
 #[tauri::command]
@@ -1094,16 +1264,15 @@ fn ensure_helper_env() {
 fn main() {
     ensure_helper_env();
     let state = Arc::new(DesktopState::new().expect("initialize bob desktop state"));
-    let pty_manager = Arc::new(pty::PtyManager::new());
+    let state_for_setup = state.clone();
     let state_for_close = state.clone();
-    let pty_for_close = pty_manager.clone();
-    let pty_for_exit = pty_manager.clone();
+    let state_for_exit = state.clone();
 
     let closing = Arc::new(AtomicBool::new(false));
     tauri::Builder::default()
         .manage(state)
-        .manage(pty_manager)
-        .setup(|app| {
+        .setup(move |app| {
+            state_for_setup.start_event_bridges(app.handle().clone());
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_background_color(Some(Color(23, 27, 34, 255)));
                 #[cfg(target_os = "windows")]
@@ -1119,10 +1288,8 @@ fn main() {
                 if !closing.swap(true, Ordering::SeqCst) {
                     api.prevent_close();
                     let state = state_for_close.clone();
-                    let pty = pty_for_close.clone();
                     let handle = window.app_handle().clone();
                     tauri::async_runtime::spawn(async move {
-                        let _ = tokio::task::spawn_blocking(move || pty.kill_all()).await;
                         state.shutdown().await;
                         handle.exit(0);
                     });
@@ -1130,6 +1297,11 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            list_machines,
+            pair_machine,
+            connect_machine,
+            disconnect_machine,
+            remove_machine,
             get_bootstrap,
             list_sessions,
             search_content,
@@ -1171,6 +1343,7 @@ fn main() {
             list_workspace_files,
             list_workspace_dir,
             read_workspace_file,
+            list_host_directories,
             list_memories,
             create_memory,
             update_memory,
@@ -1224,7 +1397,7 @@ fn main() {
         .expect("error while building bob desktop")
         .run(move |_app_handle, event| {
             if let RunEvent::Exit = event {
-                pty_for_exit.kill_all();
+                state_for_exit.pty.kill_all();
             }
         });
 }

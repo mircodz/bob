@@ -1,35 +1,38 @@
-use super::DesktopState;
-use crate::dto::{WorkspaceDirEntryDto, WorkspaceFileDto};
+use crate::host::dto::{
+    HostDirEntryDto, HostDirListingDto, WorkspaceDirEntryDto, WorkspaceFileDto,
+};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
 const MAX_WORKSPACE_FILE_BYTES: usize = 512 * 1024;
 const MAX_DIR_ENTRIES: usize = 2_000;
 
-impl DesktopState {
-    pub async fn list_workspace_dir(
-        &self,
-        workspace: String,
-        rel_path: Option<String>,
-    ) -> Result<Vec<WorkspaceDirEntryDto>> {
-        tokio::task::spawn_blocking(move || {
-            read_workspace_dir_entries(Path::new(&workspace), rel_path.as_deref())
-        })
-        .await
-        .context("list workspace dir task failed")?
-    }
+pub async fn list_workspace_dir(
+    workspace: String,
+    rel_path: Option<String>,
+) -> Result<Vec<WorkspaceDirEntryDto>> {
+    tokio::task::spawn_blocking(move || {
+        read_workspace_dir_entries(Path::new(&workspace), rel_path.as_deref())
+    })
+    .await
+    .context("list workspace dir task failed")?
+}
 
-    pub async fn read_workspace_file(
-        &self,
-        workspace: String,
-        rel_path: String,
-    ) -> Result<WorkspaceFileDto> {
-        tokio::task::spawn_blocking(move || {
-            read_workspace_file_content(Path::new(&workspace), &rel_path)
-        })
+pub async fn read_workspace_file(workspace: String, rel_path: String) -> Result<WorkspaceFileDto> {
+    tokio::task::spawn_blocking(move || {
+        read_workspace_file_content(Path::new(&workspace), &rel_path)
+    })
+    .await
+    .context("read workspace file task failed")?
+}
+
+pub async fn list_host_directories(
+    path: Option<String>,
+    default_workspace: PathBuf,
+) -> Result<HostDirListingDto> {
+    tokio::task::spawn_blocking(move || read_host_directories(path.as_deref(), &default_workspace))
         .await
-        .context("read workspace file task failed")?
-    }
+        .context("list host directories task failed")?
 }
 
 fn resolve_workspace_subpath(workspace: &Path, rel: Option<&str>) -> Result<(PathBuf, PathBuf)> {
@@ -175,6 +178,76 @@ fn read_workspace_file_content(workspace: &Path, rel: &str) -> Result<WorkspaceF
     })
 }
 
+fn read_host_directories(
+    path: Option<&str>,
+    default_workspace: &Path,
+) -> Result<HostDirListingDto> {
+    let home = std::env::home_dir();
+    let raw_target = path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if let Some(rest) = s.strip_prefix("~/") {
+                if let Some(ref h) = home {
+                    return h.join(rest);
+                }
+            } else if s == "~" {
+                if let Some(ref h) = home {
+                    return h.clone();
+                }
+            }
+            PathBuf::from(s)
+        })
+        .unwrap_or_else(|| {
+            if default_workspace.is_dir() {
+                default_workspace.to_path_buf()
+            } else {
+                home.clone().unwrap_or_else(|| PathBuf::from("/"))
+            }
+        });
+    let dir = std::fs::canonicalize(&raw_target)
+        .with_context(|| format!("directory not found: {}", raw_target.display()))?;
+    anyhow::ensure!(dir.is_dir(), "path is not a directory: {}", dir.display());
+
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(&dir)?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == ".git" {
+            continue;
+        }
+        let entry_path = entry.path();
+        let Ok(meta) = std::fs::metadata(&entry_path) else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let is_git_repo = entry_path.join(".git").exists();
+        entries.push(HostDirEntryDto {
+            name,
+            path: entry_path.to_string_lossy().into_owned(),
+            is_git_repo,
+        });
+        if entries.len() >= MAX_DIR_ENTRIES {
+            break;
+        }
+    }
+    entries.sort_by(|a, b| {
+        let a_hidden = a.name.starts_with('.');
+        let b_hidden = b.name.starts_with('.');
+        a_hidden
+            .cmp(&b_hidden)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(HostDirListingDto {
+        path: dir.to_string_lossy().into_owned(),
+        parent: dir.parent().map(|p| p.to_string_lossy().into_owned()),
+        home: home.map(|h| h.to_string_lossy().into_owned()),
+        entries,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,6 +299,9 @@ mod tests {
         assert!(read_workspace_dir_entries(&root, Some("../")).is_err());
         assert!(read_workspace_file_content(&root, "../etc/passwd").is_err());
         assert!(read_workspace_file_content(&root, "/etc/passwd").is_err());
+
+        let listing = read_host_directories(Some(root.to_str().unwrap()), &root).unwrap();
+        assert!(listing.entries.iter().any(|e| e.name == "src"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

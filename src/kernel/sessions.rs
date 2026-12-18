@@ -109,6 +109,9 @@ impl SessionCatalog {
     pub fn thread_turns(&self, thread: ThreadId) -> anyhow::Result<Vec<ThreadTurn>> {
         self.store.thread_turns(&thread)
     }
+    pub fn tool_input(&self, operation: OperationId) -> anyhow::Result<serde_json::Value> {
+        crate::kernel::jobs::tool_input(&self.store.db, &operation)
+    }
     pub fn tool_output(
         &self,
         operation: OperationId,
@@ -116,6 +119,9 @@ impl SessionCatalog {
         limit: usize,
     ) -> anyhow::Result<TextPage> {
         self.store.tool_output(&operation, offset, limit)
+    }
+    pub fn usage(&self, session: Option<SessionId>) -> anyhow::Result<UsageSnapshot> {
+        usage(&self.store.db, session.as_ref())
     }
     pub fn session(&self, id: SessionId) -> anyhow::Result<SessionSnapshot> {
         session(&self.store.db, &id)

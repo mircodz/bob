@@ -23,7 +23,7 @@ impl Query {
 
     pub(super) async fn read(
         self,
-        handle: &bob::kernel::Handle,
+        handle: &super::super::handle::TuiHandle,
         thread: bob::kernel::ThreadId,
         limit: usize,
     ) -> anyhow::Result<View> {

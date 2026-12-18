@@ -301,9 +301,32 @@ pub(super) async fn execute(
     .await
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) async fn execute_with_defaults(
     request: Request,
     handle: &Handle,
+    thread: &ThreadSummary,
+    workspace: Option<PathBuf>,
+    services: Option<Arc<bob::services::Services>>,
+    provider: Option<bob::provider::ProviderService>,
+    defaults: &DefaultsWriter,
+) -> Result<Outcome> {
+    let tui_handle = super::handle::TuiHandle::Local(handle.clone());
+    execute_with_defaults_tui(
+        request,
+        &tui_handle,
+        thread,
+        workspace,
+        services,
+        provider,
+        defaults,
+    )
+    .await
+}
+
+pub(super) async fn execute_with_defaults_tui(
+    request: Request,
+    handle: &super::handle::TuiHandle,
     thread: &ThreadSummary,
     workspace: Option<PathBuf>,
     services: Option<Arc<bob::services::Services>>,
@@ -332,7 +355,7 @@ pub(super) async fn execute_with_defaults(
                 );
             }
             let session = handle.session(thread.session.clone()).await?;
-            let receipt = bob::application::new_session(handle, &session).await?;
+            let receipt = handle.create_new_session(&session).await?;
             return Ok(Outcome::Session(receipt));
         }
         Request::Clear => {
@@ -412,6 +435,52 @@ pub(super) async fn execute_with_defaults(
                         },
                     });
                 }
+            } else if handle.is_remote() {
+                let ws = workspace.as_ref().map(|p| p.to_string_lossy().into_owned());
+                if let Ok(mcp) = handle.remote_mcp(ws.clone(), None).await {
+                    for server in mcp.servers {
+                        let failed = server.state != "ready";
+                        integrations.push(super::diagnose::Integration {
+                            line: format!(
+                                "MCP       {} · {} · {} {}",
+                                server.name,
+                                server.state,
+                                server.tools,
+                                if server.tools == 1 { "tool" } else { "tools" }
+                            ),
+                            problem: failed.then(|| {
+                                format!(
+                                    "MCP server {} is {}{}; /mcp shows details.",
+                                    server.name,
+                                    server.state,
+                                    server
+                                        .message
+                                        .as_deref()
+                                        .map(|m| format!(": {m}"))
+                                        .unwrap_or_default()
+                                )
+                            }),
+                        });
+                    }
+                }
+                if let Ok(lsp) = handle.remote_lsp(ws, None).await {
+                    for server in lsp.servers {
+                        integrations.push(super::diagnose::Integration {
+                            line: format!("LSP       {} · {}", server.name, server.state),
+                            problem: (server.state == "failed").then(|| {
+                                format!(
+                                    "Language server {} failed{}",
+                                    server.name,
+                                    server
+                                        .message
+                                        .as_deref()
+                                        .map(|m| format!(": {m}"))
+                                        .unwrap_or_default()
+                                )
+                            }),
+                        });
+                    }
+                }
             }
             return Ok(Outcome::Notice(super::diagnose::report(
                 &diagnosis,
@@ -436,7 +505,13 @@ pub(super) async fn execute_with_defaults(
                     session.profile.reasoning.label()
                 )));
             };
-            return update_model(handle, thread, &model, defaults, |requested| async move {
+            if handle.is_remote() {
+                let mut context = handle.context(thread.id.clone()).await?;
+                let requested = bob::provider::qualify_model_id(&model, &context.profile.model)?;
+                context.profile.model = requested;
+                return commit_profile_tui(handle, context, None, defaults).await;
+            }
+            return update_model_tui(handle, thread, &model, defaults, |requested| async move {
                 provider
                     .context("Provider service has not connected")?
                     .ensure_model(&requested)
@@ -517,13 +592,9 @@ pub(super) async fn execute_with_defaults(
             let root = handle.session(thread.session.clone()).await?.thread == thread.id;
             let mut context = session;
             context.profile.reasoning = effort;
-            return commit_profile(
-                handle,
-                context,
-                root.then_some(DefaultChange::Reasoning(effort)),
-                defaults,
-            )
-            .await;
+            let save_default =
+                (!handle.is_remote() && root).then_some(DefaultChange::Reasoning(effort));
+            return commit_profile_tui(handle, context, save_default, defaults).await;
         }
         Request::Theme(name) => {
             let Some(name) = name else {
@@ -535,12 +606,14 @@ pub(super) async fn execute_with_defaults(
                     bob::ui::theme::Theme::NAMES.join(", ")
                 );
             }
-            let workspace = workspace.context("Workspace metadata unavailable")?;
-            let saved = name.clone();
-            tokio::task::spawn_blocking(move || {
-                bob::core::config::set_theme_in_project(&workspace, &saved)
-            })
-            .await??;
+            if !handle.is_remote() {
+                let workspace = workspace.context("Workspace metadata unavailable")?;
+                let saved = name.clone();
+                tokio::task::spawn_blocking(move || {
+                    bob::core::config::set_theme_in_project(&workspace, &saved)
+                })
+                .await??;
+            }
             return Ok(Outcome::Theme(name));
         }
         Request::Voice(name) => return voice_model(name, workspace).await,
@@ -576,6 +649,31 @@ pub(super) async fn execute_with_defaults(
             }
         }
         Request::Memory(offset) => {
+            if handle.is_remote() {
+                let ws = workspace.as_ref().map(|p| p.to_string_lossy().into_owned());
+                let snap = handle.remote_memories(ws).await?;
+                let mut lines = Vec::new();
+                for (label, scope_key) in [("Repo", "repo"), ("Global", "global")] {
+                    let entries: Vec<_> = snap
+                        .entries
+                        .iter()
+                        .filter(|e| e.scope == scope_key)
+                        .skip(offset)
+                        .take(50)
+                        .collect();
+                    lines.push(format!("{label} memories · offset {offset}"));
+                    if entries.is_empty() {
+                        lines.push("No saved memories.".into());
+                    }
+                    for entry in &entries {
+                        lines.push(format!("#{} {}", entry.id, entry.content));
+                    }
+                    if entries.len() == 50 {
+                        lines.push(format!("Next page: /memory {}", offset + 50));
+                    }
+                }
+                return Ok(Outcome::Notice(lines.join("\n")));
+            }
             let services = services.context("Memory service has not connected")?;
             let text = tokio::task::spawn_blocking(move || -> Result<String> {
                 use bob::core::memory::MemoryScope;
@@ -602,6 +700,31 @@ pub(super) async fn execute_with_defaults(
             return Ok(Outcome::Notice(text));
         }
         Request::Mcp { reload } => {
+            if handle.is_remote() {
+                let ws = workspace.as_ref().map(|p| p.to_string_lossy().into_owned());
+                let snap = handle.remote_mcp(ws, reload).await?;
+                let text = if snap.servers.is_empty() {
+                    "No configured MCP servers.".into()
+                } else {
+                    snap.servers
+                        .into_iter()
+                        .map(|s| {
+                            format!(
+                                "{} · {} · {} · {} {}{}",
+                                s.name,
+                                s.transport,
+                                s.state,
+                                s.tools,
+                                if s.tools == 1 { "tool" } else { "tools" },
+                                s.message
+                                    .map_or(String::new(), |message| format!(" · {message}"))
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                return Ok(Outcome::Notice(text));
+            }
             let services = services.context("MCP service has not connected")?;
             let statuses = if let Some(target) = reload {
                 let ws = workspace.as_deref().unwrap_or_else(|| services.workspace());
@@ -640,6 +763,28 @@ pub(super) async fn execute_with_defaults(
             return Ok(Outcome::Notice(text));
         }
         Request::Lsp { reload } => {
+            if handle.is_remote() {
+                let ws = workspace.as_ref().map(|p| p.to_string_lossy().into_owned());
+                let snap = handle.remote_lsp(ws, reload).await?;
+                let text = if snap.servers.is_empty() {
+                    "No language servers configured on remote host.".into()
+                } else {
+                    snap.servers
+                        .into_iter()
+                        .map(|s| {
+                            format!(
+                                "{} · {}{}",
+                                s.name,
+                                s.state,
+                                s.message
+                                    .map_or(String::new(), |message| format!(" · {message}"))
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                return Ok(Outcome::Notice(text));
+            }
             let services = services.context("LSP service has not connected")?;
             let statuses = if let Some(target) = reload {
                 let ws = workspace
@@ -874,8 +1019,8 @@ enum DefaultChange {
     Reasoning(ReasoningEffort),
 }
 
-async fn commit_profile(
-    handle: &Handle,
+async fn commit_profile_tui(
+    handle: &super::handle::TuiHandle,
     context: bob::kernel::ContextSnapshot,
     change: Option<DefaultChange>,
     defaults: &DefaultsWriter,
@@ -916,8 +1061,24 @@ async fn commit_profile(
     Ok(Outcome::Receipt(receipt))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) async fn update_model<F, Fut>(
     handle: &Handle,
+    thread: &ThreadSummary,
+    model: &str,
+    defaults: &DefaultsWriter,
+    discover: F,
+) -> Result<Outcome>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<String>>,
+{
+    let tui_handle = super::handle::TuiHandle::Local(handle.clone());
+    update_model_tui(&tui_handle, thread, model, defaults, discover).await
+}
+
+async fn update_model_tui<F, Fut>(
+    handle: &super::handle::TuiHandle,
     thread: &ThreadSummary,
     model: &str,
     defaults: &DefaultsWriter,
@@ -933,7 +1094,7 @@ where
     let model = discover(requested).await?;
     handle.refresh_models().await?;
     context.profile.model = model.clone();
-    commit_profile(
+    commit_profile_tui(
         handle,
         context,
         root.then_some(DefaultChange::Model(model)),

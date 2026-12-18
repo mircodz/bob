@@ -37,6 +37,31 @@ import type {
   WorkspaceFileDto,
 } from "../types/bob";
 
+export interface MachineStatusDto {
+  id: string;
+  name: string;
+  state: "disconnected" | "connecting" | "connected" | "error";
+  os: string | null;
+  version: string | null;
+  relay_url: string | null;
+  paired_at: number;
+  last_connected_at: number;
+  error: string | null;
+}
+
+export interface HostDirEntryDto {
+  name: string;
+  path: string;
+  is_git_repo: boolean;
+}
+
+export interface HostDirListingDto {
+  path: string;
+  parent: string | null;
+  home: string | null;
+  entries: HostDirEntryDto[];
+}
+
 export interface RemoteDeviceDto {
   endpoint_id: string;
   name: string;
@@ -125,6 +150,7 @@ export interface LspServerHealthDto {
 }
 
 export interface LspStatusEventDto {
+  host_id?: string;
   session_id: string;
   servers: LspServerHealthDto[];
 }
@@ -185,16 +211,90 @@ export interface ConfigFileWriteResultDto {
   lsp: LspSnapshotDto | null;
 }
 
+// ---------------------------------------------------------------------------
+// Multi-machine routing context
+// ---------------------------------------------------------------------------
+
+let activeSessionHostId = "local";
+let activeSidebarHostId = "local";
+const sessionHostRegistry = new Map<string, string>();
+
+export function setActiveSessionHost(hostId: string) {
+  activeSessionHostId = hostId || "local";
+}
+
+export function setActiveSidebarHost(hostId: string) {
+  activeSidebarHostId = hostId || "local";
+}
+
+export function registerSessionHost(sessionId: string, hostId: string) {
+  if (sessionId) {
+    sessionHostRegistry.set(sessionId, hostId || "local");
+  }
+}
+
+export function getSessionHost(sessionId: string): string {
+  return sessionHostRegistry.get(sessionId) || "local";
+}
+
+function normalizeHostId(hostId?: string | null): string | null {
+  return hostId && hostId !== "local" ? hostId : null;
+}
+
+function resolveHostForSession(
+  sessionId?: string | null,
+  explicitHostId?: string | null
+): string | null {
+  const chosen =
+    explicitHostId ??
+    (sessionId ? sessionHostRegistry.get(sessionId) : undefined) ??
+    activeSessionHostId;
+  return normalizeHostId(chosen);
+}
+
+function resolveHostForSidebar(explicitHostId?: string | null): string | null {
+  return normalizeHostId(explicitHostId ?? activeSidebarHostId);
+}
+
 export const api = {
-  getBootstrap: () => invoke<BootstrapDto>("get_bootstrap"),
+  // Multi-machine client management
+  listMachines: () => invoke<MachineStatusDto[]>("list_machines"),
+
+  pairMachine: (ticketUri: string, deviceName?: string | null) =>
+    invoke<MachineStatusDto>("pair_machine", {
+      ticketUri,
+      deviceName: deviceName ?? null,
+    }),
+
+  connectMachine: (endpointId: string) =>
+    invoke<MachineStatusDto>("connect_machine", { endpointId }),
+
+  disconnectMachine: (endpointId: string) =>
+    invoke<void>("disconnect_machine", { endpointId }),
+
+  removeMachine: (endpointId: string) =>
+    invoke<boolean>("remove_machine", { endpointId }),
+
+  onMachineState: (
+    handler: (status: MachineStatusDto) => void
+  ): Promise<UnlistenFn> =>
+    listen<MachineStatusDto>("bob:machine-state", (event) => handler(event.payload)),
+
+  // Routed machine operations
+  getBootstrap: (hostId?: string | null) =>
+    invoke<BootstrapDto>("get_bootstrap", {
+      hostId: resolveHostForSidebar(hostId),
+    }),
 
   listSessions: (params?: {
     search?: string;
     workspace?: string;
     before?: number;
     limit?: number;
+    hostId?: string | null;
   }) =>
     invoke<SessionListDto>("list_sessions", {
+      hostId: resolveHostForSidebar(params?.hostId),
       search: params?.search ?? null,
       workspace: params?.workspace ?? null,
       before: params?.before ?? null,
@@ -208,8 +308,12 @@ export const api = {
     threadId?: string | null;
     beforeSequence?: number | null;
     limit?: number;
+    hostId?: string | null;
   }) =>
     invoke<ContentSearchPage>("search_content", {
+      hostId: params.sessionId
+        ? resolveHostForSession(params.sessionId, params.hostId)
+        : resolveHostForSidebar(params.hostId),
       query: params.query,
       workspace: params.workspace ?? null,
       sessionId: params.sessionId ?? null,
@@ -223,20 +327,32 @@ export const api = {
   readImageFiles: (paths: string[]) =>
     invoke<ClipboardImageDto[]>("read_image_files", { paths }),
 
-  previewSession: (sessionId: string) =>
-    invoke<PreviewSessionDto>("preview_session", { sessionId }),
+  previewSession: (sessionId: string, hostId?: string | null) =>
+    invoke<PreviewSessionDto>("preview_session", {
+      hostId: resolveHostForSession(sessionId, hostId),
+      sessionId,
+    }),
 
-  openSession: (sessionId: string) =>
-    invoke<OpenedSessionDto | null>("open_session", { sessionId }),
+  openSession: (sessionId: string, hostId?: string | null) =>
+    invoke<OpenedSessionDto | null>("open_session", {
+      hostId: resolveHostForSession(sessionId, hostId),
+      sessionId,
+    }),
 
-  closeSession: (sessionId: string) => invoke<void>("close_session", { sessionId }),
+  closeSession: (sessionId: string, hostId?: string | null) =>
+    invoke<void>("close_session", {
+      hostId: resolveHostForSession(sessionId, hostId),
+      sessionId,
+    }),
 
   createSession: (params: {
     workspace: string;
     model?: string;
     reasoning?: string;
+    hostId?: string | null;
   }) =>
     invoke<OpenedSessionDto>("create_session", {
+      hostId: resolveHostForSidebar(params.hostId),
       workspace: params.workspace,
       model: params.model ?? null,
       reasoning: params.reasoning ?? null,
@@ -247,9 +363,10 @@ export const api = {
     before?: number | null,
     limit?: number,
     sessionId?: string | null,
-    opts?: { after?: number | null; around?: number | null }
+    opts?: { after?: number | null; around?: number | null; hostId?: string | null }
   ) =>
     invoke<View>("get_view", {
+      hostId: resolveHostForSession(sessionId, opts?.hostId),
       sessionId: sessionId ?? null,
       threadId,
       before: before ?? null,
@@ -258,23 +375,39 @@ export const api = {
       limit: limit ?? null,
     }),
 
-  getMetadata: (threadId: string, sessionId?: string | null) =>
+  getMetadata: (threadId: string, sessionId?: string | null, hostId?: string | null) =>
     invoke<MetadataSnapshot | null>("get_metadata", {
+      hostId: resolveHostForSession(sessionId, hostId),
       sessionId: sessionId ?? null,
       threadId,
     }),
 
-  getThreadTurns: (threadId: string) =>
-    invoke<ThreadTurn[]>("get_thread_turns", { threadId }),
+  getThreadTurns: (threadId: string, hostId?: string | null) =>
+    invoke<ThreadTurn[]>("get_thread_turns", {
+      hostId: resolveHostForSession(null, hostId),
+      threadId,
+    }),
 
-  getEntryText: (threadId: string, sequence: number) =>
-    invoke<string>("get_entry_text", { threadId, sequence }),
+  getEntryText: (threadId: string, sequence: number, hostId?: string | null) =>
+    invoke<string>("get_entry_text", {
+      hostId: resolveHostForSession(null, hostId),
+      threadId,
+      sequence,
+    }),
 
-  getToolOutput: (operationId: string) =>
-    invoke<string>("get_tool_output", { operationId }),
+  getToolOutput: (operationId: string, hostId?: string | null) =>
+    invoke<string>("get_tool_output", {
+      hostId: resolveHostForSession(null, hostId),
+      operationId,
+    }),
 
-  getAttachment: (attachmentId: string, sessionId?: string | null) =>
+  getAttachment: (
+    attachmentId: string,
+    sessionId?: string | null,
+    hostId?: string | null
+  ) =>
     invoke<AttachmentData>("get_attachment", {
+      hostId: resolveHostForSession(sessionId, hostId),
       sessionId: sessionId ?? null,
       attachmentId,
     }),
@@ -282,9 +415,11 @@ export const api = {
   getApprovalOptions: (
     operationId: string,
     revision: number,
-    sessionId?: string | null
+    sessionId?: string | null,
+    hostId?: string | null
   ) =>
     invoke<ApprovalOptions>("get_approval_options", {
+      hostId: resolveHostForSession(sessionId, hostId),
       sessionId: sessionId ?? null,
       operationId,
       revision,
@@ -298,6 +433,7 @@ export const api = {
     attachments?: ImageAttachmentInput[]
   ) =>
     invoke<Receipt>("submit_message", {
+      hostId: resolveHostForSession(sessionId),
       sessionId: sessionId ?? null,
       threadId,
       text,
@@ -307,36 +443,66 @@ export const api = {
 
   steerSubmission: (submissionId: string, sessionId?: string | null) =>
     invoke<Receipt>("steer_submission", {
+      hostId: resolveHostForSession(sessionId),
       sessionId: sessionId ?? null,
       submissionId,
     }),
 
   recallSubmission: (submissionId: string, sessionId?: string | null) =>
     invoke<Receipt>("recall_submission", {
+      hostId: resolveHostForSession(sessionId),
       sessionId: sessionId ?? null,
       submissionId,
     }),
 
   stopThread: (threadId: string, sessionId?: string | null) =>
-    invoke<Receipt>("stop_thread", { sessionId: sessionId ?? null, threadId }),
+    invoke<Receipt>("stop_thread", {
+      hostId: resolveHostForSession(sessionId),
+      sessionId: sessionId ?? null,
+      threadId,
+    }),
 
   resumeThread: (threadId: string, sessionId?: string | null) =>
-    invoke<Receipt>("resume_thread", { sessionId: sessionId ?? null, threadId }),
+    invoke<Receipt>("resume_thread", {
+      hostId: resolveHostForSession(sessionId),
+      sessionId: sessionId ?? null,
+      threadId,
+    }),
 
   compactThread: (threadId: string, sessionId?: string | null) =>
-    invoke<Receipt>("compact_thread", { sessionId: sessionId ?? null, threadId }),
+    invoke<Receipt>("compact_thread", {
+      hostId: resolveHostForSession(sessionId),
+      sessionId: sessionId ?? null,
+      threadId,
+    }),
 
   clearThread: (threadId: string, sessionId?: string | null) =>
-    invoke<Receipt>("clear_thread", { sessionId: sessionId ?? null, threadId }),
+    invoke<Receipt>("clear_thread", {
+      hostId: resolveHostForSession(sessionId),
+      sessionId: sessionId ?? null,
+      threadId,
+    }),
 
   unwindThread: (threadId: string, sessionId?: string | null) =>
-    invoke<Receipt>("unwind_thread", { sessionId: sessionId ?? null, threadId }),
+    invoke<Receipt>("unwind_thread", {
+      hostId: resolveHostForSession(sessionId),
+      sessionId: sessionId ?? null,
+      threadId,
+    }),
 
   getJobOutput: (jobId: string, sessionId?: string | null) =>
-    invoke<string>("get_job_output", { sessionId: sessionId ?? null, jobId }),
+    invoke<string>("get_job_output", {
+      hostId: resolveHostForSession(sessionId),
+      sessionId: sessionId ?? null,
+      jobId,
+    }),
 
   stopJob: (jobId: string, sessionId?: string | null) =>
-    invoke<Receipt>("stop_job", { sessionId: sessionId ?? null, jobId }),
+    invoke<Receipt>("stop_job", {
+      hostId: resolveHostForSession(sessionId),
+      sessionId: sessionId ?? null,
+      jobId,
+    }),
 
   decideApproval: (
     operationId: string,
@@ -346,6 +512,7 @@ export const api = {
     sessionId?: string | null
   ) =>
     invoke<Receipt>("decide_approval", {
+      hostId: resolveHostForSession(sessionId),
       sessionId: sessionId ?? null,
       operationId,
       revision,
@@ -360,6 +527,7 @@ export const api = {
     sessionId?: string | null
   ) =>
     invoke<Receipt>("answer_question", {
+      hostId: resolveHostForSession(sessionId),
       sessionId: sessionId ?? null,
       operationId,
       revision,
@@ -374,6 +542,7 @@ export const api = {
     sessionId?: string | null
   ) =>
     invoke<Receipt>("decide_plan", {
+      hostId: resolveHostForSession(sessionId),
       sessionId: sessionId ?? null,
       operationId,
       revision,
@@ -383,12 +552,17 @@ export const api = {
 
   setPermissionMode: (mode: PermissionMode, sessionId?: string | null) =>
     invoke<Receipt>("set_permission_mode", {
+      hostId: resolveHostForSession(sessionId),
       sessionId: sessionId ?? null,
       mode,
     }),
 
   setYolo: (enabled: boolean, sessionId?: string | null) =>
-    invoke<Receipt>("set_yolo", { sessionId: sessionId ?? null, enabled }),
+    invoke<Receipt>("set_yolo", {
+      hostId: resolveHostForSession(sessionId),
+      sessionId: sessionId ?? null,
+      enabled,
+    }),
 
   setModel: (
     threadId: string,
@@ -397,44 +571,81 @@ export const api = {
     sessionId?: string | null
   ) =>
     invoke<SessionSnapshot>("set_model", {
+      hostId: resolveHostForSession(sessionId),
       sessionId: sessionId ?? null,
       threadId,
       model,
       reasoning: reasoning ?? null,
     }),
 
-  getStats: (days?: number | null) =>
-    invoke<Stats>("get_stats", { days: days ?? null }),
+  getStats: (days?: number | null, hostId?: string | null) =>
+    invoke<Stats>("get_stats", {
+      hostId: resolveHostForSidebar(hostId),
+      days: days ?? null,
+    }),
 
   getSessionTrace: (sessionId: string, threadId?: string | null) =>
     invoke<SessionTrace>("get_session_trace", {
+      hostId: resolveHostForSession(sessionId),
       sessionId,
       threadId: threadId ?? null,
     }),
 
   getTraceManifest: (artifactId: string) =>
-    invoke<TraceManifestDto>("get_trace_manifest", { artifactId }),
+    invoke<TraceManifestDto>("get_trace_manifest", {
+      hostId: resolveHostForSession(),
+      artifactId,
+    }),
 
-  getGitStatus: (workspace: string) =>
-    invoke<GitStatusDto>("get_git_status", { workspace }),
+  getGitStatus: (workspace: string, hostId?: string | null) =>
+    invoke<GitStatusDto>("get_git_status", {
+      hostId: resolveHostForSession(null, hostId),
+      workspace,
+    }),
 
-  getGitDiff: (workspace: string, path?: string | null) =>
-    invoke<string>("get_git_diff", { workspace, path: path ?? null }),
+  getGitDiff: (workspace: string, path?: string | null, hostId?: string | null) =>
+    invoke<string>("get_git_diff", {
+      hostId: resolveHostForSession(null, hostId),
+      workspace,
+      path: path ?? null,
+    }),
 
-  listWorkspaceFiles: (workspace: string, query: string) =>
-    invoke<string[]>("list_workspace_files", { workspace, query }),
+  listWorkspaceFiles: (workspace: string, query: string, hostId?: string | null) =>
+    invoke<string[]>("list_workspace_files", {
+      hostId: resolveHostForSession(null, hostId),
+      workspace,
+      query,
+    }),
 
-  listWorkspaceDir: (workspace: string, relPath?: string | null) =>
+  listWorkspaceDir: (
+    workspace: string,
+    relPath?: string | null,
+    hostId?: string | null
+  ) =>
     invoke<WorkspaceDirEntryDto[]>("list_workspace_dir", {
+      hostId: resolveHostForSession(null, hostId),
       workspace,
       relPath: relPath ?? null,
     }),
 
-  readWorkspaceFile: (workspace: string, relPath: string) =>
-    invoke<WorkspaceFileDto>("read_workspace_file", { workspace, relPath }),
+  readWorkspaceFile: (workspace: string, relPath: string, hostId?: string | null) =>
+    invoke<WorkspaceFileDto>("read_workspace_file", {
+      hostId: resolveHostForSession(null, hostId),
+      workspace,
+      relPath,
+    }),
 
-  listMemories: (workspace?: string | null) =>
-    invoke<MemorySnapshotDto>("list_memories", { workspace: workspace ?? null }),
+  listHostDirectories: (path?: string | null, hostId?: string | null) =>
+    invoke<HostDirListingDto>("list_host_directories", {
+      hostId: resolveHostForSidebar(hostId),
+      path: path ?? null,
+    }),
+
+  listMemories: (workspace?: string | null, hostId?: string | null) =>
+    invoke<MemorySnapshotDto>("list_memories", {
+      hostId: resolveHostForSidebar(hostId),
+      workspace: workspace ?? null,
+    }),
 
   createMemory: (params: {
     scope: "global" | "repo";
@@ -443,8 +654,10 @@ export const api = {
     pinned?: boolean;
     enabled?: boolean;
     activeWorkspace?: string | null;
+    hostId?: string | null;
   }) =>
     invoke<MemorySnapshotDto>("create_memory", {
+      hostId: resolveHostForSidebar(params.hostId),
       scope: params.scope,
       directory: params.directory ?? null,
       content: params.content,
@@ -453,22 +666,40 @@ export const api = {
       activeWorkspace: params.activeWorkspace ?? null,
     }),
 
-  updateMemory: (id: number, content: string, activeWorkspace?: string | null) =>
+  updateMemory: (
+    id: number,
+    content: string,
+    activeWorkspace?: string | null,
+    hostId?: string | null
+  ) =>
     invoke<MemorySnapshotDto>("update_memory", {
+      hostId: resolveHostForSidebar(hostId),
       id,
       content,
       activeWorkspace: activeWorkspace ?? null,
     }),
 
-  setMemoryPinned: (id: number, pinned: boolean, activeWorkspace?: string | null) =>
+  setMemoryPinned: (
+    id: number,
+    pinned: boolean,
+    activeWorkspace?: string | null,
+    hostId?: string | null
+  ) =>
     invoke<MemorySnapshotDto>("set_memory_pinned", {
+      hostId: resolveHostForSidebar(hostId),
       id,
       pinned,
       activeWorkspace: activeWorkspace ?? null,
     }),
 
-  setMemoryEnabled: (id: number, enabled: boolean, activeWorkspace?: string | null) =>
+  setMemoryEnabled: (
+    id: number,
+    enabled: boolean,
+    activeWorkspace?: string | null,
+    hostId?: string | null
+  ) =>
     invoke<MemorySnapshotDto>("set_memory_enabled", {
+      hostId: resolveHostForSidebar(hostId),
       id,
       enabled,
       activeWorkspace: activeWorkspace ?? null,
@@ -478,17 +709,24 @@ export const api = {
     id: number,
     scope: "global" | "repo",
     directory?: string | null,
-    activeWorkspace?: string | null
+    activeWorkspace?: string | null,
+    hostId?: string | null
   ) =>
     invoke<MemorySnapshotDto>("move_memory_scope", {
+      hostId: resolveHostForSidebar(hostId),
       id,
       scope,
       directory: directory ?? null,
       activeWorkspace: activeWorkspace ?? null,
     }),
 
-  deleteMemory: (id: number, activeWorkspace?: string | null) =>
+  deleteMemory: (
+    id: number,
+    activeWorkspace?: string | null,
+    hostId?: string | null
+  ) =>
     invoke<MemorySnapshotDto>("delete_memory", {
+      hostId: resolveHostForSidebar(hostId),
       id,
       activeWorkspace: activeWorkspace ?? null,
     }),
@@ -536,30 +774,46 @@ export const api = {
   remoteSetService: (enabled: boolean) =>
     invoke<RemoteStatusDto>("remote_set_service", { enabled }),
 
-  providerAuthStatus: () =>
-    invoke<ProviderAuthStatusDto>("provider_auth_status"),
+  providerAuthStatus: (hostId?: string | null) =>
+    invoke<ProviderAuthStatusDto>("provider_auth_status", {
+      hostId: resolveHostForSidebar(hostId),
+    }),
 
-  providerStartLogin: (provider: string) =>
-    invoke<ProviderLoginStartDto>("provider_start_login", { provider }),
+  providerStartLogin: (provider: string, hostId?: string | null) =>
+    invoke<ProviderLoginStartDto>("provider_start_login", {
+      hostId: resolveHostForSidebar(hostId),
+      provider,
+    }),
 
-  providerCancelLogin: () => invoke<void>("provider_cancel_login"),
+  providerCancelLogin: (hostId?: string | null) =>
+    invoke<void>("provider_cancel_login", {
+      hostId: resolveHostForSidebar(hostId),
+    }),
 
   providerSetApiKey: (
     provider: string,
     apiKey: string,
-    baseUrl?: string | null
+    baseUrl?: string | null,
+    hostId?: string | null
   ) =>
     invoke<ProviderAuthStatusDto>("provider_set_api_key", {
+      hostId: resolveHostForSidebar(hostId),
       provider,
       apiKey,
       baseUrl: baseUrl ?? null,
     }),
 
-  providerLogout: (provider: string) =>
-    invoke<ProviderAuthStatusDto>("provider_logout", { provider }),
+  providerLogout: (provider: string, hostId?: string | null) =>
+    invoke<ProviderAuthStatusDto>("provider_logout", {
+      hostId: resolveHostForSidebar(hostId),
+      provider,
+    }),
 
-  providerSetDefault: (provider: string) =>
-    invoke<ProviderAuthStatusDto>("provider_set_default", { provider }),
+  providerSetDefault: (provider: string, hostId?: string | null) =>
+    invoke<ProviderAuthStatusDto>("provider_set_default", {
+      hostId: resolveHostForSidebar(hostId),
+      provider,
+    }),
 
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
 
@@ -572,6 +826,7 @@ export const api = {
 
   listMcpServers: (workspace?: string | null, sessionId?: string | null) =>
     invoke<McpSnapshotDto>("list_mcp_servers", {
+      hostId: sessionId ? resolveHostForSession(sessionId) : resolveHostForSidebar(),
       workspace: workspace ?? null,
       sessionId: sessionId ?? null,
     }),
@@ -582,6 +837,7 @@ export const api = {
     sessionId?: string | null
   ) =>
     invoke<McpSnapshotDto>("save_mcp_server", {
+      hostId: sessionId ? resolveHostForSession(sessionId) : resolveHostForSidebar(),
       input,
       workspace: workspace ?? null,
       sessionId: sessionId ?? null,
@@ -594,6 +850,7 @@ export const api = {
     sessionId?: string | null
   ) =>
     invoke<McpSnapshotDto>("remove_mcp_server", {
+      hostId: sessionId ? resolveHostForSession(sessionId) : resolveHostForSidebar(),
       name,
       scope,
       workspace: workspace ?? null,
@@ -606,6 +863,7 @@ export const api = {
     sessionId?: string | null
   ) =>
     invoke<McpSnapshotDto>("reload_mcp_servers", {
+      hostId: sessionId ? resolveHostForSession(sessionId) : resolveHostForSidebar(),
       serverName: serverName ?? null,
       workspace: workspace ?? null,
       sessionId: sessionId ?? null,
@@ -613,6 +871,7 @@ export const api = {
 
   listLspServers: (workspace?: string | null, sessionId?: string | null) =>
     invoke<LspSnapshotDto>("list_lsp_servers", {
+      hostId: sessionId ? resolveHostForSession(sessionId) : resolveHostForSidebar(),
       workspace: workspace ?? null,
       sessionId: sessionId ?? null,
     }),
@@ -623,6 +882,7 @@ export const api = {
     sessionId?: string | null
   ) =>
     invoke<LspSnapshotDto>("save_lsp_server", {
+      hostId: sessionId ? resolveHostForSession(sessionId) : resolveHostForSidebar(),
       input,
       workspace: workspace ?? null,
       sessionId: sessionId ?? null,
@@ -635,6 +895,7 @@ export const api = {
     sessionId?: string | null
   ) =>
     invoke<LspSnapshotDto>("remove_lsp_server", {
+      hostId: sessionId ? resolveHostForSession(sessionId) : resolveHostForSidebar(),
       name,
       scope,
       workspace: workspace ?? null,
@@ -647,6 +908,7 @@ export const api = {
     sessionId?: string | null
   ) =>
     invoke<LspSnapshotDto>("reload_lsp_servers", {
+      hostId: sessionId ? resolveHostForSession(sessionId) : resolveHostForSidebar(),
       serverName: serverName ?? null,
       workspace: workspace ?? null,
       sessionId: sessionId ?? null,
@@ -654,6 +916,7 @@ export const api = {
 
   readConfigFile: (path: string, workspace?: string | null) =>
     invoke<ConfigFileDto>("read_config_file", {
+      hostId: resolveHostForSession(),
       path,
       workspace: workspace ?? null,
     }),
@@ -666,6 +929,7 @@ export const api = {
     sessionId?: string | null
   ) =>
     invoke<ConfigFileWriteResultDto>("write_config_file", {
+      hostId: sessionId ? resolveHostForSession(sessionId) : resolveHostForSidebar(),
       path,
       content,
       workspace: workspace ?? null,
@@ -683,8 +947,20 @@ export const api = {
   sendNotification: (title: string, body: string, urgent = false) =>
     invoke<void>("send_notification", { title, body, urgent }),
 
-  ptySpawn: (id: string, workspace: string, cols: number, rows: number) =>
-    invoke<{ id: string; shell: string }>("pty_spawn", { id, workspace, cols, rows }),
+  ptySpawn: (
+    id: string,
+    workspace: string,
+    cols: number,
+    rows: number,
+    hostId?: string | null
+  ) =>
+    invoke<{ id: string; shell: string }>("pty_spawn", {
+      hostId: resolveHostForSession(null, hostId),
+      id,
+      workspace,
+      cols,
+      rows,
+    }),
 
   ptyWrite: (id: string, data: string) =>
     invoke<void>("pty_write", { id, data }),

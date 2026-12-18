@@ -9,12 +9,15 @@
 pub mod client;
 pub mod identity;
 pub mod pairing;
+pub mod pool;
 pub mod server;
 
-pub use client::{P2pClient, P2pSession};
+pub use client::{P2pClient, P2pSession, RemotePtyHandle};
 pub use identity::{DeviceBook, PairedMachine, PairedMachines, RemotePaths, TrustedDevice};
+pub use iroh::endpoint::{RecvStream, SendStream};
 pub use iroh::{EndpointAddr, EndpointId, RelayUrl, SecretKey};
 pub use pairing::{ActivePairing, PairingEvent, PairingTicket};
+pub use pool::{MachinePool, MachineStatusDto, PoolEvent};
 pub use server::{P2pServer, PeerContext, RpcHandler, ServerConfig};
 
 /// ALPN for one-time device pairing (`PairRequest` -> `PairResponse`).
@@ -22,3 +25,6 @@ pub const PAIR_ALPN: &[u8] = b"bob/pair/v1";
 
 /// ALPN for authenticated RPC + live event streams (`RpcRequest` / `RpcResponse` / `RpcEvent`).
 pub const RPC_ALPN: &[u8] = b"bob/rpc/v1";
+
+/// ALPN for authenticated raw binary streaming (remote PTY sessions).
+pub const STREAM_ALPN: &[u8] = b"bob/stream/v1";

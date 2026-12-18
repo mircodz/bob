@@ -25,6 +25,7 @@ export interface WorkbenchTab {
   initialPath?: string | null;
   initialPathToken?: number;
   workspace?: string;
+  hostId?: string;
   terminalNumber?: number;
 }
 
@@ -54,6 +55,7 @@ function readWidth(key: string, fallback: number): number {
 interface RightWorkbenchProps {
   visible: boolean;
   workspace: string;
+  hostId?: string;
   theme: "dark" | "light";
   tabs: WorkbenchTab[];
   activeTabId: string | null;
@@ -96,6 +98,7 @@ function tabIcon(kind: WorkbenchKind) {
 export const RightWorkbench: React.FC<RightWorkbenchProps> = ({
   visible,
   workspace,
+  hostId,
   theme,
   tabs,
   activeTabId,
@@ -422,6 +425,7 @@ export const RightWorkbench: React.FC<RightWorkbenchProps> = ({
             <GitChangesDrawer
               mode="changes"
               workspace={workspace}
+              hostId={hostId}
               status={gitStatus}
               initialPath={diffsTab.initialPath}
               initialPathToken={diffsTab.initialPathToken}
@@ -442,6 +446,7 @@ export const RightWorkbench: React.FC<RightWorkbenchProps> = ({
             <GitChangesDrawer
               mode="files"
               workspace={workspace}
+              hostId={hostId}
               status={gitStatus}
               initialPath={filesTab.initialPath}
               initialPathToken={filesTab.initialPathToken}
@@ -465,6 +470,7 @@ export const RightWorkbench: React.FC<RightWorkbenchProps> = ({
                 tabId={tab.id}
                 title={tab.title}
                 workspace={tab.workspace || workspace}
+                hostId={tab.hostId || hostId}
                 theme={theme}
                 visible={isVisible}
                 onRegisterHandle={onRegisterTerminalHandle}

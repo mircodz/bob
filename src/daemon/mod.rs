@@ -171,10 +171,11 @@ pub async fn run_foreground(name: Option<String>, local_only: bool) -> Result<()
 }
 
 /// Start an in-process P2P daemon serving the standard `~/.bob/remote/daemon.sock` IPC
-/// so both Desktop and CLI (`bob pair`, `bob daemon status`) work seamlessly with it.
-pub async fn start_embedded(
-    database: PathBuf,
-    default_workspace: PathBuf,
+/// using a shared `SessionHost` and `PtyManager` so Desktop and remote clients never
+/// contend on SQLite session leases.
+pub async fn start_embedded_shared(
+    session_host: Arc<crate::host::SessionHost>,
+    pty_manager: Arc<crate::host::PtyManager>,
     name: Option<String>,
 ) -> Result<EmbeddedDaemonHandle> {
     let paths = RemotePaths::default_dir()?;
@@ -184,11 +185,12 @@ pub async fn start_embedded(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(default_machine_name);
 
-    let host = Arc::new(DaemonHost::new(
-        database,
-        default_workspace,
+    let host = Arc::new(DaemonHost::with_shared_host(
+        session_host,
+        pty_manager,
         machine_id,
         machine_name.clone(),
+        false,
     ));
     let reaper = host.spawn_idle_reaper();
 
@@ -229,6 +231,21 @@ pub async fn start_embedded(
         shutdown: shutdown_signal,
         task,
     })
+}
+
+/// Start an in-process P2P daemon with its own standalone `SessionHost`.
+pub async fn start_embedded(
+    database: PathBuf,
+    default_workspace: PathBuf,
+    name: Option<String>,
+) -> Result<EmbeddedDaemonHandle> {
+    let session_host = Arc::new(crate::host::SessionHost::new(
+        database,
+        default_workspace,
+        true,
+    ));
+    let pty_manager = Arc::new(crate::host::PtyManager::new());
+    start_embedded_shared(session_host, pty_manager, name).await
 }
 
 fn spawn_ipc_loop(

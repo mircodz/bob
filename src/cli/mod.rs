@@ -1,5 +1,6 @@
 pub mod admin;
 pub mod launch;
+pub mod remote;
 mod sessions;
 #[cfg(test)]
 mod tests;
@@ -29,8 +30,23 @@ pub struct Args {
         help = "Durable database override (default: ~/.bob/sessions.sqlite); required when a previous durable store exists"
     )]
     pub database: Option<PathBuf>,
-    #[arg(long, default_value = ".")]
-    pub workspace: PathBuf,
+    #[arg(
+        long,
+        help = "Workspace directory (defaults to '.' locally, or the remote host default with --remote)"
+    )]
+    pub workspace: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "MACHINE",
+        help = "Connect TUI to a paired remote machine by name or endpoint ID prefix (see `bob machines`)"
+    )]
+    pub remote: Option<String>,
+    #[arg(
+        long,
+        requires = "remote",
+        help = "Disable public relay/DNS lookup when connecting to --remote (LAN/loopback testing)"
+    )]
+    pub local_only: bool,
     #[arg(
         short = 'p',
         long,

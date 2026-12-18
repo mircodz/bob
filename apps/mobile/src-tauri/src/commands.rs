@@ -210,6 +210,7 @@ pub async fn get_metadata(
         .rpc(RpcRequest::GetMetadata {
             session_id,
             thread_id,
+            tracked: None,
         })
         .await
         .map_err(err_str)
@@ -534,7 +535,7 @@ pub async fn get_diagnose(
 pub async fn steer_submission(
     state: State<'_, MobileState>,
     session_id: Option<String>,
-    thread_id: String,
+    thread_id: Option<String>,
     submission_id: String,
 ) -> Result<Value, String> {
     state
@@ -551,7 +552,7 @@ pub async fn steer_submission(
 pub async fn recall_submission(
     state: State<'_, MobileState>,
     session_id: Option<String>,
-    thread_id: String,
+    thread_id: Option<String>,
     submission_id: String,
 ) -> Result<Value, String> {
     state

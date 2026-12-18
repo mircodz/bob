@@ -110,6 +110,7 @@ export const App: React.FC = () => {
   });
 
   const workbench = useWorkbench({
+    activeHostId: sessionTabs.activeSessionHostId,
     activeWorkspace: sessionTabs.opened?.session.workspace ?? null,
     defaultWorkspace: sessionTabs.bootstrap?.default_workspace,
     viewSequence: sessionTabs.view?.sequence,
@@ -332,6 +333,11 @@ export const App: React.FC = () => {
 
         {layout.sidebarOpen && (
           <SessionsSidebar
+            machines={sessionTabs.machines}
+            activeHostId={sessionTabs.sidebarHostId}
+            switchingHost={sessionTabs.switchingHost}
+            onSelectHost={(hostId) => void sessionTabs.selectHost(hostId)}
+            onManageMachines={() => setSettingsTab("remote")}
             groupedSessions={sessionTabs.groupedSessions}
             workspaceGroups={sessionTabs.workspaceGroups}
             openTabs={sessionTabs.openTabs}
@@ -360,17 +366,22 @@ export const App: React.FC = () => {
             <>
               {renderSubViewTopbar(
                 <BarChart3 size={15} color="var(--text-2)" />,
-                "Usage & Telemetry"
+                sessionTabs.sidebarHostId === "local"
+                  ? "Usage & Telemetry"
+                  : `Usage & Telemetry · ${sessionTabs.sidebarHostName}`
               )}
-              <StatsView />
+              <StatsView key={sessionTabs.sidebarHostId} />
             </>
           ) : nav === "memories" ? (
             <>
               {renderSubViewTopbar(
                 <Brain size={15} color="var(--text-2)" />,
-                "Memories"
+                sessionTabs.sidebarHostId === "local"
+                  ? "Memories"
+                  : `Memories · ${sessionTabs.sidebarHostName}`
               )}
               <MemoryView
+                key={sessionTabs.sidebarHostId}
                 workspace={
                   opened?.session.workspace ?? bootstrap?.default_workspace ?? null
                 }
@@ -393,6 +404,17 @@ export const App: React.FC = () => {
               {opened && (
                 <SessionTopbar
                   opened={opened}
+                  hostName={
+                    sessionTabs.activeSessionHostId === "local"
+                      ? undefined
+                      : sessionTabs.openTabs.find(
+                          (t) => t.sessionId === opened.session.id
+                        )?.hostName ||
+                        sessionTabs.machines.find(
+                          (m) => m.id === sessionTabs.activeSessionHostId
+                        )?.name ||
+                        sessionTabs.activeSessionHostId.slice(0, 8)
+                  }
                   gitStatus={workbench.gitStatus}
                   lspServers={sessionTabs.lspBySession[opened.session.id] ?? []}
                   budget={sessionTabs.budget}
@@ -557,6 +579,7 @@ export const App: React.FC = () => {
           <RightWorkbench
             visible={nav === "sessions" && workbench.agentsOpen}
             workspace={opened.session.workspace}
+            hostId={sessionTabs.activeSessionHostId}
             theme={layout.theme}
             tabs={workbench.workbenchTabs}
             activeTabId={workbench.activeWorkbenchTabId}
@@ -589,6 +612,8 @@ export const App: React.FC = () => {
 
         {newSessionOpen && (
           <NewSessionModal
+            hostId={sessionTabs.sidebarHostId}
+            hostName={sessionTabs.sidebarHostName}
             defaultWorkspace={bootstrap?.default_workspace || ""}
             recentWorkspaces={bootstrap?.workspaces || []}
             onClose={() => setNewSessionOpen(false)}
@@ -627,6 +652,10 @@ export const App: React.FC = () => {
             onVoiceStatusChange={voice.setVoiceStatus}
             remoteRunning={remoteRunning}
             onRemoteStatusChange={(s) => setRemoteRunning(s.running)}
+            machines={sessionTabs.machines}
+            activeHostId={sessionTabs.sidebarHostId}
+            onSelectMachine={(hostId) => void sessionTabs.selectHost(hostId)}
+            onRefreshMachines={sessionTabs.refreshMachines}
             authStatus={sessionTabs.authStatus}
             onAuthStatusChange={sessionTabs.setAuthStatus}
             onClose={() => setSettingsTab(null)}

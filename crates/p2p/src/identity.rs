@@ -25,6 +25,14 @@ impl RemotePaths {
         })
     }
 
+    /// Separate client-role identity & paired-machine store (`~/.bob/remote/client`)
+    /// so a machine acting as both host daemon and remote controller has distinct Ed25519 keys.
+    pub fn default_client_dir() -> Result<Self> {
+        Ok(Self {
+            dir: Self::default_dir()?.dir.join("client"),
+        })
+    }
+
     pub fn in_dir(dir: PathBuf) -> Self {
         Self { dir }
     }
@@ -255,6 +263,27 @@ impl PairedMachines {
         let before = self.machines.len();
         self.machines.retain(|m| m.endpoint_id != endpoint_id);
         self.machines.len() < before
+    }
+
+    /// Look up a paired machine by exact endpoint ID, unique ID prefix, or case-insensitive name.
+    pub fn find_by_query(&self, query: &str) -> Result<&PairedMachine> {
+        let q = query.trim();
+        if q.is_empty() {
+            bail!("provide a machine name or endpoint id");
+        }
+        let lower = q.to_lowercase();
+        let matches: Vec<&PairedMachine> = self
+            .machines
+            .iter()
+            .filter(|m| {
+                m.endpoint_id == q || m.endpoint_id.starts_with(q) || m.name.to_lowercase() == lower
+            })
+            .collect();
+        match matches.as_slice() {
+            [] => bail!("no paired machine matching '{q}'"),
+            [single] => Ok(single),
+            _ => bail!("'{q}' matches multiple paired machines; pass a longer endpoint id prefix"),
+        }
     }
 }
 

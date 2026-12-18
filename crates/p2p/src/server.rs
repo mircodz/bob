@@ -1,13 +1,15 @@
 use crate::identity::{DeviceBook, RemotePaths, TrustedDevice};
 use crate::pairing::{ActivePairing, PairingEvent, PairingTicket};
-use crate::{PAIR_ALPN, RPC_ALPN};
+use crate::{PAIR_ALPN, RPC_ALPN, STREAM_ALPN};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use bob_rpc::{
     read_frame, write_frame, PairRequest, PairResponse, RpcEvent, RpcRequest, RpcResponse,
+    StreamOpenRequest, StreamOpenResponse,
 };
-use iroh::endpoint::{presets, Connection};
+use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -24,6 +26,23 @@ pub struct PeerContext {
 pub trait RpcHandler: Send + Sync + 'static {
     async fn handle(&self, peer: PeerContext, req: RpcRequest) -> RpcResponse;
     fn subscribe_events(&self) -> broadcast::Receiver<RpcEvent>;
+
+    async fn handle_stream(
+        &self,
+        _peer: PeerContext,
+        _req: StreamOpenRequest,
+        mut send: SendStream,
+        _recv: RecvStream,
+    ) {
+        let _ = write_frame(
+            &mut send,
+            &StreamOpenResponse::Err {
+                message: "streaming is not supported by this host".into(),
+            },
+        )
+        .await;
+        let _ = send.finish();
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -44,11 +63,47 @@ impl ServerConfig {
     }
 }
 
+type ActiveConns = Arc<StdMutex<HashMap<EndpointId, Vec<Connection>>>>;
+
+struct ActiveConnGuard {
+    map: ActiveConns,
+    peer: EndpointId,
+    stable_id: usize,
+}
+
+impl ActiveConnGuard {
+    fn register(map: ActiveConns, peer: EndpointId, conn: Connection) -> Self {
+        let stable_id = conn.stable_id();
+        if let Ok(mut guard) = map.lock() {
+            guard.entry(peer).or_default().push(conn);
+        }
+        Self {
+            map,
+            peer,
+            stable_id,
+        }
+    }
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.map.lock() {
+            if let Some(list) = guard.get_mut(&self.peer) {
+                list.retain(|c| c.stable_id() != self.stable_id);
+                if list.is_empty() {
+                    guard.remove(&self.peer);
+                }
+            }
+        }
+    }
+}
+
 pub struct P2pServer {
     endpoint: Endpoint,
     paths: RemotePaths,
     machine_name: String,
     devices: Arc<StdMutex<DeviceBook>>,
+    active_conns: ActiveConns,
     active_pairing: Arc<Mutex<Option<ActivePairing>>>,
     accept_task: JoinHandle<()>,
 }
@@ -58,12 +113,14 @@ impl P2pServer {
         let secret: SecretKey = config.paths.load_or_create_identity()?;
         let book = DeviceBook::load(&config.paths)?;
         let devices = Arc::new(StdMutex::new(book));
+        let active_conns: ActiveConns = Arc::new(StdMutex::new(HashMap::new()));
         let active_pairing: Arc<Mutex<Option<ActivePairing>>> = Arc::new(Mutex::new(None));
 
+        let alpns = vec![RPC_ALPN.to_vec(), PAIR_ALPN.to_vec(), STREAM_ALPN.to_vec()];
         let endpoint = if config.use_n0_network {
             Endpoint::builder(presets::N0)
                 .secret_key(secret)
-                .alpns(vec![RPC_ALPN.to_vec(), PAIR_ALPN.to_vec()])
+                .alpns(alpns)
                 .bind()
                 .await
                 .context("bind iroh P2P endpoint")?
@@ -71,7 +128,7 @@ impl P2pServer {
             Endpoint::builder(presets::Minimal)
                 .secret_key(secret)
                 .relay_mode(RelayMode::Disabled)
-                .alpns(vec![RPC_ALPN.to_vec(), PAIR_ALPN.to_vec()])
+                .alpns(alpns)
                 .bind()
                 .await
                 .context("bind local-only iroh P2P endpoint")?
@@ -79,6 +136,7 @@ impl P2pServer {
 
         let ep_clone = endpoint.clone();
         let devices_clone = devices.clone();
+        let conns_clone = active_conns.clone();
         let pairing_clone = active_pairing.clone();
         let paths_clone = config.paths.clone();
         let machine_name_clone = config.machine_name.clone();
@@ -86,6 +144,7 @@ impl P2pServer {
         let accept_task = tokio::spawn(async move {
             while let Some(incoming) = ep_clone.accept().await {
                 let devices = devices_clone.clone();
+                let active_conns = conns_clone.clone();
                 let pairing = pairing_clone.clone();
                 let paths = paths_clone.clone();
                 let machine_name = machine_name_clone.clone();
@@ -103,7 +162,9 @@ impl P2pServer {
                         handle_pair_connection(conn, ep, paths, machine_name, devices, pairing)
                             .await;
                     } else if alpn.as_slice() == RPC_ALPN {
-                        handle_rpc_connection(conn, paths, devices, handler).await;
+                        handle_rpc_connection(conn, paths, devices, active_conns, handler).await;
+                    } else if alpn.as_slice() == STREAM_ALPN {
+                        handle_stream_connection(conn, paths, devices, active_conns, handler).await;
                     } else {
                         conn.close(400u32.into(), b"unknown alpn");
                     }
@@ -116,6 +177,7 @@ impl P2pServer {
             paths: config.paths,
             machine_name: config.machine_name,
             devices,
+            active_conns,
             active_pairing,
             accept_task,
         })
@@ -174,24 +236,59 @@ impl P2pServer {
     }
 
     pub fn revoke_device(&self, query: &str) -> Result<TrustedDevice> {
-        let mut book = self
-            .devices
-            .lock()
-            .map_err(|_| anyhow::anyhow!("device book lock poisoned"))?;
-        let removed = book.revoke(query)?;
-        book.save(&self.paths)?;
+        let removed = {
+            let mut book = self
+                .devices
+                .lock()
+                .map_err(|_| anyhow::anyhow!("device book lock poisoned"))?;
+            let removed = book.revoke(query)?;
+            book.save(&self.paths)?;
+            removed
+        };
+        self.disconnect_untrusted_peers();
         Ok(removed)
     }
 
     /// Reload devices from disk (e.g., if `bob devices revoke` modified `devices.json`).
     pub fn reload_devices(&self) -> Result<()> {
         let fresh = DeviceBook::load(&self.paths)?;
-        let mut book = self
-            .devices
-            .lock()
-            .map_err(|_| anyhow::anyhow!("device book lock poisoned"))?;
-        *book = fresh;
+        {
+            let mut book = self
+                .devices
+                .lock()
+                .map_err(|_| anyhow::anyhow!("device book lock poisoned"))?;
+            *book = fresh;
+        }
+        self.disconnect_untrusted_peers();
         Ok(())
+    }
+
+    fn disconnect_untrusted_peers(&self) {
+        let book = match self.devices.lock() {
+            Ok(b) => b.clone(),
+            Err(_) => return,
+        };
+        let to_close: Vec<Connection> = {
+            let mut guard = match self.active_conns.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            let revoked_ids: Vec<EndpointId> = guard
+                .keys()
+                .copied()
+                .filter(|id| !book.is_trusted(id))
+                .collect();
+            let mut conns = Vec::new();
+            for id in revoked_ids {
+                if let Some(list) = guard.remove(&id) {
+                    conns.extend(list);
+                }
+            }
+            conns
+        };
+        for conn in to_close {
+            conn.close(403u32.into(), b"device revoked");
+        }
     }
 
     pub async fn shutdown(&self) {
@@ -293,6 +390,7 @@ async fn handle_rpc_connection<H: RpcHandler>(
     conn: Connection,
     paths: RemotePaths,
     devices: Arc<StdMutex<DeviceBook>>,
+    active_conns: ActiveConns,
     handler: Arc<H>,
 ) {
     let remote_id = conn.remote_id();
@@ -312,6 +410,8 @@ async fn handle_rpc_connection<H: RpcHandler>(
         let _ = book.save(&paths);
         dev
     };
+
+    let _conn_guard = ActiveConnGuard::register(active_conns, remote_id, conn.clone());
 
     let peer_ctx = PeerContext {
         endpoint_id: remote_id,
@@ -373,4 +473,72 @@ async fn handle_rpc_connection<H: RpcHandler>(
     }
 
     event_task.abort();
+}
+
+async fn handle_stream_connection<H: RpcHandler>(
+    conn: Connection,
+    paths: RemotePaths,
+    devices: Arc<StdMutex<DeviceBook>>,
+    active_conns: ActiveConns,
+    handler: Arc<H>,
+) {
+    let remote_id = conn.remote_id();
+    let trusted_device = {
+        let mut book = match devices.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                conn.close(500u32.into(), b"internal error");
+                return;
+            }
+        };
+        let Some(dev) = book.get(&remote_id).cloned() else {
+            conn.close(403u32.into(), b"untrusted device");
+            return;
+        };
+        book.touch(&remote_id);
+        let _ = book.save(&paths);
+        dev
+    };
+
+    let _conn_guard = ActiveConnGuard::register(active_conns, remote_id, conn.clone());
+
+    let peer_ctx = PeerContext {
+        endpoint_id: remote_id,
+        device: trusted_device,
+    };
+
+    loop {
+        let (mut send, mut recv) = match conn.accept_bi().await {
+            Ok(pair) => pair,
+            Err(_) => break,
+        };
+        let still_trusted = devices
+            .lock()
+            .map(|b| b.is_trusted(&remote_id))
+            .unwrap_or(false);
+        if !still_trusted {
+            conn.close(403u32.into(), b"device revoked");
+            break;
+        }
+        let handler = handler.clone();
+        let peer = peer_ctx.clone();
+        tokio::spawn(async move {
+            let req: StreamOpenRequest = match read_frame(&mut recv).await {
+                Ok(Some(r)) => r,
+                Ok(None) => return,
+                Err(err) => {
+                    let _ = write_frame(
+                        &mut send,
+                        &StreamOpenResponse::Err {
+                            message: err.to_string(),
+                        },
+                    )
+                    .await;
+                    let _ = send.finish();
+                    return;
+                }
+            };
+            handler.handle_stream(peer, req, send, recv).await;
+        });
+    }
 }

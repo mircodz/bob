@@ -99,6 +99,42 @@ impl SessionList {
     }
 }
 
+#[derive(Clone)]
+enum PageSource {
+    Local(PathBuf),
+    Remote(std::sync::Arc<bob_p2p::P2pSession>),
+}
+
+impl PageSource {
+    fn is_remote(&self) -> bool {
+        matches!(self, Self::Remote(_))
+    }
+
+    async fn read_page(
+        self,
+        workspace: Option<String>,
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<SessionPage> {
+        match self {
+            Self::Local(database) => read_page(database, workspace, before, limit).await,
+            Self::Remote(session) => {
+                let val = session
+                    .call(bob_rpc::RpcRequest::ListSessions {
+                        search: None,
+                        workspace,
+                        before,
+                        limit: Some(limit),
+                    })
+                    .await?;
+                let list: bob::host::dto::SessionListDto =
+                    serde_json::from_value(val).context("decode remote session list")?;
+                Ok(list.page)
+            }
+        }
+    }
+}
+
 async fn read_page(
     database: PathBuf,
     workspace: Option<String>,
@@ -144,11 +180,59 @@ pub async fn pick_session(
     let mut lists = [SessionList::default(), SessionList::default()];
     lists[0].accept(0, Ok(page));
     Ok(
-        match run_picker(database, workspace, lists, terminal_titles).await? {
+        match run_picker(
+            PageSource::Local(database.to_owned()),
+            workspace,
+            lists,
+            Scope::Local,
+            "Bob · Resume session",
+            terminal_titles,
+        )
+        .await?
+        {
             Some(id) => SessionSelection::Id(id),
             None => SessionSelection::New,
         },
     )
+}
+
+pub async fn pick_remote_session(
+    session: std::sync::Arc<bob_p2p::P2pSession>,
+    workspace: Option<&str>,
+    machine_name: &str,
+    terminal_titles: bool,
+) -> Result<Option<SessionId>> {
+    let source = PageSource::Remote(session);
+    let initial_scope = if workspace.is_some() {
+        Scope::Local
+    } else {
+        Scope::All
+    };
+    let workspace_path = workspace.map(PathBuf::from).unwrap_or_default();
+    let page = source
+        .clone()
+        .read_page(workspace.map(ToOwned::to_owned), None, 200)
+        .await?;
+    if page.sessions.is_empty() && workspace.is_some() {
+        let all_page = source.clone().read_page(None, None, 1).await?;
+        if all_page.sessions.is_empty() {
+            return Ok(None);
+        }
+    } else if page.sessions.is_empty() {
+        return Ok(None);
+    }
+    let mut lists = [SessionList::default(), SessionList::default()];
+    lists[initial_scope.index()].accept(0, Ok(page));
+    let title = format!("Bob · @{machine_name} · Resume session");
+    run_picker(
+        source,
+        &workspace_path,
+        lists,
+        initial_scope,
+        &title,
+        terminal_titles,
+    )
+    .await
 }
 
 #[derive(Default)]
@@ -268,35 +352,40 @@ impl PickerState {
 }
 
 async fn run_picker(
-    database: &Path,
+    source: PageSource,
     workspace: &Path,
     mut lists: [SessionList; 2],
+    initial_scope: Scope,
+    title: &str,
     terminal_titles: bool,
 ) -> Result<Option<SessionId>> {
     use ratatui::Terminal;
 
     let mut restore = crate::tui::TerminalGuard::activate_with_titles(terminal_titles)?;
     let mut terminal = Terminal::new(crate::tui::output())?;
-    restore.set_title(terminal.backend_mut(), "Bob · Resume session");
+    restore.set_title(terminal.backend_mut(), title);
     let mut events = restore.events();
-    let mut state = PickerState::default();
+    let mut state = PickerState {
+        scope: initial_scope,
+        ..Default::default()
+    };
     let mut loads = tokio::task::JoinSet::new();
     let mut loading = None;
     let result = loop {
         let filtered = state.filtered(&lists[state.scope.index()].items);
         let list = &lists[state.scope.index()];
         if loads.is_empty() && list.needs_page(&state, filtered.len()) {
-            let database = database.to_owned();
+            let source = source.clone();
             let scope = state.scope;
-            let workspace =
-                (scope == Scope::Local).then(|| workspace.to_string_lossy().into_owned());
+            let workspace = (scope == Scope::Local && !workspace.as_os_str().is_empty())
+                .then(|| workspace.to_string_lossy().into_owned());
             let before = list.before;
             let generation = list.generation;
             loads.spawn(async move {
                 (
                     scope,
                     generation,
-                    read_page(database, workspace, before, 200).await,
+                    source.read_page(workspace, before, 200).await,
                 )
             });
             loading = Some(scope);
@@ -312,7 +401,11 @@ async fn run_picker(
                     Event::Key(key) => match state.key(key, &filtered) {
                         Some(Action::Cancel) => break None,
                         Some(Action::Open(index)) => {
-                            if let Some(id) = state.choose(&lists[state.scope.index()].items[index]) {
+                            let item = &lists[state.scope.index()].items[index];
+                            if source.is_remote() {
+                                break Some(item.summary.id.clone());
+                            }
+                            if let Some(id) = state.choose(item) {
                                 break Some(id);
                             }
                         }

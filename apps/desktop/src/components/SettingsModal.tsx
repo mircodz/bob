@@ -15,7 +15,11 @@ import {
   Sun,
   X,
 } from "lucide-react";
-import { type LspServerHealthDto, type RemoteStatusDto } from "../api/tauri";
+import {
+  type LspServerHealthDto,
+  type MachineStatusDto,
+  type RemoteStatusDto,
+} from "../api/tauri";
 import type {
   ProviderAuthStatusDto,
   VoiceInstallProgressDto,
@@ -44,6 +48,10 @@ interface SettingsModalProps {
   onVoiceStatusChange: (status: VoiceStatusDto) => void;
   remoteRunning: boolean;
   onRemoteStatusChange: (status: RemoteStatusDto) => void;
+  machines: MachineStatusDto[];
+  activeHostId: string;
+  onSelectMachine: (hostId: string) => void;
+  onRefreshMachines: () => Promise<void> | void;
   authStatus: ProviderAuthStatusDto | null;
   onAuthStatusChange: (status: ProviderAuthStatusDto) => void;
   onClose: () => void;
@@ -69,6 +77,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onVoiceStatusChange,
   remoteRunning,
   onRemoteStatusChange,
+  machines,
+  activeHostId,
+  onSelectMachine,
+  onRefreshMachines,
   authStatus,
   onAuthStatusChange,
   onClose,
@@ -331,6 +343,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             {tab === "remote" && (
               <RemoteModal
+                machines={machines}
+                activeHostId={activeHostId}
+                onSelectMachine={(hostId) => {
+                  onSelectMachine(hostId);
+                  onClose();
+                }}
+                onRefreshMachines={onRefreshMachines}
                 onStatusChange={onRemoteStatusChange}
               />
             )}

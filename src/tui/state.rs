@@ -958,7 +958,8 @@ pub(super) struct Hit {
 }
 pub(super) struct App {
     pub titles: title::SessionTitles,
-    pub handle: Option<Handle>,
+    pub handle: Option<super::handle::TuiHandle>,
+    pub remote_host: Option<String>,
     pub live_receiver:
         Option<tokio::sync::watch::Receiver<std::sync::Arc<bob::kernel::LiveSnapshot>>>,
     pub live_snapshot: Option<std::sync::Arc<bob::kernel::LiveSnapshot>>,
@@ -1142,6 +1143,7 @@ impl App {
         Self {
             titles: title::SessionTitles::default(),
             handle: None,
+            remote_host: None,
             live_receiver: None,
             live_snapshot: None,
             live_instance: None,
@@ -1326,12 +1328,22 @@ impl App {
                 if let Some(workspace) = self.workspace.clone() {
                     self.files_loading = true;
                     let epoch = self.workspace_epoch;
-                    jobs.spawn(async move {
-                        Reply::Files {
-                            epoch,
-                            files: completion::gather_files(&workspace).await,
-                        }
-                    });
+                    if let Some(handle) = self.handle.clone().filter(|h| h.is_remote()) {
+                        let ws = workspace.to_string_lossy().into_owned();
+                        jobs.spawn(async move {
+                            Reply::Files {
+                                epoch,
+                                files: handle.remote_workspace_files(&ws).await,
+                            }
+                        });
+                    } else {
+                        jobs.spawn(async move {
+                            Reply::Files {
+                                epoch,
+                                files: completion::gather_files(&workspace).await,
+                            }
+                        });
+                    }
                 }
             }
         }
@@ -1343,6 +1355,19 @@ impl App {
         };
         let epoch = self.workspace_epoch;
         self.workspace_loading = true;
+        if let Some(handle) = self.handle.clone().filter(|h| h.is_remote()) {
+            let ws = workspace.to_string_lossy().into_owned();
+            jobs.spawn(async move {
+                let branch = handle.remote_git_branch(&ws).await;
+                Reply::Workspace {
+                    epoch,
+                    files: Vec::new(),
+                    commands: Vec::new(),
+                    branch,
+                }
+            });
+            return;
+        }
         jobs.spawn(async move {
             let branch = completion::branch(&workspace).await;
             let commands = tokio::task::spawn_blocking(move || {
@@ -1842,7 +1867,7 @@ impl App {
         let provider = self.provider.clone();
         let defaults = self.defaults.clone();
         spawn_reply(jobs, self.runtime_epoch, async move {
-            let result = commands::execute_with_defaults(
+            let result = commands::execute_with_defaults_tui(
                 request, &handle, &summary, workspace, services, provider, &defaults,
             )
             .await
@@ -1990,7 +2015,7 @@ impl App {
                     })
                 },
                 Action::Application(request) => {
-                    commands::execute_with_defaults(request, &handle, &summary, workspace, services, provider, &defaults)
+                    commands::execute_with_defaults_tui(request, &handle, &summary, workspace, services, provider, &defaults)
                         .await
                 }
                 Action::Artifact(id, offset) => handle
@@ -2499,18 +2524,33 @@ impl App {
         self.dismiss_picker();
         self.stats_epoch += 1;
         let mut view = stats::StatsView::new(range);
-        if self.database.is_none() {
+        let is_remote = self.handle.as_ref().is_some_and(|h| h.is_remote());
+        if !is_remote && self.database.is_none() {
             view.error = Some("Statistics database path is unavailable.".into());
         }
         self.stats = Some(view);
         self.load_stats(range, jobs);
     }
     fn load_stats(&mut self, range: stats::Range, jobs: &mut JoinSet<Reply>) {
+        let epoch = self.stats_epoch;
+        let days = range.days();
+        if let Some(handle) = self.handle.clone().filter(|h| h.is_remote()) {
+            spawn_reply(jobs, self.runtime_epoch, async move {
+                let result = handle
+                    .stats(days)
+                    .await
+                    .map_err(|error| format!("{error:#}"));
+                Reply::Stats {
+                    epoch,
+                    range,
+                    result,
+                }
+            });
+            return;
+        }
         let Some(database) = self.database.clone() else {
             return;
         };
-        let epoch = self.stats_epoch;
-        let days = range.days();
         spawn_reply(jobs, self.runtime_epoch, async move {
             let result = tokio::task::spawn_blocking(move || {
                 bob::kernel::SessionCatalog::open(&database)?.stats(days)
@@ -3719,45 +3759,56 @@ impl App {
                     self.reply(*reply);
                 }
             }
-            Reply::Ready(Ok((handle, mut view, thread))) => {
-                let mut receiver = handle.subscribe();
-                let snapshot = receiver.borrow_and_update().clone();
-                self.live_receiver = Some(receiver);
-                self.accept_live(snapshot);
-                self.handle = Some(handle);
-                self.sequence_floor = view.sequence;
-                self.threads = std::mem::take(&mut view.threads);
-                self.activity.observe(&self.threads);
-                if self.selected.is_none() {
-                    self.select_initial(thread.clone());
-                }
-                let pane = self.panes.entry(thread.clone()).or_default();
-                Self::sync_permission(
-                    pane,
-                    &thread,
-                    &view.decisions,
-                    (self.selected.as_ref() == Some(&thread)).then_some(&mut self.focus),
+            Reply::RemoteReady(ready) => {
+                let ready = *ready;
+                let session = ready.session;
+                let thread = session.thread.clone();
+                let sequence = ready.view.sequence;
+                self.remote_host = Some(ready.handle.machine_name().to_owned());
+                self.configure(
+                    PathBuf::from(&session.workspace),
+                    session.profile.model.clone(),
                 );
-                pane.history = history::History::default();
-                pane.history.older_exhausted = view.entries.len() < self.page_size.min(100);
-                pane.loaded_before = Some(None);
-                pane.force_refresh = self
-                    .live_snapshot
-                    .as_ref()
-                    .is_some_and(|snapshot| snapshot.error.is_some());
-                pane.content_key = Some(render::content_key(&view));
-                pane.committed_operations = view
-                    .entries
+                let held_children = ready
+                    .view
+                    .threads
                     .iter()
-                    .filter(|entry| {
-                        matches!(entry.kind, EntryKind::Assistant | EntryKind::Recovery)
+                    .filter(|candidate| {
+                        candidate.id != thread
+                            && matches!(
+                                candidate.state,
+                                ThreadState::Held | ThreadState::Interrupted
+                            )
                     })
-                    .filter_map(|entry| entry.operation.clone())
-                    .collect();
-                pane.entry_sequence = view.entry_sequence;
-                pane.view = Some(view);
-                pane.reconcile_submissions();
-                self.status = "Ready".into();
+                    .count();
+                self.accept_ready(
+                    super::handle::TuiHandle::Remote(ready.handle),
+                    ready.view,
+                    thread.clone(),
+                );
+                if let Some(warning) = ready.warning {
+                    if let Some(pane) = self.pane_mut() {
+                        pane.notify_current(warning);
+                    }
+                }
+                if held_children > 0 {
+                    if let Some(pane) = self.pane_mut() {
+                        pane.notify_current(format!(
+                            "{held_children} interrupted {} held · press Ctrl+T or run /diagnose to inspect",
+                            if held_children == 1 {
+                                "agent is"
+                            } else {
+                                "agents are"
+                            }
+                        ));
+                    }
+                }
+                self.titles.accept(&session, (self.runtime_epoch, sequence));
+                self.titles.select(session.id.clone());
+                self.panes.entry(thread).or_default().session = Some(session);
+            }
+            Reply::Ready(Ok((handle, view, thread))) => {
+                self.accept_ready(super::handle::TuiHandle::Local(handle), view, thread);
             }
             Reply::Ready(Err(e)) => {
                 self.status = format!("Initialization failed: {e}. Draft preserved; Ctrl+C exits.")
@@ -4250,6 +4301,44 @@ impl App {
         }
         self.focus_active_prompt();
     }
+    fn accept_ready(&mut self, handle: super::handle::TuiHandle, mut view: View, thread: ThreadId) {
+        let mut receiver = handle.subscribe();
+        let snapshot = receiver.borrow_and_update().clone();
+        self.live_receiver = Some(receiver);
+        self.accept_live(snapshot);
+        self.handle = Some(handle);
+        self.sequence_floor = view.sequence;
+        self.threads = std::mem::take(&mut view.threads);
+        self.activity.observe(&self.threads);
+        if self.selected.is_none() {
+            self.select_initial(thread.clone());
+        }
+        let pane = self.panes.entry(thread.clone()).or_default();
+        Self::sync_permission(
+            pane,
+            &thread,
+            &view.decisions,
+            (self.selected.as_ref() == Some(&thread)).then_some(&mut self.focus),
+        );
+        pane.history = history::History::default();
+        pane.history.older_exhausted = view.entries.len() < self.page_size.min(100);
+        pane.loaded_before = Some(None);
+        pane.force_refresh = self
+            .live_snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.error.is_some());
+        pane.content_key = Some(render::content_key(&view));
+        pane.committed_operations = view
+            .entries
+            .iter()
+            .filter(|entry| matches!(entry.kind, EntryKind::Assistant | EntryKind::Recovery))
+            .filter_map(|entry| entry.operation.clone())
+            .collect();
+        pane.entry_sequence = view.entry_sequence;
+        pane.view = Some(view);
+        pane.reconcile_submissions();
+        self.status = "Ready".into();
+    }
 }
 pub(super) enum Action {
     Application(commands::Request),
@@ -4283,6 +4372,13 @@ pub(super) fn spawn_reply(
             reply: Box::new(future.await),
         }
     });
+}
+
+pub(super) struct RemoteLaunchReady {
+    pub handle: super::handle::RemoteHandle,
+    pub session: bob::kernel::SessionSnapshot,
+    pub view: View,
+    pub warning: Option<String>,
 }
 
 pub(super) struct Metadata {
@@ -4346,6 +4442,7 @@ pub(super) enum Reply {
         reply: Box<Reply>,
     },
     Ready(std::result::Result<(Handle, View, ThreadId), String>),
+    RemoteReady(Box<RemoteLaunchReady>),
     View {
         thread: ThreadId,
         generation: u64,

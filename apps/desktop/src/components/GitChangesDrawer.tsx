@@ -131,6 +131,7 @@ function buildCompactTree(files: GitFileDto[]): {
 interface GitChangesDrawerProps {
   mode: WorkspaceDrawerTab;
   workspace: string;
+  hostId?: string;
   status: GitStatusDto | null;
   initialPath?: string | null;
   initialPathToken?: number;
@@ -159,6 +160,7 @@ function statusLetter(file: GitFileDto): { code: string; cls: string } {
 export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
   mode,
   workspace,
+  hostId,
   status,
   initialPath,
   initialPathToken,
@@ -291,7 +293,7 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
     setFileData(null);
     setLoadingFile(false);
     setFileError(null);
-  }, [workspace]);
+  }, [hostId, workspace]);
 
   // Sync incoming initialPath when re-triggered
   useEffect(() => {
@@ -316,7 +318,7 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
         return next;
       });
       try {
-        const entries = await api.listWorkspaceDir(workspace, relPath || null);
+        const entries = await api.listWorkspaceDir(workspace, relPath || null, hostId);
         if (
           workspaceGenRef.current !== wsGen ||
           dirReqIdsRef.current.get(relPath) !== reqId
@@ -362,7 +364,7 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
         }
       }
     },
-    [workspace]
+    [hostId, workspace]
   );
 
   // Load workspace root directory whenever Files pane is active
@@ -386,7 +388,7 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
     setLoadingFilter(true);
     const timer = window.setTimeout(() => {
       api
-        .listWorkspaceFiles(workspace, q)
+        .listWorkspaceFiles(workspace, q, hostId)
         .then((res) => {
           if (!cancelled) setFilterResults(res);
         })
@@ -401,7 +403,7 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [fileFilter, mode, workspace]);
+  }, [fileFilter, hostId, mode, workspace]);
 
   // Load selected file content in Files pane
   const loadFile = useCallback(
@@ -412,7 +414,7 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
       setLoadingFile(true);
       setFileError(null);
       try {
-        const res = await api.readWorkspaceFile(workspace, relPath);
+        const res = await api.readWorkspaceFile(workspace, relPath, hostId);
         if (fileReqIdRef.current === reqId && workspaceGenRef.current === wsGen) {
           setFileData(res);
         }
@@ -427,7 +429,7 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
         }
       }
     },
-    [workspace]
+    [hostId, workspace]
   );
 
   useEffect(() => {
@@ -566,7 +568,7 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
       const wsGen = workspaceGenRef.current;
       setLoadingDiff(true);
       try {
-        const text = await api.getGitDiff(workspace, path);
+        const text = await api.getGitDiff(workspace, path, hostId);
         if (diffReqIdRef.current === reqId && workspaceGenRef.current === wsGen) {
           setDiffText(text);
         }
@@ -580,7 +582,7 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
         }
       }
     },
-    [workspace]
+    [hostId, workspace]
   );
 
   useEffect(() => {

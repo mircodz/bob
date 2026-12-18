@@ -1,28 +1,18 @@
+use crate::host::dto::PtySpawnDto;
 use anyhow::{anyhow, Context, Result};
 use portable_pty::{native_pty_system, Child, ChildKiller, CommandBuilder, MasterPty, PtySize};
-use serde::Serialize;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Emitter};
+use tokio::sync::mpsc;
 
-#[derive(Clone, Debug, Serialize)]
-pub struct PtySpawnDto {
-    pub id: String,
-    pub shell: String,
-}
+const PTY_CHANNEL_CAPACITY: usize = 64;
 
-#[derive(Clone, Debug, Serialize)]
-struct PtyOutputEvent {
-    id: String,
-    data_base64: String,
-}
-
-#[derive(Clone, Debug, Serialize)]
-struct PtyExitEvent {
-    id: String,
-    code: Option<u32>,
+#[derive(Clone, Debug)]
+pub enum PtyEvent {
+    Output(Vec<u8>),
+    Exit(Option<u32>),
 }
 
 struct PtyHandle {
@@ -32,6 +22,7 @@ struct PtyHandle {
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
 }
 
+#[derive(Default)]
 pub struct PtyManager {
     sessions: Arc<Mutex<HashMap<String, PtyHandle>>>,
 }
@@ -62,14 +53,13 @@ impl PtyManager {
         }
     }
 
-    pub fn spawn(
+    pub fn spawn_channel(
         &self,
-        app: AppHandle,
         id: String,
         workspace: &str,
         cols: u16,
         rows: u16,
-    ) -> Result<PtySpawnDto> {
+    ) -> Result<(PtySpawnDto, mpsc::Receiver<PtyEvent>)> {
         let pty_system = native_pty_system();
         let size = PtySize {
             rows: rows.max(4),
@@ -89,7 +79,7 @@ impl PtyManager {
         let cwd = Path::new(workspace);
         if cwd.is_dir() {
             cmd.cwd(cwd);
-        } else if let Some(home) = dirs::home_dir() {
+        } else if let Some(home) = std::env::home_dir() {
             cmd.cwd(home);
         }
         cmd.env("TERM", "xterm-256color");
@@ -144,6 +134,7 @@ impl PtyManager {
             terminate_handle(old);
         }
 
+        let (tx, rx) = mpsc::channel(PTY_CHANNEL_CAPACITY);
         let id_for_thread = id.clone();
         let child_for_thread = Arc::clone(&child);
         let sessions_for_thread = Arc::clone(&self.sessions);
@@ -153,23 +144,42 @@ impl PtyManager {
             .name(format!("bob-pty-{short_id}"))
             .spawn(move || {
                 let mut buf = [0u8; 8192];
+                let mut consumer_dropped = false;
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            let encoded = bob::kernel::base64_encode(&buf[..n]);
-                            let _ = app.emit(
-                                "bob:pty-output",
-                                PtyOutputEvent {
-                                    id: id_for_thread.clone(),
-                                    data_base64: encoded,
-                                },
-                            );
+                            if tx
+                                .blocking_send(PtyEvent::Output(buf[..n].to_vec()))
+                                .is_err()
+                            {
+                                consumer_dropped = true;
+                                break;
+                            }
                         }
                         Err(_) => break,
                     }
                 }
                 drop(reader);
+                if consumer_dropped {
+                    let removed = {
+                        let mut map = sessions_for_thread
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if map
+                            .get(&id_for_thread)
+                            .is_some_and(|h| Arc::ptr_eq(&h.child, &child_for_thread))
+                        {
+                            map.remove(&id_for_thread)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(handle) = removed {
+                        terminate_handle(handle);
+                    }
+                    return;
+                }
                 let code = {
                     let mut child = child_for_thread.lock().unwrap_or_else(|e| e.into_inner());
                     child.wait().ok().map(|status| status.exit_code())
@@ -189,13 +199,7 @@ impl PtyManager {
                     }
                 };
                 if was_current {
-                    let _ = app.emit(
-                        "bob:pty-exit",
-                        PtyExitEvent {
-                            id: id_for_thread,
-                            code,
-                        },
-                    );
+                    let _ = tx.blocking_send(PtyEvent::Exit(code));
                 }
             })
         {
@@ -209,20 +213,27 @@ impl PtyManager {
             return Err(err).context("spawn pty reader thread");
         }
 
-        Ok(PtySpawnDto {
-            id,
-            shell: shell_name,
-        })
+        Ok((
+            PtySpawnDto {
+                id,
+                shell: shell_name,
+            },
+            rx,
+        ))
     }
 
     pub fn write(&self, id: &str, data: &str) -> Result<()> {
+        self.write_bytes(id, data.as_bytes())
+    }
+
+    pub fn write_bytes(&self, id: &str, data: &[u8]) -> Result<()> {
         let writer = {
             let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             map.get(id).map(|h| Arc::clone(&h.writer))
         }
         .ok_or_else(|| anyhow!("terminal session not found"))?;
         let mut writer = writer.lock().unwrap_or_else(|e| e.into_inner());
-        writer.write_all(data.as_bytes()).context("write to pty")?;
+        writer.write_all(data).context("write to pty")?;
         writer.flush().context("flush pty")?;
         Ok(())
     }

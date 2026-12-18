@@ -55,11 +55,19 @@ async fn main() -> Result<()> {
     if args.inspect || args.artifact.is_some() {
         return inspect(&args).await;
     }
+    if let Some(machine) = args.remote.clone() {
+        let remote = cli::remote::connect_and_open(&args, &machine).await?;
+        return tui::run_remote(remote, !args.no_terminal_title).await;
+    }
     let database = cli::launch::pin_database(bob::storage::resolve_database(
         args.database.as_deref(),
         std::env::home_dir,
     )?)?;
-    let workspace = cli::launch::validate_workspace(&args.workspace)?;
+    let workspace_arg = args
+        .workspace
+        .as_deref()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let workspace = cli::launch::validate_workspace(workspace_arg)?;
     let selection = cli::selection(&args, &database, &workspace).await?;
     let workspace = cli::launch::resume_workspace(&database, &workspace, &selection)?;
     std::env::set_current_dir(&workspace)

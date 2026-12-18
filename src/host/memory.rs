@@ -1,14 +1,10 @@
-use super::DesktopState;
-use crate::dto::MemorySnapshotDto;
+use crate::core::memory::{MemoryRepository, MemoryScope};
+use crate::host::dto::MemorySnapshotDto;
+use crate::host::sessions::{build_memory_snapshot, SessionHost};
 use anyhow::{anyhow, Context, Result};
-use bob::host::build_memory_snapshot;
 use std::path::Path;
 
-impl DesktopState {
-    pub async fn list_memories(&self, workspace: Option<String>) -> Result<MemorySnapshotDto> {
-        self.host.list_memories(workspace).await
-    }
-
+impl SessionHost {
     pub async fn create_memory(
         &self,
         scope: String,
@@ -18,10 +14,9 @@ impl DesktopState {
         enabled: Option<bool>,
         active_workspace: Option<String>,
     ) -> Result<MemorySnapshotDto> {
-        let database = self.host.database.clone();
+        let database = self.database.clone();
         tokio::task::spawn_blocking(move || {
-            use bob::core::memory::MemoryRepository;
-            let repo = bob::storage::open_memories_store(&database)?;
+            let repo = crate::storage::open_memories_store(&database)?;
             let target = resolve_memory_scope(&scope, directory.as_deref())?;
             let entry = repo.remember(&target, &content)?;
             if let Some(p) = pinned {
@@ -46,10 +41,9 @@ impl DesktopState {
         content: String,
         active_workspace: Option<String>,
     ) -> Result<MemorySnapshotDto> {
-        let database = self.host.database.clone();
+        let database = self.database.clone();
         tokio::task::spawn_blocking(move || {
-            use bob::core::memory::MemoryRepository;
-            let repo = bob::storage::open_memories_store(&database)?;
+            let repo = crate::storage::open_memories_store(&database)?;
             let updated = repo.update(id, &content)?;
             if updated.is_none() {
                 anyhow::bail!("memory not found");
@@ -66,10 +60,9 @@ impl DesktopState {
         pinned: bool,
         active_workspace: Option<String>,
     ) -> Result<MemorySnapshotDto> {
-        let database = self.host.database.clone();
+        let database = self.database.clone();
         tokio::task::spawn_blocking(move || {
-            use bob::core::memory::MemoryRepository;
-            let repo = bob::storage::open_memories_store(&database)?;
+            let repo = crate::storage::open_memories_store(&database)?;
             let updated = repo.set_pinned(id, pinned)?;
             if updated.is_none() {
                 anyhow::bail!("memory not found");
@@ -86,10 +79,9 @@ impl DesktopState {
         enabled: bool,
         active_workspace: Option<String>,
     ) -> Result<MemorySnapshotDto> {
-        let database = self.host.database.clone();
+        let database = self.database.clone();
         tokio::task::spawn_blocking(move || {
-            use bob::core::memory::MemoryRepository;
-            let repo = bob::storage::open_memories_store(&database)?;
+            let repo = crate::storage::open_memories_store(&database)?;
             let updated = repo.set_enabled(id, enabled)?;
             if updated.is_none() {
                 anyhow::bail!("memory not found");
@@ -107,10 +99,9 @@ impl DesktopState {
         directory: Option<String>,
         active_workspace: Option<String>,
     ) -> Result<MemorySnapshotDto> {
-        let database = self.host.database.clone();
+        let database = self.database.clone();
         tokio::task::spawn_blocking(move || {
-            use bob::core::memory::MemoryRepository;
-            let repo = bob::storage::open_memories_store(&database)?;
+            let repo = crate::storage::open_memories_store(&database)?;
             let target = resolve_memory_scope(&scope, directory.as_deref())?;
             let updated = repo.move_scope(id, &target)?;
             if updated.is_none() {
@@ -127,10 +118,9 @@ impl DesktopState {
         id: i64,
         active_workspace: Option<String>,
     ) -> Result<MemorySnapshotDto> {
-        let database = self.host.database.clone();
+        let database = self.database.clone();
         tokio::task::spawn_blocking(move || {
-            use bob::core::memory::MemoryRepository;
-            let repo = bob::storage::open_memories_store(&database)?;
+            let repo = crate::storage::open_memories_store(&database)?;
             repo.delete_by_id(id)?;
             build_memory_snapshot(&repo, active_workspace.as_deref())
         })
@@ -139,11 +129,7 @@ impl DesktopState {
     }
 }
 
-fn resolve_memory_scope(
-    scope: &str,
-    directory: Option<&str>,
-) -> Result<bob::core::memory::MemoryScope> {
-    use bob::core::memory::MemoryScope;
+fn resolve_memory_scope(scope: &str, directory: Option<&str>) -> Result<MemoryScope> {
     match scope {
         "global" => Ok(MemoryScope::Global),
         "repo" | "project" => {

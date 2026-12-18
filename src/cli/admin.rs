@@ -47,19 +47,60 @@ pub enum Command {
         #[command(subcommand)]
         action: DaemonAction,
     },
-    /// Pair a phone or remote controller via QR code / bobpair://v2 link.
+    /// Pair a phone or remote controller (host mode), or pair with a remote host via `--connect <bobpair://v2/...>`.
     Pair {
-        /// Optional friendly name for this machine (defaults to hostname).
-        #[arg(long)]
+        /// Pair this CLI as a client with a remote host using its `bobpair://v2/...` link.
+        #[arg(long, value_name = "LINK")]
+        connect: Option<String>,
+        /// Friendly name for this device when pairing with `--connect` (defaults to hostname).
+        #[arg(long, requires = "connect")]
+        label: Option<String>,
+        /// Disable public relay/DNS lookup when pairing with `--connect` (LAN/loopback testing).
+        #[arg(long, requires = "connect")]
+        local_only: bool,
+        /// Optional friendly name for this host machine (defaults to hostname).
+        #[arg(long, conflicts_with = "connect")]
         name: Option<String>,
         /// How long the one-time pairing code remains valid, in seconds.
-        #[arg(long, default_value_t = 300)]
+        #[arg(long, default_value_t = 300, conflicts_with = "connect")]
         timeout: u64,
+    },
+    /// List, ping, or remove paired remote machines (shared with bob Desktop).
+    Machines {
+        #[command(subcommand)]
+        action: Option<MachinesAction>,
     },
     /// List or revoke paired remote devices.
     Devices {
         #[command(subcommand)]
         action: DevicesAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MachinesAction {
+    /// Show all paired remote machines.
+    List,
+    /// Check reachability, latency, OS, and version for paired machines.
+    Status {
+        /// Optional machine name or endpoint ID prefix (checks all if omitted).
+        machine: Option<String>,
+        /// Disable public relay/DNS lookup (LAN/loopback testing).
+        #[arg(long)]
+        local_only: bool,
+    },
+    /// Ping a specific paired machine and report round-trip latency.
+    Ping {
+        /// Machine name or endpoint ID prefix.
+        machine: String,
+        /// Disable public relay/DNS lookup (LAN/loopback testing).
+        #[arg(long)]
+        local_only: bool,
+    },
+    /// Remove a paired remote machine by name or endpoint ID prefix.
+    Remove {
+        /// Machine name or endpoint ID prefix.
+        machine: String,
     },
 }
 
@@ -227,7 +268,31 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
                 Ok(())
             }
         },
-        Command::Pair { name, timeout } => bob::daemon::run_pair(name, timeout).await,
+        Command::Pair {
+            connect,
+            label,
+            local_only,
+            name,
+            timeout,
+        } => {
+            if let Some(link) = connect {
+                super::remote::pair_connect(&link, label, local_only).await
+            } else {
+                bob::daemon::run_pair(name, timeout).await
+            }
+        }
+        Command::Machines { action } => match action.unwrap_or(MachinesAction::List) {
+            MachinesAction::List => super::remote::list_machines(),
+            MachinesAction::Status {
+                machine,
+                local_only,
+            } => super::remote::ping_machines(machine.as_deref(), local_only).await,
+            MachinesAction::Ping {
+                machine,
+                local_only,
+            } => super::remote::ping_machines(Some(&machine), local_only).await,
+            MachinesAction::Remove { machine } => super::remote::remove_machine(&machine),
+        },
         Command::Devices { action } => match action {
             DevicesAction::List => bob::daemon::run_devices_list().await,
             DevicesAction::Revoke { device } => bob::daemon::run_devices_revoke(&device).await,

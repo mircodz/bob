@@ -244,6 +244,12 @@ impl MobileState {
                     Ok(RpcEvent::ReadonlyTick(v)) => {
                         let _ = app_ev.emit("bob:readonly-tick", v);
                     }
+                    Ok(RpcEvent::LspStatus(v)) => {
+                        let _ = app_ev.emit("bob:lsp-status", v);
+                    }
+                    Ok(RpcEvent::ProviderAuth(v)) => {
+                        let _ = app_ev.emit("bob:provider-auth-event", v);
+                    }
                     Ok(RpcEvent::MachineInfo(info)) => {
                         let _ = app_ev.emit("bob:machine-info", info);
                     }

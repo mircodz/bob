@@ -1,23 +1,51 @@
 import React, { useState } from "react";
-import { FolderOpen, Plus, X } from "lucide-react";
-import { api } from "../api/tauri";
+import { ArrowUp, Folder, FolderGit2, FolderOpen, Home, Loader2, Plus, Server, X } from "lucide-react";
+import { api, type HostDirListingDto } from "../api/tauri";
 import type { ReasoningEffort } from "../types/bob";
 import { workspaceName } from "../utils/format";
 import { Markdown } from "./Markdown";
 import { SelectMenu } from "./SelectMenu";
 
 export const NewSessionModal: React.FC<{
+  hostId?: string;
+  hostName?: string;
   defaultWorkspace: string;
   recentWorkspaces: string[];
   onClose: () => void;
   onCreate: (workspace: string, reasoning?: ReasoningEffort) => Promise<void>;
-}> = ({ defaultWorkspace, recentWorkspaces, onClose, onCreate }) => {
+}> = ({ hostId = "local", hostName, defaultWorkspace, recentWorkspaces, onClose, onCreate }) => {
+  const isRemote = hostId !== "local";
   const [workspace, setWorkspace] = useState(defaultWorkspace);
   const [reasoning, setReasoning] = useState<string>("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [browserOpen, setBrowserOpen] = useState(false);
+  const [listing, setListing] = useState<HostDirListingDto | null>(null);
+  const [browsing, setBrowsing] = useState(false);
+
+  const loadRemoteDir = async (targetPath?: string | null) => {
+    setBrowsing(true);
+    setError(null);
+    try {
+      const res = await api.listHostDirectories(targetPath ?? null, hostId);
+      setListing(res);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBrowsing(false);
+    }
+  };
 
   const pick = async () => {
+    if (isRemote) {
+      if (browserOpen) {
+        setBrowserOpen(false);
+        return;
+      }
+      setBrowserOpen(true);
+      await loadRemoteDir(workspace.trim() || null);
+      return;
+    }
     try {
       const folder = await api.pickFolder();
       if (folder) setWorkspace(folder);
@@ -52,7 +80,15 @@ export const NewSessionModal: React.FC<{
         onSubmit={submit}
       >
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-          <h2 className="modal-title">New Session</h2>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <h2 className="modal-title">New Session</h2>
+            {isRemote && (
+              <span className="badge badge-accent mono" style={{ gap: 4 }}>
+                <Server size={11} />
+                {hostName || hostId}
+              </span>
+            )}
+          </div>
           <button
             type="button"
             className="btn-ghost"
@@ -64,7 +100,9 @@ export const NewSessionModal: React.FC<{
         </div>
 
         <div>
-          <label className="field-label">Workspace directory</label>
+          <label className="field-label">
+            {isRemote ? `Remote workspace directory (${hostName || "remote"})` : "Workspace directory"}
+          </label>
           <div style={{ display: "flex", gap: 8 }}>
             <input
               type="text"
@@ -80,6 +118,86 @@ export const NewSessionModal: React.FC<{
             </button>
           </div>
         </div>
+
+        {isRemote && browserOpen && (
+          <div className="remote-dir-browser">
+            <div className="remote-dir-bar">
+              {listing?.home && (
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  style={{ width: 24, height: 24, padding: 0 }}
+                  title="Home directory"
+                  onClick={() => void loadRemoteDir(listing.home)}
+                >
+                  <Home size={13} />
+                </button>
+              )}
+              {listing?.parent && (
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  style={{ width: 24, height: 24, padding: 0 }}
+                  title="Parent directory"
+                  onClick={() => void loadRemoteDir(listing.parent)}
+                >
+                  <ArrowUp size={13} />
+                </button>
+              )}
+              <span className="remote-dir-path mono" title={listing?.path || ""}>
+                {listing?.path || "Loading…"}
+              </span>
+              {listing?.path && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ height: 24, padding: "0 8px", fontSize: 11.2 }}
+                  onClick={() => {
+                    setWorkspace(listing.path);
+                    setBrowserOpen(false);
+                  }}
+                >
+                  Use folder
+                </button>
+              )}
+            </div>
+            {browsing ? (
+              <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "8px 4px", fontSize: 12, color: "var(--text-3)" }}>
+                <Loader2 size={13} className="spin" />
+                Loading remote directories…
+              </div>
+            ) : (
+              <div className="remote-dir-list">
+                {(listing?.entries ?? []).length === 0 ? (
+                  <div style={{ padding: "8px 6px", fontSize: 11.8, color: "var(--text-3)" }}>
+                    No subdirectories
+                  </div>
+                ) : (
+                  (listing?.entries ?? []).map((entry) => (
+                    <button
+                      key={entry.path}
+                      type="button"
+                      className="remote-dir-row"
+                      onClick={() => {
+                        setWorkspace(entry.path);
+                        void loadRemoteDir(entry.path);
+                      }}
+                    >
+                      {entry.is_git_repo ? (
+                        <FolderGit2 size={13} color="var(--accent)" />
+                      ) : (
+                        <Folder size={13} color="var(--text-3)" />
+                      )}
+                      <span className="mono" style={{ fontSize: 11.8, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        {entry.name}
+                      </span>
+                    </button>
+                  ))
+                )}
+              </div>
+            )}
+          </div>
+        )}
 
         {recentWorkspaces.length > 0 && (
           <div>

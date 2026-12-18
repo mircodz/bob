@@ -4,9 +4,9 @@ use crate::core::memory::{
     SqliteMemoryRepository, CONTEXT_CHARS, MAX_MEMORY_CHARS,
 };
 use crate::host::dto::{
-    BootstrapCoreDto, ImageAttachmentInput, LiveSnapshotDto, LspServerHealthDto, LspStatusEventDto,
-    MemoryItemDto, MemorySnapshotDto, OpenedSessionDto, PreviewSessionDto, ReadonlyTickDto,
-    SessionListDto, SessionStatusEventDto, TraceManifestDto, WorkspaceGroupDto,
+    BootstrapDto, ImageAttachmentInput, LiveSnapshotDto, LspServerHealthDto, LspStatusEventDto,
+    MemoryItemDto, MemorySnapshotDto, OpenedSessionDto, PreviewSessionDto, ProviderAuthEventDto,
+    ReadonlyTickDto, SessionListDto, SessionStatusEventDto, TraceManifestDto, WorkspaceGroupDto,
 };
 use crate::kernel::{
     ApprovalOptions, ArtifactId, AttachmentData, Command, CommandId, ContentSearchPage,
@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
+use tokio::sync::{broadcast, Mutex};
 use tokio::task::JoinHandle;
 
 pub const PAGE_LIMIT: usize = 80;
@@ -36,9 +36,8 @@ pub enum HostEvent {
     SessionStatus(SessionStatusEventDto),
     ReadonlyTick(ReadonlyTickDto),
     LspStatus(LspStatusEventDto),
+    ProviderAuth(ProviderAuthEventDto),
 }
-
-pub type HostEventSink = Arc<dyn Fn(HostEvent) + Send + Sync>;
 
 pub struct LiveSessionInfo {
     pub session_id: SessionId,
@@ -87,10 +86,13 @@ pub struct SessionHost {
     next_gen: AtomicU64,
     shutting_down: AtomicBool,
     fallback_first_live: bool,
+    events_tx: broadcast::Sender<HostEvent>,
+    auth_watcher: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl SessionHost {
     pub fn new(database: PathBuf, default_workspace: PathBuf, fallback_first_live: bool) -> Self {
+        let (events_tx, _) = broadcast::channel(512);
         Self {
             database,
             default_workspace,
@@ -100,7 +102,67 @@ impl SessionHost {
             next_gen: AtomicU64::new(0),
             shutting_down: AtomicBool::new(false),
             fallback_first_live,
+            events_tx,
+            auth_watcher: Mutex::new(None),
         }
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<HostEvent> {
+        self.events_tx.subscribe()
+    }
+
+    pub(crate) fn emit_event(&self, event: HostEvent) {
+        let _ = self.events_tx.send(event);
+    }
+
+    pub(crate) fn events_sender(&self) -> broadcast::Sender<HostEvent> {
+        self.events_tx.clone()
+    }
+
+    pub(crate) async fn set_auth_watcher(&self, handle: JoinHandle<()>) {
+        if let Some(prev) = self.auth_watcher.lock().await.replace(handle) {
+            prev.abort();
+        }
+    }
+
+    pub(crate) async fn cancel_auth_watcher(&self) {
+        if let Some(prev) = self.auth_watcher.lock().await.take() {
+            prev.abort();
+        }
+    }
+
+    pub(crate) async fn matching_live_session(
+        &self,
+        session_id: Option<&str>,
+        workspace: Option<&str>,
+    ) -> Option<LiveSessionInfo> {
+        let live = self.live_sessions().await;
+        if let Some(sid) = session_id {
+            if let Some(found) = live.iter().find(|s| s.session_id.0 == sid) {
+                return Some(LiveSessionInfo {
+                    session_id: found.session_id.clone(),
+                    session_workspace: found.session_workspace.clone(),
+                    workspace: found.workspace.clone(),
+                    services: found.services.clone(),
+                    handle: found.handle.clone(),
+                });
+            }
+        }
+        if let Some(ws) = workspace {
+            let target = std::fs::canonicalize(ws).ok();
+            if let Some(found) = live.iter().find(|s| {
+                target.as_deref().is_some_and(|t| t == s.workspace) || s.session_workspace == ws
+            }) {
+                return Some(LiveSessionInfo {
+                    session_id: found.session_id.clone(),
+                    session_workspace: found.session_workspace.clone(),
+                    workspace: found.workspace.clone(),
+                    services: found.services.clone(),
+                    handle: found.handle.clone(),
+                });
+            }
+        }
+        live.into_iter().next()
     }
 
     pub fn is_shutting_down(&self) -> bool {
@@ -195,6 +257,7 @@ impl SessionHost {
 
     pub async fn shutdown(&self, delete_empty: bool) {
         self.shutting_down.store(true, Ordering::SeqCst);
+        self.cancel_auth_watcher().await;
         self.open_gens.lock().await.clear();
         let all: Vec<(String, ActiveSession)> = {
             let mut guard = self.sessions.lock().await;
@@ -236,13 +299,15 @@ impl SessionHost {
         Ok(())
     }
 
-    pub async fn bootstrap_core(&self, prune_empty: bool) -> Result<BootstrapCoreDto> {
+    pub async fn bootstrap(&self, prune_empty: bool) -> Result<BootstrapDto> {
+        let auth = self.provider_auth_status();
         let default_workspace = self.default_workspace.to_string_lossy().into_owned();
         if !self.database.exists() {
-            return Ok(BootstrapCoreDto {
+            return Ok(BootstrapDto {
                 database: self.database.to_string_lossy().into_owned(),
                 database_exists: false,
                 default_workspace,
+                auth,
                 sessions: SessionPage {
                     sessions: Vec::new(),
                     next_before: None,
@@ -281,10 +346,11 @@ impl SessionHost {
                 Ok((page, active_ids, workspaces, groups))
             })
             .await?;
-        Ok(BootstrapCoreDto {
+        Ok(BootstrapDto {
             database: self.database.to_string_lossy().into_owned(),
             database_exists: true,
             default_workspace,
+            auth,
             sessions,
             active_session_ids,
             workspaces,
@@ -352,11 +418,7 @@ impl SessionHost {
         .await
     }
 
-    pub async fn open_session(
-        &self,
-        session_id: String,
-        emit: HostEventSink,
-    ) -> Result<Option<OpenedSessionDto>> {
+    pub async fn open_session(&self, session_id: String) -> Result<Option<OpenedSessionDto>> {
         let existing_live = {
             let mut guard = self.sessions.lock().await;
             match guard.get_mut(&session_id) {
@@ -387,8 +449,8 @@ impl SessionHost {
             );
             let rx = handle.subscribe();
             let snap = LiveSnapshotDto::from_snapshot(session.id.0.clone(), rx.borrow().as_ref());
-            emit(HostEvent::Live(snap));
-            emit(HostEvent::LspStatus(lsp_status_event(
+            self.emit_event(HostEvent::Live(snap));
+            self.emit_event(HostEvent::LspStatus(lsp_status_event(
                 &session.id.0,
                 &services,
             )));
@@ -479,7 +541,7 @@ impl SessionHost {
                 )
             };
             return self
-                .attach_read_only(session_snap, Some(reason), my_gen, emit)
+                .attach_read_only(session_snap, Some(reason), my_gen)
                 .await;
         }
 
@@ -501,14 +563,14 @@ impl SessionHost {
                     });
                     return Ok(None);
                 }
-                self.attach_live(app, my_gen, emit).await
+                self.attach_live(app, my_gen).await
             }
             Err(error) => {
                 if !self.is_current_gen(&session_id, my_gen).await {
                     return Ok(None);
                 }
                 let warning = format!("Opened in read-only inspect mode ({error:#})");
-                self.attach_read_only(session_snap, Some(warning), my_gen, emit)
+                self.attach_read_only(session_snap, Some(warning), my_gen)
                     .await
             }
         }
@@ -520,7 +582,6 @@ impl SessionHost {
         model: Option<String>,
         reasoning: Option<String>,
         default_if_empty: bool,
-        emit: HostEventSink,
     ) -> Result<OpenedSessionDto> {
         let workspace_path = if default_if_empty && workspace.trim().is_empty() {
             self.default_workspace.clone()
@@ -553,17 +614,12 @@ impl SessionHost {
         let sid = app.session.id.0.clone();
         let my_gen = self.next_gen.fetch_add(1, Ordering::SeqCst) + 1;
         self.open_gens.lock().await.insert(sid, my_gen);
-        self.attach_live(app, my_gen, emit)
+        self.attach_live(app, my_gen)
             .await?
             .ok_or_else(|| anyhow!("session creation superseded"))
     }
 
-    async fn attach_live(
-        &self,
-        app: Application,
-        my_gen: u64,
-        emit: HostEventSink,
-    ) -> Result<Option<OpenedSessionDto>> {
+    async fn attach_live(&self, app: Application, my_gen: u64) -> Result<Option<OpenedSessionDto>> {
         let session = app.session.clone();
         let sid = session.id.0.clone();
         let thread = session.thread.clone();
@@ -590,6 +646,7 @@ impl SessionHost {
         let watch_thread = thread.clone();
         let watch_handle = app.handle.clone();
         let watch_services = app.services.clone();
+        let events_tx = self.events_tx.clone();
         let watcher = tokio::spawn(async move {
             let mut last_checked_seq: Option<i64> = None;
             let mut last_status: Option<(String, usize, Option<String>)> = None;
@@ -601,7 +658,7 @@ impl SessionHost {
                 let ev = lsp_status_event(&watch_sid, &watch_services);
                 if force || last_lsp.as_ref() != Some(&ev) {
                     last_lsp = Some(ev.clone());
-                    emit(HostEvent::LspStatus(ev));
+                    let _ = events_tx.send(HostEvent::LspStatus(ev));
                 }
             };
 
@@ -610,7 +667,7 @@ impl SessionHost {
                 if process_snapshot {
                     let snap = rx.borrow_and_update().clone();
                     let dto = LiveSnapshotDto::from_snapshot(watch_sid.clone(), &snap);
-                    emit(HostEvent::Live(dto));
+                    let _ = events_tx.send(HostEvent::Live(dto));
 
                     let has_active_attempt = snap
                         .attempts
@@ -678,12 +735,13 @@ impl SessionHost {
                     if let Some(state_tuple) = next_state {
                         if last_status.as_ref() != Some(&state_tuple) {
                             last_status = Some(state_tuple.clone());
-                            emit(HostEvent::SessionStatus(SessionStatusEventDto {
-                                session_id: watch_sid.clone(),
-                                status: state_tuple.0,
-                                waiting_count: state_tuple.1,
-                                error: state_tuple.2,
-                            }));
+                            let _ =
+                                events_tx.send(HostEvent::SessionStatus(SessionStatusEventDto {
+                                    session_id: watch_sid.clone(),
+                                    status: state_tuple.0,
+                                    waiting_count: state_tuple.1,
+                                    error: state_tuple.2,
+                                }));
                         }
                     }
                 }
@@ -740,7 +798,6 @@ impl SessionHost {
         session: SessionSnapshot,
         warning: Option<String>,
         my_gen: u64,
-        emit: HostEventSink,
     ) -> Result<Option<OpenedSessionDto>> {
         let sid = session.id.0.clone();
         let thread = session.thread.clone();
@@ -759,6 +816,7 @@ impl SessionHost {
         let session_id = sid.clone();
         let catalog_slot = self.catalog.clone();
         let db = self.database.clone();
+        let events_tx = self.events_tx.clone();
         let watcher = tokio::spawn(async move {
             let mut last_seq = initial_seq;
             let mut interval = tokio::time::interval(Duration::from_millis(900));
@@ -784,7 +842,7 @@ impl SessionHost {
                 if let Some(seq) = seq {
                     if seq != last_seq {
                         last_seq = seq;
-                        emit(HostEvent::ReadonlyTick(ReadonlyTickDto {
+                        let _ = events_tx.send(HostEvent::ReadonlyTick(ReadonlyTickDto {
                             session_id: session_id.clone(),
                             sequence: seq,
                         }));
@@ -1057,12 +1115,18 @@ impl SessionHost {
         &self,
         session_id: Option<String>,
         thread_id: String,
+        tracked: Option<Vec<String>>,
     ) -> Result<Option<MetadataSnapshot>> {
         let Some((handle, sid)) = self.try_live_session(session_id.as_deref()).await else {
             return Ok(None);
         };
+        let tracked_ids: Vec<CommandId> = tracked
+            .unwrap_or_default()
+            .into_iter()
+            .map(CommandId)
+            .collect();
         let snapshot = handle
-            .metadata_snapshot(sid, ThreadId(thread_id), Vec::new())
+            .metadata_snapshot(sid, ThreadId(thread_id), tracked_ids)
             .await?;
         Ok(Some(snapshot))
     }
@@ -1091,6 +1155,12 @@ impl SessionHost {
         .await
     }
 
+    pub async fn get_tool_input(&self, operation_id: String) -> Result<serde_json::Value> {
+        let op = OperationId(operation_id);
+        self.with_catalog(move |catalog| catalog.tool_input(op))
+            .await
+    }
+
     pub async fn get_tool_output(&self, operation_id: String) -> Result<String> {
         let op = OperationId(operation_id);
         self.with_catalog(move |catalog| {
@@ -1107,6 +1177,40 @@ impl SessionHost {
             Ok(out)
         })
         .await
+    }
+
+    pub async fn get_artifact(
+        &self,
+        artifact_id: String,
+        offset: usize,
+        limit: usize,
+    ) -> Result<String> {
+        let id = ArtifactId(artifact_id);
+        let bounded_limit = limit.clamp(1, 65536);
+        self.with_catalog(move |catalog| catalog.artifact(id, offset, bounded_limit))
+            .await
+    }
+
+    pub async fn get_usage(
+        &self,
+        session_id: Option<String>,
+    ) -> Result<crate::kernel::UsageSnapshot> {
+        let sid = session_id.map(SessionId);
+        self.with_catalog(move |catalog| catalog.usage(sid)).await
+    }
+
+    pub async fn list_models(
+        &self,
+        session_id: Option<String>,
+        refresh: bool,
+    ) -> Result<Vec<crate::kernel::ModelInfo>> {
+        let handle = self.live_handle(session_id.as_deref()).await?;
+        let entries = if refresh {
+            handle.refresh_models().await?
+        } else {
+            handle.catalog().await?
+        };
+        Ok(entries.into_iter().map(|e| e.model).collect())
     }
 
     pub async fn get_attachment(
