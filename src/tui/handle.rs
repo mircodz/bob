@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use bob::host::dto::{
-    LiveSnapshotDto, LspSnapshotDto, McpSnapshotDto, MemorySnapshotDto, OpenedSessionDto,
-    ReadonlyTickDto,
+    LiveSnapshotDto, LspServerHealthDto, LspSnapshotDto, LspStatusEventDto, McpSnapshotDto,
+    MemorySnapshotDto, OpenedSessionDto, ReadonlyTickDto,
 };
 use bob::kernel::{
     ApprovalOptions, ArtifactId, Command, CommandId, ContextSnapshot, Diagnosis, Handle, JobId,
@@ -41,6 +41,7 @@ struct RemoteHandleInner {
     machine_name: String,
     active_session: Arc<RwLock<SessionId>>,
     active_thread: Arc<RwLock<ThreadId>>,
+    remote_lsp: Arc<std::sync::RwLock<Vec<LspServerHealthDto>>>,
     live_tx: watch::Sender<Arc<LiveSnapshot>>,
     live_rx: watch::Receiver<Arc<LiveSnapshot>>,
     event_task: Mutex<Option<JoinHandle<()>>>,
@@ -65,9 +66,11 @@ impl RemoteHandle {
         let (live_tx, live_rx) = watch::channel(initial_snapshot);
         let active_session = Arc::new(RwLock::new(initial_session));
         let active_thread = Arc::new(RwLock::new(initial_thread));
+        let remote_lsp = Arc::new(std::sync::RwLock::new(Vec::new()));
 
         let mut events_rx = session.subscribe_events();
         let active_sid = Arc::clone(&active_session);
+        let lsp_slot = Arc::clone(&remote_lsp);
         let tx = live_tx.clone();
         let event_task = tokio::spawn(async move {
             loop {
@@ -93,6 +96,19 @@ impl RemoteHandle {
                             }
                         }
                     }
+                    Ok(RpcEvent::LspStatus(val)) => {
+                        if let Ok(dto) = serde_json::from_value::<LspStatusEventDto>(val) {
+                            let current = active_sid.read().await.0.clone();
+                            if dto.session_id == current {
+                                if let Ok(mut guard) = lsp_slot.write() {
+                                    *guard = dto.servers;
+                                }
+                                let mut next = (*tx.borrow()).as_ref().clone();
+                                next.revision = next.revision.wrapping_add(1);
+                                let _ = tx.send(Arc::new(next));
+                            }
+                        }
+                    }
                     Ok(_) => {}
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => {
@@ -113,6 +129,7 @@ impl RemoteHandle {
                 machine_name,
                 active_session,
                 active_thread,
+                remote_lsp,
                 live_tx,
                 live_rx,
                 event_task: Mutex::new(Some(event_task)),
@@ -154,6 +171,18 @@ impl RemoteHandle {
 impl TuiHandle {
     pub(super) fn is_remote(&self) -> bool {
         matches!(self, Self::Remote(_))
+    }
+
+    pub(super) fn remote_lsp_statuses(&self) -> Vec<LspServerHealthDto> {
+        match self {
+            Self::Local(_) => Vec::new(),
+            Self::Remote(remote) => remote
+                .inner
+                .remote_lsp
+                .read()
+                .map(|guard| guard.clone())
+                .unwrap_or_default(),
+        }
     }
 
     pub(super) fn subscribe(&self) -> watch::Receiver<Arc<LiveSnapshot>> {
@@ -456,6 +485,10 @@ impl TuiHandle {
                     Command::StopJob { job, .. } => RpcRequest::StopJob {
                         session_id: Some(sid),
                         job_id: job.0,
+                    },
+                    Command::Background { thread, .. } => RpcRequest::BackgroundThread {
+                        session_id: Some(sid),
+                        thread_id: thread.0,
                     },
                     Command::RecallSubmission { submission, .. } => RpcRequest::RecallSubmission {
                         session_id: Some(sid),

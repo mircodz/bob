@@ -18,6 +18,21 @@ use tauri::{
     window::Color, AppHandle, Manager, RunEvent, State, Theme, WebviewWindow, WindowEvent,
 };
 
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn bob_macos_set_app_icon(bytes: *const u8, len: usize);
+    fn bob_macos_init_notifications();
+    fn bob_macos_notification_status() -> std::ffi::c_int;
+    fn bob_macos_send_notification(
+        title: *const std::ffi::c_char,
+        body: *const std::ffi::c_char,
+        play_sound: std::ffi::c_int,
+    ) -> std::ffi::c_int;
+}
+
+#[cfg(target_os = "macos")]
+const MACOS_DOCK_ICON_PNG: &[u8] = include_bytes!("../icons/icon.png");
+
 type CmdResult<T> = Result<T, String>;
 
 fn err(error: anyhow::Error) -> String {
@@ -232,6 +247,18 @@ async fn get_entry_text(
 ) -> CmdResult<Value> {
     state
         .get_entry_text(host_id, thread_id, sequence)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn get_tool_input(
+    state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
+    operation_id: String,
+) -> CmdResult<Value> {
+    state
+        .get_tool_input(host_id, operation_id)
         .await
         .map_err(err)
 }
@@ -718,32 +745,93 @@ fn open_external_url(url: String) -> CmdResult<()> {
 }
 
 #[tauri::command]
+async fn get_notification_status() -> CmdResult<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let code = tokio::task::spawn_blocking(|| unsafe { bob_macos_notification_status() })
+            .await
+            .unwrap_or(0);
+        let status = match code {
+            3 => "authorized",
+            2 => "denied",
+            1 => "not_determined",
+            _ => "fallback",
+        };
+        Ok(status.to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok("supported".to_string())
+    }
+}
+
+#[tauri::command]
+async fn open_notification_settings() -> CmdResult<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = tokio::process::Command::new("open")
+            .arg("x-apple.systempreferences:com.apple.Notifications-Settings.extension")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    Ok(())
+}
+
+#[tauri::command]
 async fn send_notification(
     window: WebviewWindow,
     title: String,
     body: String,
     urgent: Option<bool>,
-) -> CmdResult<()> {
+    sound: Option<bool>,
+    only_when_unfocused: Option<bool>,
+    force: Option<bool>,
+) -> CmdResult<bool> {
     let focused = window.is_focused().unwrap_or(false);
+    let forced = force.unwrap_or(false);
+    if !forced && only_when_unfocused.unwrap_or(false) && focused {
+        return Ok(false);
+    }
     if !focused && urgent.unwrap_or(false) {
         let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = sound;
     #[cfg(target_os = "macos")]
     {
-        let script = r#"
+        let play_sound = sound.unwrap_or(true);
+        let c_title = std::ffi::CString::new(title.replace('\0', " "))
+            .unwrap_or_else(|_| std::ffi::CString::new("bob").unwrap());
+        let c_body = std::ffi::CString::new(body.replace('\0', " "))
+            .unwrap_or_else(|_| std::ffi::CString::new("").unwrap());
+        let handled = unsafe {
+            bob_macos_send_notification(c_title.as_ptr(), c_body.as_ptr(), i32::from(play_sound))
+        };
+        if handled == 0 {
+            let script = if play_sound {
+                r#"
+set t to system attribute "BOB_NOTIFY_TITLE"
+set b to system attribute "BOB_NOTIFY_BODY"
+display notification b with title t sound name "Glass"
+"#
+            } else {
+                r#"
 set t to system attribute "BOB_NOTIFY_TITLE"
 set b to system attribute "BOB_NOTIFY_BODY"
 display notification b with title t
-"#;
-        let _ = tokio::process::Command::new("osascript")
-            .args(["-e", script])
-            .env("BOB_NOTIFY_TITLE", &title)
-            .env("BOB_NOTIFY_BODY", &body)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .await;
+"#
+            };
+            let _ = tokio::process::Command::new("osascript")
+                .args(["-e", script])
+                .env("BOB_NOTIFY_TITLE", &title)
+                .env("BOB_NOTIFY_BODY", &body)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        }
     }
     #[cfg(target_os = "windows")]
     {
@@ -771,15 +859,19 @@ $n.Dispose()
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = tokio::process::Command::new("notify-send")
-            .args(["--app-name=bob", "--", &title, &body])
+        let mut cmd = tokio::process::Command::new("notify-send");
+        cmd.arg("--app-name=bob");
+        if urgent.unwrap_or(false) {
+            cmd.arg("--urgency=critical");
+        }
+        let _ = cmd
+            .args(["--", &title, &body])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .status()
-            .await;
+            .spawn();
     }
-    Ok(())
+    Ok(true)
 }
 
 #[tauri::command]
@@ -1315,6 +1407,7 @@ fn main() {
             get_metadata,
             get_thread_turns,
             get_entry_text,
+            get_tool_input,
             get_tool_output,
             get_attachment,
             get_approval_options,
@@ -1386,6 +1479,8 @@ fn main() {
             pty_write,
             pty_resize,
             pty_kill,
+            get_notification_status,
+            open_notification_settings,
             send_notification,
             sync_window_theme,
             window_minimize,
@@ -1395,9 +1490,17 @@ fn main() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building bob desktop")
-        .run(move |_app_handle, event| {
-            if let RunEvent::Exit = event {
+        .run(move |_app_handle, event| match event {
+            RunEvent::Ready => {
+                #[cfg(target_os = "macos")]
+                unsafe {
+                    bob_macos_set_app_icon(MACOS_DOCK_ICON_PNG.as_ptr(), MACOS_DOCK_ICON_PNG.len());
+                    bob_macos_init_notifications();
+                }
+            }
+            RunEvent::Exit => {
                 state_for_exit.pty.kill_all();
             }
+            _ => {}
         });
 }

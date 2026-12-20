@@ -152,6 +152,7 @@ const SHELL_KEYWORDS = new Set([
   "continue",
 ]);
 const SUBSHELL_CMD_NAMES = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
+const SHELL_COMMAND_WRAPPERS = new Set(["sudo", "env", "nohup", "time", "command", "exec"]);
 
 function escapeHtml(s: string): string {
   return s
@@ -246,6 +247,21 @@ function highlightShell(code: string, depth = 0): string {
       continue;
     }
 
+    if (ch === "\\" && code[i + 1] === "\n") {
+      out += span("sh-op", "\\") + "\n";
+      i += 2;
+      continue;
+    }
+
+    if (ch === "$" && code[i + 1] === "(") {
+      out += span("sh-op", "$(");
+      expectCommand = true;
+      currentCmd = "";
+      nextIsSubshellScript = false;
+      i += 2;
+      continue;
+    }
+
     if (
       (ch === "&" && code[i + 1] === "&") ||
       (ch === "|" && code[i + 1] === "|") ||
@@ -262,9 +278,17 @@ function highlightShell(code: string, depth = 0): string {
       i += 2;
       continue;
     }
-    if (ch === "|" || ch === ";" || ch === "(" || ch === ")" || ch === ">" || ch === "<") {
+    if (
+      ch === "|" ||
+      ch === ";" ||
+      ch === "&" ||
+      ch === "(" ||
+      ch === ")" ||
+      ch === ">" ||
+      ch === "<"
+    ) {
       out += span("sh-op", ch);
-      if (ch === "|" || ch === ";" || ch === "(" || ch === ")") {
+      if (ch === "|" || ch === ";" || ch === "&" || ch === "(" || ch === ")") {
         expectCommand = true;
         currentCmd = "";
         nextIsSubshellScript = false;
@@ -407,7 +431,7 @@ function highlightShell(code: string, depth = 0): string {
       out += span("sh-cmd", word);
       const base = word.split("/").pop() || word;
       currentCmd = base;
-      expectCommand = false;
+      expectCommand = SHELL_COMMAND_WRAPPERS.has(base);
     } else if (/^--?[A-Za-z0-9][A-Za-z0-9_-]*(=.*)?$/.test(word)) {
       const eqIdx = word.indexOf("=");
       if (eqIdx > 0) {

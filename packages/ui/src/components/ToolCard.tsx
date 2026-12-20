@@ -221,6 +221,7 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
     const tool = entry.tool;
     const [expanded, setExpanded] = useState(initialExpanded || forceExpanded);
     const [fullOutput, setFullOutput] = useState<string | null>(null);
+    const [loadedResultId, setLoadedResultId] = useState<string | null>(null);
     const [loading, setLoading] = useState(false);
 
     useEffect(() => {
@@ -233,19 +234,26 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
     // Fetch full output (including Markdown display_result for task/explore)
     // whenever expanded via click, initialExpanded, or forceExpanded.
     const toolId = tool?.id ?? null;
-    const toolHasResult = Boolean(tool?.result);
+    const toolResultId = tool?.result ?? null;
+    const toolHasResult = Boolean(toolResultId);
     const fallbackPreview = tool?.presentation?.body_preview || entry.text || "";
     useEffect(() => {
-      if (!expanded || !toolId || !toolHasResult || fullOutput !== null) return;
+      if (!expanded || !toolId || !toolResultId || loadedResultId === toolResultId) return;
       let cancelled = false;
       setLoading(true);
       transport
         .getToolOutput(toolId)
         .then((text) => {
-          if (!cancelled) setFullOutput(text);
+          if (!cancelled) {
+            setFullOutput(text);
+            setLoadedResultId(toolResultId);
+          }
         })
         .catch(() => {
-          if (!cancelled) setFullOutput(fallbackPreview);
+          if (!cancelled) {
+            setFullOutput(fallbackPreview);
+            setLoadedResultId(toolResultId);
+          }
         })
         .finally(() => {
           if (!cancelled) setLoading(false);
@@ -253,7 +261,7 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
       return () => {
         cancelled = true;
       };
-    }, [expanded, fallbackPreview, fullOutput, toolHasResult, toolId, transport]);
+    }, [expanded, fallbackPreview, loadedResultId, toolId, toolResultId, transport]);
 
     const toolName = tool?.name ?? "";
     const toolInputPreview = tool?.input_preview;
@@ -286,6 +294,11 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
       const cmd = toolInputPreview?.command;
       return typeof cmd === "string" && cmd.trim().length > 0 ? cmd : null;
     }, [isBashTool, toolInputPreview]);
+
+    const bashTargetHtml = useMemo(() => {
+      if (!isBashTool || !display?.target) return null;
+      return highlightCode(display.target, "bash");
+    }, [display?.target, isBashTool]);
 
     const bashCommandHtml = useMemo(() => {
       if (!expanded || !bashCommand) return null;
@@ -327,6 +340,13 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
     );
 
     const renderAsMarkdown = isMarkdownTool(tool.name);
+    const awaitingFullMarkdown = Boolean(
+      renderAsMarkdown &&
+        toolHasResult &&
+        loadedResultId !== toolResultId &&
+        !pres?.body_preview &&
+        formattedBody.trimStart().startsWith("{")
+    );
 
     const canNavigateToAgent = Boolean(
       (tool.name === "spawn_agent" || tool.name === "launch_agent") &&
@@ -400,7 +420,15 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
           <div className="tool-head-left">
             <span className={`tool-bullet ${canNavigateToAgent ? agentBulletClass : bClass}`} />
             <span className="tool-verb">{display.verb}</span>
-            {display.target && <span className="tool-target">{display.target}</span>}
+            {display.target &&
+              (bashTargetHtml ? (
+                <span
+                  className="tool-target tool-target-bash hljs"
+                  dangerouslySetInnerHTML={{ __html: bashTargetHtml }}
+                />
+              ) : (
+                <span className="tool-target">{display.target}</span>
+              ))}
             {isError && summaryText && !expanded && (
               <span className="tool-error-inline">· {summaryText}</span>
             )}
@@ -498,7 +526,7 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
             </div>
           ) : (
             <div className="tool-body">
-              {loading ? (
+              {loading || awaitingFullMarkdown ? (
                 <div style={{ color: "var(--text-3)" }}>Loading output…</div>
               ) : diffPreview ? (
                 diffPreview

@@ -6,8 +6,6 @@ import {
   ChevronDown,
   Compass,
   CornerDownLeft,
-  FileText,
-  Folder,
   ImagePlus,
   Loader2,
   Mic,
@@ -39,7 +37,6 @@ import {
   ALLOWED_IMAGE_TYPES,
   compactModelLabel,
   IMAGE_PATH_EXT_RE,
-  mentionFileName,
   REASONING_DESC,
   REASONING_LEVELS,
   REASONING_SHORT,
@@ -52,6 +49,7 @@ import {
   SlashPopover,
   type SlashSuggestion,
 } from "./ComposerPopover";
+import { InlineComposerInput } from "./InlineComposerInput";
 import { TodoShelf } from "./PromptDeck";
 import { QueuedMessagesShelf } from "./QueuedMessagesShelf";
 import { SelectMenu } from "./SelectMenu";
@@ -125,8 +123,8 @@ export const Composer: React.FC<ComposerProps> = ({
     setPendingImages,
     pendingTerminals,
     setPendingTerminals,
-    pendingFiles,
-    setPendingFiles,
+    knownMentions,
+    registerKnownMention,
     dragActive,
     setDragActive: onSetDragActive,
     setCursorPos: onCursorPosChange,
@@ -181,8 +179,6 @@ export const Composer: React.FC<ComposerProps> = ({
     setDraft(val);
     onCursorPosChange(pos);
   };
-  const onRemovePendingFile = (filePath: string) =>
-    setPendingFiles((prev) => prev.filter((item) => item !== filePath));
   const onRemovePendingTerminal = (id: string) =>
     setPendingTerminals((prev) => prev.filter((item) => item.id !== id));
   const onRemovePendingImage = (id: string) =>
@@ -297,41 +293,8 @@ export const Composer: React.FC<ComposerProps> = ({
             }}
           />
 
-          {(pendingFiles.length > 0 ||
-            pendingImages.length > 0 ||
-            pendingTerminals.length > 0) && (
+          {(pendingImages.length > 0 || pendingTerminals.length > 0) && (
             <div className="pending-images-strip">
-              {pendingFiles.map((filePath) => {
-                const isDir = filePath.endsWith("/");
-                const label = mentionFileName(filePath);
-                return (
-                  <div key={filePath} className="pending-file-chip">
-                    <button
-                      type="button"
-                      className="pending-file-btn"
-                      title={
-                        isDir
-                          ? filePath
-                          : `${filePath} — click to open in Files`
-                      }
-                      onClick={() => {
-                        if (!isDir) onOpenFileInWorkbench(filePath);
-                      }}
-                    >
-                      {isDir ? <Folder size={11} /> : <FileText size={11} />}
-                      <span className="pending-file-name mono">{label}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="pending-image-remove"
-                      title={`Remove ${label}`}
-                      onClick={() => onRemovePendingFile(filePath)}
-                    >
-                      <X size={11} />
-                    </button>
-                  </div>
-                );
-              })}
               {pendingTerminals.map((term) => (
                 <div key={term.id} className="pending-terminal-chip">
                   <button
@@ -459,10 +422,8 @@ export const Composer: React.FC<ComposerProps> = ({
             </div>
           )}
 
-          <textarea
+          <InlineComposerInput
             ref={textareaRef}
-            className="composer-textarea"
-            rows={1}
             disabled={opened.mode !== "live"}
             placeholder={
               opened.mode === "read_only"
@@ -476,6 +437,18 @@ export const Composer: React.FC<ComposerProps> = ({
                       : `Message ${activeThreadSummary?.name || "agent"}…`
             }
             value={draft}
+            knownMentions={knownMentions}
+            activeMentionRange={
+              mentionMatch
+                ? { start: mentionMatch.start, end: mentionMatch.end }
+                : null
+            }
+            onClickMention={(filePath) => {
+              if (!filePath.endsWith("/")) {
+                onOpenFileInWorkbench(filePath);
+              }
+            }}
+            onPromoteMention={registerKnownMention}
             onPaste={(e) => {
               if (opened.mode !== "live") return;
               const items = Array.from(e.clipboardData?.items ?? []);
@@ -500,9 +473,6 @@ export const Composer: React.FC<ComposerProps> = ({
                 void onAddImageFiles(fallbackWebImages);
                 return;
               }
-              // Detect non-web image formats (e.g. macOS TIFF/Preview/Finder copy),
-              // empty-file clipboardData, or pasted local image file paths -> read
-              // natively via OS pasteboard with safe text fallback.
               const types = Array.from(e.clipboardData?.types ?? []);
               const plainText = e.clipboardData?.getData("text/plain") ?? "";
               const trimmedText = plainText.trim();
@@ -523,15 +493,12 @@ export const Composer: React.FC<ComposerProps> = ({
                 });
               }
             }}
-            onChange={(e) => {
+            onChange={(nextVal, caretPos) => {
               onSetTabCycle(null);
-              onDraftChange(
-                e.target.value,
-                e.target.selectionStart ?? e.target.value.length
-              );
+              onDraftChange(nextVal, caretPos);
             }}
-            onSelect={(e) => {
-              onCursorPosChange(e.currentTarget.selectionStart ?? 0);
+            onSelect={(caretPos) => {
+              onCursorPosChange(caretPos);
             }}
             onKeyDown={(e) => {
               if (slashPopoverOpen) {
@@ -926,7 +893,6 @@ export const Composer: React.FC<ComposerProps> = ({
                 disabled={
                   opened.mode !== "live" ||
                   (!draft.trim() &&
-                    pendingFiles.length === 0 &&
                     pendingImages.length === 0 &&
                     pendingTerminals.length === 0) ||
                   sending

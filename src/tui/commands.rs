@@ -39,6 +39,7 @@ pub(super) enum Request {
         reload: Option<Option<String>>,
     },
     TogglePlan,
+    SetMode(bob::kernel::PermissionMode),
     CycleMode,
 }
 
@@ -248,7 +249,14 @@ pub(super) fn route(
             }
         }
         "/plan" if arg.is_empty() => Request::TogglePlan,
-        "/plan" => bail!("Usage: /plan"),
+        "/plan" => match arg.to_ascii_lowercase().as_str() {
+            "normal" | "ask" | "default" => Request::SetMode(bob::kernel::PermissionMode::Normal),
+            "auto" | "auto-accept" | "auto_accept" => {
+                Request::SetMode(bob::kernel::PermissionMode::AutoAccept)
+            }
+            "plan" => Request::SetMode(bob::kernel::PermissionMode::Plan),
+            _ => bail!("Usage: /plan [normal|auto|plan]"),
+        },
         "/init" => {
             return Ok(Action::Command(Command::Submit {
                 id: CommandId::new(),
@@ -496,15 +504,7 @@ pub(super) async fn execute_with_defaults_tui(
                 &integrations,
             )));
         }
-        Request::Model(model) => {
-            let Some(model) = model else {
-                let session = handle.context(thread.id.clone()).await?;
-                return Ok(Outcome::Notice(format!(
-                    "model: {} {}",
-                    session.profile.model,
-                    session.profile.reasoning.label()
-                )));
-            };
+        Request::Model(Some(model)) => {
             if handle.is_remote() {
                 let mut context = handle.context(thread.id.clone()).await?;
                 let requested = bob::provider::qualify_model_id(&model, &context.profile.model)?;
@@ -519,7 +519,7 @@ pub(super) async fn execute_with_defaults_tui(
             })
             .await;
         }
-        Request::Models => {
+        Request::Model(None) | Request::Models => {
             let current = handle.context(thread.id.clone()).await?.profile.model;
             let items: Vec<_> = handle
                 .refresh_models()
@@ -832,6 +832,28 @@ pub(super) async fn execute_with_defaults_tui(
                 "Plan mode on — read-only exploration until you exit with /plan or Shift+Tab."
             } else {
                 "Plan mode off — normal permissions restored."
+            }
+            .into();
+            return Ok(Outcome::PermissionsUpdated(receipt));
+        }
+        Request::SetMode(mode) => {
+            let session = handle.session(thread.session.clone()).await?;
+            let mut permissions = session.permissions;
+            permissions.mode = mode;
+            let mut receipt = handle
+                .command(Command::SetPermissions {
+                    id,
+                    session: thread.session.clone(),
+                    permissions,
+                    expected_revision: session.policy_revision,
+                })
+                .await?;
+            receipt.detail = match mode {
+                bob::kernel::PermissionMode::Normal => "Permission mode: ask.",
+                bob::kernel::PermissionMode::AutoAccept => "Permission mode: auto-accept.",
+                bob::kernel::PermissionMode::Plan => {
+                    "Plan mode on — read-only exploration until you exit with /plan or Shift+Tab."
+                }
             }
             .into();
             return Ok(Outcome::PermissionsUpdated(receipt));

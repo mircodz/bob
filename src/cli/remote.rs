@@ -202,7 +202,6 @@ pub async fn connect_and_open(
                 Arc::clone(&session),
                 explicit_workspace.as_deref(),
                 &machine.name,
-                !args.no_terminal_title,
             )
             .await?
             .map(|id| id.0),

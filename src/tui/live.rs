@@ -488,12 +488,23 @@ fn thinking_rows(rows: &mut Vec<Row>, source: &Source, instance: &str, expanded:
             .filter(|text| !text.is_empty())
             .collect::<Vec<_>>()
             .join("\n\n");
-        let italic = dim.add_modifier(Modifier::ITALIC);
         let body_width = width.saturating_sub(BAND_INSET * 2 + 4).max(1) as usize;
-        for line in safe(&reasoning).lines() {
-            for (offset, mut content) in
-                prose_wrap(&Line::styled(line.to_owned(), italic), body_width)
-            {
+        for rendered in super::markdown::markdown(&reasoning) {
+            let line_len: usize = rendered.spans.iter().map(|s| s.content.len()).sum();
+            let styled = Line::from(
+                rendered
+                    .spans
+                    .into_iter()
+                    .map(|mut span| {
+                        if span.style.fg.is_none() || span.style.fg == Some(Palette::TEXT()) {
+                            span.style =
+                                span.style.fg(Palette::DIM()).add_modifier(Modifier::ITALIC);
+                        }
+                        span
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            for (offset, mut content) in prose_wrap(&styled, body_width) {
                 content.spans.insert(0, Span::raw("  "));
                 rows.push(Row {
                     anchor: Anchor {
@@ -506,7 +517,7 @@ fn thinking_rows(rows: &mut Vec<Row>, source: &Source, instance: &str, expanded:
                     hit: hit.clone(),
                 });
             }
-            end += line.len() + 1;
+            end += line_len + 1;
         }
     }
     rows.push(Row {

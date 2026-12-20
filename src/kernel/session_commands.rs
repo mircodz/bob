@@ -265,7 +265,7 @@ pub(crate) fn apply(
             // messages can no longer be cut out of it.
             let cut: Option<i64> = tx
                 .query_row(
-                    "SELECT ordinal FROM working WHERE thread=?1 AND model=?2",
+                    "SELECT ordinal FROM working WHERE thread=?1 AND model=?2 ORDER BY ordinal DESC LIMIT 1",
                     params![thread, model],
                     |r| r.get(0),
                 )

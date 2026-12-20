@@ -50,7 +50,6 @@ export interface ComposerDraftSnapshot {
   draft: string;
   pendingImages: PendingImage[];
   pendingTerminals: PendingTerminal[];
-  pendingFiles: string[];
 }
 
 export function compactModelLabel(modelId: string, showProvider = false): string {
@@ -134,7 +133,6 @@ export type FormatSubmissionResult =
 
 export function formatSubmissionText(opts: {
   rawText: string;
-  files: string[];
   pendingTerminals: PendingTerminal[];
   workbenchTabs: WorkbenchTab[];
   readTerminalSnapshotById: (tabId?: string) => TerminalSnapshot | null;
@@ -183,10 +181,6 @@ export function formatSubmissionText(opts: {
   }
 
   let finalText = text;
-  if (opts.files.length > 0) {
-    const mentions = opts.files.map((p) => `@${p}`).join(" ");
-    finalText = finalText ? `${mentions}\n${finalText}` : mentions;
-  }
   if (terminals.length > 0) {
     const blocks = terminals.map((t) => {
       const source = t.isSelection ? "selection" : "recent";

@@ -135,6 +135,8 @@ export function resolveAgentThread(
   return null;
 }
 
+const SHELL_JOB_RUNTIME_RE = /^Shell job \S+ \w+\.\s*Use job_output\b/i;
+
 export function isEntryVisible(entry: Entry, isRoot: boolean): boolean {
   if (entry.tool && HIDDEN_ALL_TOOLS.has(entry.tool.name)) {
     return false;
@@ -147,6 +149,13 @@ export function isEntryVisible(entry: Entry, isRoot: boolean): boolean {
     ) {
       return false;
     }
+  }
+  if (
+    entry.kind === "coordination" &&
+    !entry.sender &&
+    SHELL_JOB_RUNTIME_RE.test(entry.text.trim())
+  ) {
+    return false;
   }
   if (isRoot) {
     if (entry.kind === "coordination") {
@@ -286,6 +295,7 @@ export function formatToolTitle(tool: ToolSummary): HumanToolDisplay {
     case "create_file":
       return { verb: "Create", target: path };
     case "bash":
+    case "shell":
       return { verb: "Run", target: truncateInline(cmd, 88) };
     case "grep":
       return {
@@ -464,7 +474,11 @@ export function isMarkdownTool(toolName: string): boolean {
   return MARKDOWN_RENDER_TOOLS.has(toolName);
 }
 
-function formatDelegationMarkdown(toolName: string, raw: string): string | null {
+function formatDelegationMarkdown(
+  toolName: string,
+  raw: string,
+  isError = false
+): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
 
@@ -480,12 +494,14 @@ function formatDelegationMarkdown(toolName: string, raw: string): string | null 
 
   if (toolName === "task" || toolName === "explore") {
     if (!trimmed.startsWith("{")) {
-      return trimmed;
+      return isError ? cleanErrorText(trimmed) : trimmed;
     }
     try {
       const obj = JSON.parse(trimmed) as {
         message?: string;
         status?: string;
+        output?: unknown;
+        error?: string;
         agents?: Array<{
           name?: string;
           thread_id?: string;
@@ -515,8 +531,14 @@ function formatDelegationMarkdown(toolName: string, raw: string): string | null 
         });
         return sections.join("\n\n---\n\n");
       }
+      if (typeof obj.output === "string" && obj.output.trim()) {
+        return obj.output.trim();
+      }
       if (typeof obj.message === "string" && obj.message.trim()) {
         return obj.message.trim();
+      }
+      if (typeof obj.error === "string" && obj.error.trim()) {
+        return cleanErrorText(obj.error);
       }
     } catch {
       return null;
@@ -534,7 +556,7 @@ export function formatToolBody(toolName: string, raw: string, isError: boolean):
     toolName === "explore" ||
     toolName === "read_agent"
   ) {
-    const md = formatDelegationMarkdown(toolName, raw);
+    const md = formatDelegationMarkdown(toolName, raw, isError);
     if (md !== null) return md;
   }
 
@@ -855,6 +877,7 @@ export function summarizeToolGroup(entries: Entry[]): {
   label: string;
   added: number;
   removed: number;
+  thoughtOnly: boolean;
 } {
   let reads = 0;
   let searches = 0;
@@ -864,11 +887,18 @@ export function summarizeToolGroup(entries: Entry[]): {
   let writes = 0;
   let commands = 0;
   let other = 0;
+  let thoughts = 0;
   let added = 0;
   let removed = 0;
 
   for (const e of entries) {
-    const name = e.tool?.name;
+    if (!e.tool) {
+      if (e.kind === "assistant" && e.thinking?.trim()) {
+        thoughts += 1;
+      }
+      continue;
+    }
+    const name = e.tool.name;
     if (name === "read_file" || name === "project_instructions") {
       reads += 1;
     } else if (
@@ -921,11 +951,20 @@ export function summarizeToolGroup(entries: Entry[]): {
   if (commands > 0) parts.push(`ran ${commands} ${commands === 1 ? "command" : "commands"}`);
   if (other > 0) parts.push(`${other} ${other === 1 ? "action" : "actions"}`);
 
+  if (parts.length === 0 && thoughts > 0) {
+    return {
+      label: thoughts === 1 ? "Thought" : `Thought · ${thoughts} steps`,
+      added: 0,
+      removed: 0,
+      thoughtOnly: true,
+    };
+  }
+
   const joined = parts.join(", ");
   const label = joined
     ? joined.charAt(0).toUpperCase() + joined.slice(1)
     : `${entries.length} actions`;
-  return { label, added, removed };
+  return { label, added, removed, thoughtOnly: false };
 }
 
 export interface FormattedRecoveryNotice {

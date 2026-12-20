@@ -9,8 +9,6 @@ use bob::voice;
 use cli::Args;
 
 use anyhow::{Context, Result};
-#[cfg(test)]
-use bob::kernel::RequestSpec;
 use bob::kernel::{ArtifactId, SessionCatalog, ThreadId};
 use clap::Parser;
 #[cfg(test)]
@@ -57,7 +55,7 @@ async fn main() -> Result<()> {
     }
     if let Some(machine) = args.remote.clone() {
         let remote = cli::remote::connect_and_open(&args, &machine).await?;
-        return tui::run_remote(remote, !args.no_terminal_title).await;
+        return tui::run_remote(remote).await;
     }
     let database = cli::launch::pin_database(bob::storage::resolve_database(
         args.database.as_deref(),
@@ -72,19 +70,16 @@ async fn main() -> Result<()> {
     let workspace = cli::launch::resume_workspace(&database, &workspace, &selection)?;
     std::env::set_current_dir(&workspace)
         .with_context(|| format!("enter workspace {}", workspace.display()))?;
-    tui::run(
-        bob::application::LaunchOptions {
-            database,
-            workspace,
-            provider: args.provider,
-            model: args.model,
-            worker_model: args.worker_model,
-            reasoning: args.reasoning,
-            selection,
-            page_size: args.limit,
-        },
-        !args.no_terminal_title,
-    )
+    tui::run(bob::application::LaunchOptions {
+        database,
+        workspace,
+        provider: args.provider,
+        model: args.model,
+        worker_model: args.worker_model,
+        reasoning: args.reasoning,
+        selection,
+        page_size: args.limit,
+    })
     .await
 }
 
@@ -243,7 +238,7 @@ mod tests {
                     for (thread, expected) in [(&view, &model), (&child, &worker)] {
                         let request = thread.operations.iter().find(|op| op.name == "model").context("missing model operation")?;
                         let manifest = request.specification["manifest"].as_str().context("missing request manifest")?;
-                        let request: RequestSpec = serde_json::from_str(&handle.artifact(ArtifactId(manifest.into()), 0, 256 * 1024).await?)?;
+                        let request = handle.request_manifest(ArtifactId(manifest.into())).await?;
                         anyhow::ensure!(&request.model.id == expected, "manifest model mismatch");
                     }
                     println!("Copilot root={model}, child={worker}: read/edit/shell/report completed in {:?}; sequence={}", start.elapsed(), view.sequence);

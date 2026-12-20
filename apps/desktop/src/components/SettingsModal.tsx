@@ -1,9 +1,11 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
+  Bell,
   Check,
   Code2,
   Copy,
   Database,
+  ExternalLink,
   KeyRound,
   Keyboard,
   Mic,
@@ -16,8 +18,10 @@ import {
   X,
 } from "lucide-react";
 import {
+  api,
   type LspServerHealthDto,
   type MachineStatusDto,
+  type NotificationStatus,
   type RemoteStatusDto,
 } from "../api/tauri";
 import type {
@@ -25,6 +29,11 @@ import type {
   VoiceInstallProgressDto,
   VoiceStatusDto,
 } from "../types/bob";
+import {
+  readNotificationPreferences,
+  writeNotificationPreferences,
+  type NotificationPreferences,
+} from "../utils/storage";
 import { LspModal } from "./LspModal";
 import { McpModal } from "./McpModal";
 import { ProvidersPanel } from "./ProvidersPanel";
@@ -89,6 +98,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     initialTab === "voice" && !voiceSupported ? "general" : initialTab
   );
   const [copiedDb, setCopiedDb] = useState(false);
+  const [notifPrefs, setNotifPrefs] = useState<NotificationPreferences>(() =>
+    readNotificationPreferences()
+  );
+  const [notifStatus, setNotifStatus] = useState<NotificationStatus | null>(null);
+  const [testingNotif, setTestingNotif] = useState(false);
+  const [testNotifSent, setTestNotifSent] = useState(false);
 
   const isMac = navigator.platform.toLowerCase().includes("mac");
   const mod = isMac ? "⌘" : "Ctrl+";
@@ -96,6 +111,53 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   useEffect(() => {
     setTab(initialTab === "voice" && !voiceSupported ? "general" : initialTab);
   }, [initialTab, voiceSupported]);
+
+  const loadNotifStatus = useCallback(() => {
+    api
+      .getNotificationStatus()
+      .then((status) => setNotifStatus(status))
+      .catch(() => setNotifStatus(null));
+  }, []);
+
+  useEffect(() => {
+    if (tab !== "general") return;
+    loadNotifStatus();
+  }, [loadNotifStatus, tab]);
+
+  const updateNotifPref = useCallback(
+    <K extends keyof NotificationPreferences>(
+      key: K,
+      value: NotificationPreferences[K]
+    ) => {
+      setNotifPrefs((prev) => {
+        const next = { ...prev, [key]: value };
+        writeNotificationPreferences(next);
+        return next;
+      });
+    },
+    []
+  );
+
+  const handleTestNotification = useCallback(() => {
+    setTestingNotif(true);
+    setTestNotifSent(false);
+    api
+      .sendNotification("bob · Test notification", "Desktop notifications are working.", {
+        urgent: false,
+        sound: notifPrefs.sound,
+        onlyWhenUnfocused: false,
+        force: true,
+      })
+      .then(() => {
+        setTestNotifSent(true);
+        window.setTimeout(() => setTestNotifSent(false), 2000);
+        window.setTimeout(() => loadNotifStatus(), 600);
+      })
+      .catch(() => {})
+      .finally(() => {
+        setTestingNotif(false);
+      });
+  }, [loadNotifStatus, notifPrefs.sound]);
 
   const copyTimerRef = useRef<number | null>(null);
   useEffect(() => {
@@ -267,6 +329,134 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
 
                 <div className="settings-section">
+                  <div className="settings-section-head">
+                    <div className="settings-section-title">
+                      <Bell size={13} />
+                      <span>Notifications</span>
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      {notifStatus === "denied" && (
+                        <button
+                          type="button"
+                          className="btn-secondary settings-mini-btn"
+                          onClick={() => void api.openNotificationSettings()}
+                          title="Open macOS Notification Settings"
+                        >
+                          <ExternalLink size={11} />
+                          <span>System Settings</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn-secondary settings-mini-btn"
+                        disabled={testingNotif || !notifPrefs.enabled}
+                        onClick={handleTestNotification}
+                      >
+                        {testNotifSent ? <Check size={11} /> : <Bell size={11} />}
+                        <span>{testNotifSent ? "Sent" : "Send test"}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {notifStatus === "denied" && (
+                    <div className="settings-callout warn">
+                      Notifications are blocked for bob in macOS System Settings. Enable
+                      banners there so alerts can appear.
+                    </div>
+                  )}
+
+                  <div className="settings-row">
+                    <div className="settings-row-copy">
+                      <div className="settings-row-title">Desktop Notifications</div>
+                      <div className="settings-row-desc">
+                        Alert when a session needs approval, finishes, or fails.
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={notifPrefs.enabled}
+                      className={`settings-switch ${notifPrefs.enabled ? "on" : ""}`}
+                      onClick={() => updateNotifPref("enabled", !notifPrefs.enabled)}
+                    >
+                      <span className="settings-switch-thumb" />
+                    </button>
+                  </div>
+
+                  {notifPrefs.enabled && (
+                    <>
+                      <div className="settings-row">
+                        <div className="settings-row-copy">
+                          <div className="settings-row-title">Only when unfocused</div>
+                          <div className="settings-row-desc">
+                            Suppress OS alerts while the bob window is active (background tabs
+                            still show unread dots).
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={notifPrefs.onlyWhenUnfocused}
+                          className={`settings-switch ${notifPrefs.onlyWhenUnfocused ? "on" : ""}`}
+                          onClick={() =>
+                            updateNotifPref("onlyWhenUnfocused", !notifPrefs.onlyWhenUnfocused)
+                          }
+                        >
+                          <span className="settings-switch-thumb" />
+                        </button>
+                      </div>
+
+                      <div className="settings-row">
+                        <div className="settings-row-copy">
+                          <div className="settings-row-title">Notification sound</div>
+                          <div className="settings-row-desc">
+                            Play the system notification sound with alerts.
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={notifPrefs.sound}
+                          className={`settings-switch ${notifPrefs.sound ? "on" : ""}`}
+                          onClick={() => updateNotifPref("sound", !notifPrefs.sound)}
+                        >
+                          <span className="settings-switch-thumb" />
+                        </button>
+                      </div>
+
+                      <div className="settings-row">
+                        <div className="settings-row-copy">
+                          <div className="settings-row-title">Notify on</div>
+                        </div>
+                        <div className="settings-chip-group">
+                          <button
+                            type="button"
+                            className={`settings-chip ${notifPrefs.onWaiting ? "active" : ""}`}
+                            onClick={() => updateNotifPref("onWaiting", !notifPrefs.onWaiting)}
+                          >
+                            Input needed
+                          </button>
+                          <button
+                            type="button"
+                            className={`settings-chip ${notifPrefs.onDone ? "active" : ""}`}
+                            onClick={() => updateNotifPref("onDone", !notifPrefs.onDone)}
+                          >
+                            Completed
+                          </button>
+                          <button
+                            type="button"
+                            className={`settings-chip ${notifPrefs.onFailed ? "active" : ""}`}
+                            onClick={() => updateNotifPref("onFailed", !notifPrefs.onFailed)}
+                          >
+                            Failed
+                          </button>
+                        </div>
+                      </div>
+                    </>
+                  )}
+                </div>
+
+                <div className="settings-section">
                   <div className="settings-section-title">
                     <Database size={13} />
                     <span>Storage</span>
@@ -284,11 +474,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </div>
                     <button
                       type="button"
-                      className="btn-secondary"
-                      style={{ height: 27, fontSize: 11.5 }}
+                      className="btn-secondary settings-mini-btn"
                       onClick={handleCopyDb}
                     >
-                      {copiedDb ? <Check size={12} /> : <Copy size={12} />}
+                      {copiedDb ? <Check size={11} /> : <Copy size={11} />}
                       {copiedDb ? "Copied" : "Copy path"}
                     </button>
                   </div>

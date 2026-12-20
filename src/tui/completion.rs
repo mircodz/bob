@@ -32,12 +32,24 @@ impl Completion {
         self.refresh_with_jobs(draft, custom, files, &[]);
     }
 
+    #[cfg(test)]
     pub fn refresh_with_jobs(
         &mut self,
         draft: &Draft,
         custom: &[CustomCommand],
         files: &[String],
         jobs: &[bob::kernel::JobSummary],
+    ) {
+        self.refresh_with_context(draft, custom, files, jobs, &[]);
+    }
+
+    pub fn refresh_with_context(
+        &mut self,
+        draft: &Draft,
+        custom: &[CustomCommand],
+        files: &[String],
+        jobs: &[bob::kernel::JobSummary],
+        models: &[String],
     ) {
         if let Some((at, query)) = at_token(draft) {
             self.kind = Some(Kind::File);
@@ -65,11 +77,11 @@ impl Completion {
                 .filter(|item| item.label.starts_with(&draft.text))
                 .collect();
             if !jobs.is_empty() && draft.text.len() >= 2 && "/jobs".starts_with(&draft.text) {
-                if let Some(job_items) = slash_argument_items("/jobs ", jobs) {
+                if let Some(job_items) = slash_argument_items("/jobs ", jobs, models) {
                     self.items.extend(job_items);
                 }
             }
-        } else if let Some(items) = slash_argument_items(&draft.text, jobs) {
+        } else if let Some(items) = slash_argument_items(&draft.text, jobs, models) {
             self.kind = Some(Kind::Slash);
             self.at = None;
             self.items = items;
@@ -94,7 +106,11 @@ impl Completion {
     }
 }
 
-fn slash_argument_items(text: &str, jobs: &[bob::kernel::JobSummary]) -> Option<Vec<Item>> {
+fn slash_argument_items(
+    text: &str,
+    jobs: &[bob::kernel::JobSummary],
+    models: &[String],
+) -> Option<Vec<Item>> {
     use bob::kernel::{JobKind, JobState};
     let (verb, _) = text.split_once(char::is_whitespace)?;
     let candidates: Vec<Item> = match verb {
@@ -182,6 +198,51 @@ fn slash_argument_items(text: &str, jobs: &[bob::kernel::JobSummary]) -> Option<
             ("/reasoning medium", "balanced reasoning effort"),
             ("/reasoning high", "deep reasoning effort"),
             ("/reasoning max", "maximum reasoning effort"),
+        ]
+        .into_iter()
+        .map(|(label, description)| Item {
+            label: label.into(),
+            description: description.into(),
+        })
+        .collect(),
+        "/model" | "/models" => {
+            if models.is_empty() {
+                return None;
+            }
+            let single_provider = {
+                let mut iter = models.iter().map(|id| id.split_once(':'));
+                iter.next().flatten().and_then(|(first, _)| {
+                    (!first.is_empty() && iter.all(|p| matches!(p, Some((pr, _)) if pr == first)))
+                        .then_some(first)
+                })
+            };
+            models
+                .iter()
+                .map(|id| {
+                    let display = single_provider
+                        .and_then(|prefix| id.strip_prefix(prefix)?.strip_prefix(':'))
+                        .unwrap_or(id.as_str());
+                    Item {
+                        label: format!("{verb} {display}"),
+                        description: format!("switch model to {display}"),
+                    }
+                })
+                .collect()
+        }
+        "/plan" => [
+            ("/plan normal", "prompt before edits and shell commands"),
+            ("/plan auto", "auto-accept workspace edits"),
+            ("/plan plan", "read-only planning mode"),
+        ]
+        .into_iter()
+        .map(|(label, description)| Item {
+            label: label.into(),
+            description: description.into(),
+        })
+        .collect(),
+        "/yolo" => [
+            ("/yolo on", "bypass permission prompts for this session"),
+            ("/yolo off", "restore normal permission prompts"),
         ]
         .into_iter()
         .map(|(label, description)| Item {

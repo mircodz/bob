@@ -378,7 +378,7 @@ async fn missing_database_picker_is_offline_and_does_not_create_storage() -> Res
     let fixture = TestDirectory::new("missing-picker")?;
     let database = fixture.0.join("missing.db");
     assert!(matches!(
-        pick_session(&database, &fixture.0, false).await?,
+        pick_session(&database, &fixture.0).await?,
         SessionSelection::New
     ));
     assert!(!database.exists());

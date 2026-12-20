@@ -94,6 +94,9 @@ impl SessionCatalog {
     pub fn artifact(&self, id: ArtifactId, offset: usize, limit: usize) -> anyhow::Result<String> {
         self.store.artifact_page(&id, offset, limit)
     }
+    pub fn request_manifest(&self, id: ArtifactId) -> anyhow::Result<RequestSpec> {
+        crate::kernel::store::load_request_manifest(&self.store.db, &id)
+    }
     pub fn attachment(&self, id: ArtifactId) -> anyhow::Result<AttachmentData> {
         crate::kernel::attachments::load_attachment(&self.store.db, &id)
     }
@@ -119,6 +122,9 @@ impl SessionCatalog {
         limit: usize,
     ) -> anyhow::Result<TextPage> {
         self.store.tool_output(&operation, offset, limit)
+    }
+    pub fn job_output(&self, job: JobId, offset: usize, limit: usize) -> anyhow::Result<TextPage> {
+        crate::kernel::jobs::page(&self.store.db, &job, offset, limit)
     }
     pub fn usage(&self, session: Option<SessionId>) -> anyhow::Result<UsageSnapshot> {
         usage(&self.store.db, session.as_ref())

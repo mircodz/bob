@@ -1,5 +1,6 @@
 use crate::kernel::history::Source;
-use crate::kernel::model::ThreadId;
+use crate::kernel::model::{ArtifactId, ThreadId};
+use crate::kernel::store::{artifact_blob, decode_chunk};
 use crate::types::{Message, Role};
 use anyhow::{ensure, Context};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -182,29 +183,60 @@ fn visible_message(
     role: Role,
     remaining: &mut usize,
 ) -> anyhow::Result<String> {
-    let mut stmt = db.prepare(
-        "SELECT ordinal,length(data) FROM chunks WHERE artifact=?1 ORDER BY ordinal LIMIT 129",
-    )?;
-    let mut rows = stmt.query([id])?;
     let mut bytes = Vec::with_capacity(size);
-    let mut count = 0;
-    while let Some(row) = rows.next()? {
-        let ordinal: usize = row.get(0)?;
-        let length: usize = row.get(1)?;
-        ensure!(
-            count < 128
-                && ordinal == count
-                && length <= 64 * 1024
-                && length <= size.saturating_sub(bytes.len()),
-            "invalid retained message chunks"
-        );
-        let chunk: Vec<u8> = db.query_row(
-            "SELECT substr(data,1,?3) FROM chunks WHERE artifact=?1 AND ordinal=?2 AND length(data)=?3",
-            params![id, ordinal, length], |r| r.get(0),
+    if let Some(hash) = artifact_blob(db, &ArtifactId(id.to_owned()))? {
+        let mut stmt = db.prepare(
+            "SELECT ordinal,codec,length(data) FROM blob_chunks WHERE hash=?1 ORDER BY ordinal LIMIT 129",
         )?;
-        *remaining -= chunk.len();
-        bytes.extend_from_slice(&chunk);
-        count += 1;
+        let mut rows = stmt.query([&hash])?;
+        let mut count = 0;
+        while let Some(row) = rows.next()? {
+            let ordinal: usize = row.get(0)?;
+            let codec: i64 = row.get(1)?;
+            let length: usize = row.get(2)?;
+            ensure!(
+                count < 128 && ordinal == count && length <= 64 * 1024,
+                "invalid retained message chunks"
+            );
+            let raw: Vec<u8> = db.query_row(
+                "SELECT substr(data,1,?3) FROM blob_chunks WHERE hash=?1 AND ordinal=?2 AND length(data)=?3",
+                params![&hash, ordinal, length],
+                |r| r.get(0),
+            )?;
+            let decoded = decode_chunk(codec, &raw, 64 * 1024)?;
+            ensure!(
+                decoded.len() <= size.saturating_sub(bytes.len()) && decoded.len() <= *remaining,
+                "invalid retained message chunks"
+            );
+            *remaining -= decoded.len();
+            bytes.extend_from_slice(&decoded);
+            count += 1;
+        }
+    } else {
+        let mut stmt = db.prepare(
+            "SELECT ordinal,length(data) FROM chunks WHERE artifact=?1 ORDER BY ordinal LIMIT 129",
+        )?;
+        let mut rows = stmt.query([id])?;
+        let mut count = 0;
+        while let Some(row) = rows.next()? {
+            let ordinal: usize = row.get(0)?;
+            let length: usize = row.get(1)?;
+            ensure!(
+                count < 128
+                    && ordinal == count
+                    && length <= 64 * 1024
+                    && length <= size.saturating_sub(bytes.len()),
+                "invalid retained message chunks"
+            );
+            let chunk: Vec<u8> = db.query_row(
+                "SELECT substr(data,1,?3) FROM chunks WHERE artifact=?1 AND ordinal=?2 AND length(data)=?3",
+                params![id, ordinal, length],
+                |r| r.get(0),
+            )?;
+            *remaining -= chunk.len();
+            bytes.extend_from_slice(&chunk);
+            count += 1;
+        }
     }
     ensure!(bytes.len() == size, "incomplete retained message");
     let message: Message = serde_json::from_slice(&bytes)?;

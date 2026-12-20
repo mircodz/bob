@@ -268,7 +268,9 @@ async fn manifest(
     let id = operation.specification["manifest"]
         .as_str()
         .context("request manifest missing")?;
-    serde_json::from_str(&handle.artifact(ArtifactId(id.into()), 0, PAGE).await?)
+    handle
+        .request_manifest(ArtifactId(id.into()))
+        .await
         .context("decode complete request manifest")
 }
 

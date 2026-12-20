@@ -515,6 +515,13 @@ fn missing_corrupt_oversized_and_preview_sources_are_reported() {
     store
         .db
         .execute(
+            "UPDATE blob_chunks SET codec=0, data=?1 WHERE hash=(SELECT blob FROM artifacts WHERE id=?2)",
+            params![b"not json".as_slice(), corrupt_id],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
             "UPDATE chunks SET data=?1 WHERE artifact=?2",
             params![b"not json".as_slice(), corrupt_id],
         )
@@ -898,6 +905,13 @@ fn corrupt_chunk_size_is_rejected_before_fetching_blob() {
     store
         .db
         .execute("UPDATE artifacts SET length=1 WHERE id=?1", [&id])
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE blob_chunks SET codec=0, data=zeroblob(?1) WHERE hash=(SELECT blob FROM artifacts WHERE id=?2)",
+            params![projection::MAX_SOURCE_BYTES * 2, id],
+        )
         .unwrap();
     store
         .db

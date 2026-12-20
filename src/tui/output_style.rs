@@ -19,6 +19,58 @@ pub(super) enum Kind {
     Markdown,
 }
 
+/// Converts a task/explore job JSON payload (`{"agents":[...]}` or `{"message":...}`)
+/// into readable Markdown so job inspection and background task alerts render cleanly.
+pub(super) fn format_task_job_markdown(source: &str) -> Option<String> {
+    let trimmed = source.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let value: Value = serde_json::from_str(trimmed).ok()?;
+    if let Some(agents) = value["agents"].as_array() {
+        let mut sorted: Vec<&Value> = agents.iter().collect();
+        sorted.sort_by_key(|a| {
+            if matches!(a["status"].as_str(), Some("failed" | "unknown")) {
+                0
+            } else {
+                1
+            }
+        });
+        let mut sections = Vec::new();
+        for agent in sorted {
+            let name = agent["name"].as_str().unwrap_or("Agent");
+            let status = agent["status"].as_str().unwrap_or("unknown");
+            let heading = format!("### {name} · {status}");
+            let body = if let Some(out) = agent["output"].as_str().filter(|s| !s.trim().is_empty())
+            {
+                out.trim().to_owned()
+            } else if !agent["output"].is_null() {
+                format!(
+                    "```json\n{}\n```",
+                    serde_json::to_string_pretty(&agent["output"]).unwrap_or_default()
+                )
+            } else if let Some(note) = agent["note"].as_str().filter(|s| !s.trim().is_empty()) {
+                format!("_{}_", note.trim())
+            } else {
+                String::new()
+            };
+            if body.is_empty() {
+                sections.push(heading);
+            } else {
+                sections.push(format!("{heading}\n\n{body}"));
+            }
+        }
+        return (!sections.is_empty()).then(|| sections.join("\n\n---\n\n"));
+    }
+    if let Some(output) = value["output"].as_str().filter(|s| !s.trim().is_empty()) {
+        return Some(output.trim().to_owned());
+    }
+    if let Some(message) = value["message"].as_str().filter(|s| !s.trim().is_empty()) {
+        return Some(message.trim().to_owned());
+    }
+    None
+}
+
 pub(super) fn kind(tool: &str, input: &Value, page: &str) -> Kind {
     let path = input["path"].as_str().unwrap_or("");
     match tool {

@@ -13,6 +13,7 @@ import {
   Plus,
   RefreshCw,
   Save,
+  Sparkles,
   Trash2,
   X,
 } from "lucide-react";
@@ -21,6 +22,7 @@ import {
   api,
   type ConfigFileDto,
   type McpOAuthConfigDto,
+  type McpPresetDto,
   type McpServerViewDto,
   type McpSnapshotDto,
   type SaveMcpServerInput,
@@ -148,16 +150,16 @@ export const McpModal: React.FC<McpModalProps> = ({
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [mode]);
 
-  const openAddForm = () => {
+  const openAddForm = (preset?: McpPresetDto) => {
     setError(null);
     setNotice(null);
-    setFormName("");
+    setFormName(preset?.name ?? "");
     setFormScope("global");
-    setFormTransport("stdio");
-    setFormCommand("");
-    setFormArgsText("");
+    setFormTransport(preset?.transport ?? "stdio");
+    setFormCommand(preset?.command ?? "");
+    setFormArgsText(preset ? preset.args.join("\n") : "");
     setFormEnvRows([]);
-    setFormUrl("");
+    setFormUrl(preset?.url ?? "");
     setFormBearerToken("");
     setFormClearAuth(false);
     setFormConfigFile("");
@@ -168,6 +170,43 @@ export const McpModal: React.FC<McpModalProps> = ({
     setFormOauthScope("");
     setFormOauthPort("54546");
     setMode({ kind: "form", editing: null });
+  };
+
+  const handleQuickAddPreset = async (preset: McpPresetDto) => {
+    if (!preset.command_available || preset.requires_setup) {
+      openAddForm(preset);
+      return;
+    }
+    setError(null);
+    setNotice(null);
+    setBusy(`preset:${preset.name}`);
+    try {
+      const payload: SaveMcpServerInput = {
+        name: preset.name,
+        previous_name: null,
+        scope: "global",
+        transport: preset.transport,
+        command: preset.transport === "stdio" ? preset.command : "",
+        args: preset.transport === "stdio" ? preset.args : [],
+        env: {},
+        url: preset.transport === "http" ? preset.url : null,
+        oauth: null,
+        config_file: null,
+        bearer_token: null,
+        clear_auth: false,
+      };
+      const updated = await api.saveMcpServer(payload, workspace, sessionId);
+      setSnapshot(updated);
+      setNotice(
+        updated.has_live_session
+          ? `Added "${preset.name}" and hot-reloaded live sessions.`
+          : `Added "${preset.name}" to configuration.`
+      );
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(null);
+    }
   };
 
   const openEditForm = (server: McpServerViewDto) => {
@@ -449,7 +488,7 @@ export const McpModal: React.FC<McpModalProps> = ({
                   className="btn-primary"
                   style={{ height: 27, fontSize: 12 }}
                   disabled={busy !== null}
-                  onClick={openAddForm}
+                  onClick={() => openAddForm()}
                 >
                   <Plus size={13} />
                   Add Server
@@ -638,6 +677,60 @@ export const McpModal: React.FC<McpModalProps> = ({
                 })}
               </div>
             )}
+
+            {(() => {
+              const unconfiguredPresets = (snapshot?.presets ?? []).filter(
+                (p) => !p.already_configured
+              );
+              if (unconfiguredPresets.length === 0) return null;
+              return (
+                <div className="lsp-presets-section">
+                  <div className="lsp-presets-heading">
+                    <Sparkles size={12} color="var(--accent)" />
+                    <span>Quick-Add Presets</span>
+                  </div>
+                  <div className="lsp-presets-grid">
+                    {unconfiguredPresets.map((preset) => {
+                      const isAdding = busy === `preset:${preset.name}`;
+                      const oneClick = preset.command_available && !preset.requires_setup;
+                      return (
+                        <div key={preset.name} className="lsp-preset-card">
+                          <div className="lsp-preset-info">
+                            <div className="lsp-preset-title-row">
+                              <span className="lsp-preset-label">{preset.label}</span>
+                              <span className="mcp-pill mono">{preset.transport}</span>
+                              {!preset.command_available && (
+                                <span className="mcp-pill">needs {preset.command}</span>
+                              )}
+                            </div>
+                            <div className="lsp-preset-meta">{preset.description}</div>
+                          </div>
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            style={{ height: 25, fontSize: 11.5, padding: "0 9px", flexShrink: 0 }}
+                            disabled={busy !== null}
+                            onClick={() => void handleQuickAddPreset(preset)}
+                            title={
+                              oneClick
+                                ? `Add ${preset.label} and hot-reload live sessions`
+                                : `Configure ${preset.label} before saving`
+                            }
+                          >
+                            {isAdding ? (
+                              <Loader2 size={11} className="spin" />
+                            ) : (
+                              <Plus size={11} />
+                            )}
+                            {oneClick ? "Add" : "Configure"}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })()}
 
             {snapshot && (
               <div className="mcp-footer-configs">

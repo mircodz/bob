@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   FileDiff,
   FolderTree,
+  Layers,
   Plus,
   Terminal,
   Users,
@@ -9,14 +10,20 @@ import {
 } from "lucide-react";
 import { AgentsSidebar } from "./AgentsSidebar";
 import { GitChangesDrawer, type WorkspaceDrawerTab } from "./GitChangesDrawer";
+import { JobsPane } from "./JobsPane";
 import {
   TerminalPane,
   type TerminalPaneHandle,
   type TerminalSnapshot,
 } from "./TerminalPane";
-import type { GitStatusDto, ThreadDetails, ThreadSummary } from "../types/bob";
+import type {
+  GitStatusDto,
+  JobSummary,
+  ThreadDetails,
+  ThreadSummary,
+} from "../types/bob";
 
-export type WorkbenchKind = "agents" | "files" | "diffs" | "terminal";
+export type WorkbenchKind = "agents" | "files" | "diffs" | "terminal" | "jobs";
 
 export interface WorkbenchTab {
   id: string;
@@ -80,6 +87,11 @@ interface RightWorkbenchProps {
   // Terminal integration props
   onRegisterTerminalHandle?: (tabId: string, handle: TerminalPaneHandle | null) => void;
   onAttachTerminal?: (snapshot: TerminalSnapshot) => void;
+  // Jobs props
+  sessionId: string;
+  jobs: JobSummary[];
+  onRefreshJobs: () => void;
+  onError: (message: string) => void;
 }
 
 function tabIcon(kind: WorkbenchKind) {
@@ -92,6 +104,8 @@ function tabIcon(kind: WorkbenchKind) {
       return <FileDiff size={12} />;
     case "terminal":
       return <Terminal size={12} />;
+    case "jobs":
+      return <Layers size={12} />;
   }
 }
 
@@ -120,6 +134,10 @@ export const RightWorkbench: React.FC<RightWorkbenchProps> = ({
   onInsertMention,
   onRegisterTerminalHandle,
   onAttachTerminal,
+  sessionId,
+  jobs,
+  onRefreshJobs,
+  onError,
 }) => {
   const showLauncher = tabs.length === 0 || activeTabId === LAUNCHER_ID;
   const activeTab = useMemo(
@@ -209,6 +227,13 @@ export const RightWorkbench: React.FC<RightWorkbenchProps> = ({
   );
 
   const dirtyCount = gitStatus?.dirty ?? 0;
+  const runningJobsCount = useMemo(
+    () =>
+      jobs.filter(
+        (j) => j.state === "running" || j.state === "queued" || j.state === "stopping"
+      ).length,
+    [jobs]
+  );
 
   const handleOpenSibling = useCallback(
     (target: WorkspaceDrawerTab, path: string) => {
@@ -220,6 +245,7 @@ export const RightWorkbench: React.FC<RightWorkbenchProps> = ({
   const terminalTabs = useMemo(() => tabs.filter((t) => t.kind === "terminal"), [tabs]);
   const diffsTab = useMemo(() => tabs.find((t) => t.kind === "diffs") ?? null, [tabs]);
   const filesTab = useMemo(() => tabs.find((t) => t.kind === "files") ?? null, [tabs]);
+  const jobsTab = useMemo(() => tabs.find((t) => t.kind === "jobs") ?? null, [tabs]);
 
   return (
     <aside
@@ -284,6 +310,12 @@ export const RightWorkbench: React.FC<RightWorkbenchProps> = ({
                   )}
                   {tab.kind === "diffs" && dirtyCount > 0 && (
                     <span className="workbench-tab-count mono">{dirtyCount}</span>
+                  )}
+                  {tab.kind === "jobs" && runningJobsCount > 0 && (
+                    <span className="workbench-tab-dot active" />
+                  )}
+                  {tab.kind === "jobs" && runningJobsCount === 0 && jobs.length > 0 && (
+                    <span className="workbench-tab-count mono">{jobs.length}</span>
                   )}
                   <button
                     type="button"
@@ -396,6 +428,31 @@ export const RightWorkbench: React.FC<RightWorkbenchProps> = ({
                   <span className="workbench-launcher-desc">Interactive shell in workspace</span>
                 </span>
               </button>
+
+              <button
+                type="button"
+                className="workbench-launcher-card"
+                onClick={() => onOpenKind("jobs")}
+              >
+                <span className="workbench-launcher-icon">
+                  <Layers size={15} />
+                </span>
+                <span className="workbench-launcher-copy">
+                  <span className="workbench-launcher-name">
+                    Jobs
+                    {runningJobsCount > 0 ? (
+                      <span className="badge badge-live mono">
+                        {runningJobsCount} running
+                      </span>
+                    ) : jobs.length > 0 ? (
+                      <span className="badge badge-neutral mono">{jobs.length}</span>
+                    ) : null}
+                  </span>
+                  <span className="workbench-launcher-desc">
+                    Background commands &amp; live stdout
+                  </span>
+                </span>
+              </button>
             </div>
           </div>
         )}
@@ -453,6 +510,26 @@ export const RightWorkbench: React.FC<RightWorkbenchProps> = ({
               onOpenSiblingTab={handleOpenSibling}
               onRefreshStatus={onRefreshGitStatus}
               onInsertMention={onInsertMention}
+            />
+          </div>
+        )}
+
+        {jobsTab && (
+          <div
+            className="wb-terminal-slot"
+            style={{
+              display: !showLauncher && activeTab?.id === jobsTab.id ? "flex" : "none",
+            }}
+          >
+            <JobsPane
+              sessionId={sessionId}
+              hostId={hostId}
+              jobs={jobs}
+              mode={mode}
+              initialJobId={jobsTab.initialPath}
+              initialJobToken={jobsTab.initialPathToken}
+              onRefresh={onRefreshJobs}
+              onError={onError}
             />
           </div>
         )}

@@ -14,6 +14,7 @@ use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use std::collections::{HashSet, VecDeque};
 use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Debug)]
 struct DraftAttachment {
@@ -389,6 +390,50 @@ impl Draft {
         }
         self.text.len()
     }
+    fn line_start(&self) -> usize {
+        self.text[..self.cursor]
+            .rfind('\n')
+            .map_or(0, |idx| idx + 1)
+    }
+    fn line_end(&self) -> usize {
+        self.text[self.cursor..]
+            .find('\n')
+            .map_or(self.text.len(), |offset| self.cursor + offset)
+    }
+    fn move_vertical(&mut self, up: bool) -> bool {
+        let cur_start = self.line_start();
+        let target_col = self.text[cur_start..self.cursor].width();
+        let (target_start, target_end) = if up {
+            if cur_start == 0 {
+                return false;
+            }
+            let prev_end = cur_start - 1;
+            let prev_start = self.text[..prev_end].rfind('\n').map_or(0, |idx| idx + 1);
+            (prev_start, prev_end)
+        } else {
+            let cur_end = self.line_end();
+            if cur_end >= self.text.len() {
+                return false;
+            }
+            let next_start = cur_end + 1;
+            let next_end = self.text[next_start..]
+                .find('\n')
+                .map_or(self.text.len(), |offset| next_start + offset);
+            (next_start, next_end)
+        };
+        let mut width = 0usize;
+        let mut cursor = target_start;
+        for (offset, grapheme) in self.text[target_start..target_end].grapheme_indices(true) {
+            let gw = grapheme.width();
+            if width + gw > target_col {
+                break;
+            }
+            width += gw;
+            cursor = target_start + offset + grapheme.len();
+        }
+        self.cursor = cursor;
+        true
+    }
     pub fn key(&mut self, key: KeyEvent) {
         let old = self.text.clone();
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -431,17 +476,32 @@ impl Draft {
                     .next()
                     .map_or(0, str::len)
             }
+            KeyCode::Home if control => self.cursor = 0,
+            KeyCode::End if control => self.cursor = self.text.len(),
             KeyCode::Home | KeyCode::Char('a') if code == KeyCode::Home || control => {
-                self.cursor = 0
+                self.cursor = self.line_start()
             }
             KeyCode::End | KeyCode::Char('e') if code == KeyCode::End || control => {
-                self.cursor = self.text.len()
+                self.cursor = self.line_end()
             }
             KeyCode::Char('u') if control => {
-                self.text.clear();
-                self.cursor = 0;
+                let start = self.line_start();
+                if start == self.cursor && start > 0 {
+                    self.text.replace_range(start - 1..start, "");
+                    self.cursor = start - 1;
+                } else {
+                    self.text.replace_range(start..self.cursor, "");
+                    self.cursor = start;
+                }
             }
-            KeyCode::Char('k') if control => self.text.truncate(self.cursor),
+            KeyCode::Char('k') if control => {
+                let end = self.line_end();
+                if end == self.cursor && end < self.text.len() {
+                    self.text.replace_range(self.cursor..self.cursor + 1, "");
+                } else {
+                    self.text.replace_range(self.cursor..end, "");
+                }
+            }
             KeyCode::Backspace | KeyCode::Char('\u{8}' | '\u{7f}' | 'h')
                 if self.cursor > 0
                     && (code == KeyCode::Backspace
@@ -467,8 +527,16 @@ impl Draft {
                         .len();
                 self.text.replace_range(self.cursor..end, "");
             }
-            KeyCode::Up => self.history(true),
-            KeyCode::Down => self.history(false),
+            KeyCode::Up => {
+                if !self.move_vertical(true) {
+                    self.history(true);
+                }
+            }
+            KeyCode::Down => {
+                if !self.move_vertical(false) {
+                    self.history(false);
+                }
+            }
             KeyCode::Char(c)
                 if !c.is_control()
                     && !key
@@ -819,7 +887,7 @@ impl Pane {
         self.notify(self.entry_sequence, text);
     }
     pub fn notify(&mut self, sequence: i64, text: impl Into<String>) {
-        let text = clipped(&text.into(), 2000);
+        let text = clip_notice(&text.into(), NOTICE_MAX_CHARS);
         if text.is_empty() {
             return;
         }
@@ -941,6 +1009,7 @@ pub(super) enum HitAction {
     Thinking(i64),
     LiveThinking(OperationId),
     Thread(ThreadId),
+    Job(bob::kernel::JobId),
     Permission,
     Live,
     Composer,
@@ -985,6 +1054,7 @@ pub(super) struct App {
     pub services: Option<std::sync::Arc<bob::services::Services>>,
     pub(super) last_lsp_stamp: Option<u64>,
     pub provider: Option<bob::provider::ProviderService>,
+    pub remote_models: Vec<bob::kernel::ModelInfo>,
     pub defaults: commands::DefaultsWriter,
     pub picker: Option<commands::Picker>,
     pub theme_name: String,
@@ -1167,6 +1237,7 @@ impl App {
             services: None,
             last_lsp_stamp: None,
             provider: None,
+            remote_models: Vec::new(),
             defaults: commands::DefaultsWriter::default(),
             picker: None,
             theme_name: "dark".into(),
@@ -1307,7 +1378,13 @@ impl App {
         let mut completion = std::mem::take(&mut self.completion);
         let draft = self.pane().map_or(&self.loading_draft, |pane| &pane.draft);
         let jobs = self.pane().map_or(&[][..], |pane| pane.jobs.as_slice());
-        completion.refresh_with_jobs(draft, &self.custom_commands, &self.files, jobs);
+        let models: Vec<String> = self
+            .provider
+            .as_ref()
+            .map(|p| p.models().into_iter().map(|m| m.id).collect())
+            .filter(|list: &Vec<String>| !list.is_empty())
+            .unwrap_or_else(|| self.remote_models.iter().map(|m| m.id.clone()).collect());
+        completion.refresh_with_context(draft, &self.custom_commands, &self.files, jobs, &models);
         self.completion = completion;
     }
     fn complete(&mut self) -> Option<completion::Kind> {
@@ -1547,7 +1624,10 @@ impl App {
         self.threads
             .iter()
             .filter(|t| {
-                session == Some(&t.session) && t.parent_thread.is_some() && t.needs_approval
+                session == Some(&t.session)
+                    && t.parent_thread.is_some()
+                    && (t.needs_approval
+                        || matches!(t.state, ThreadState::Held | ThreadState::Interrupted))
             })
             .count()
     }
@@ -3095,6 +3175,15 @@ impl App {
                         }
                         KeyCode::Char('n') => next = inspector.navigation(true),
                         KeyCode::Char('p') => next = inspector.navigation(false),
+                        KeyCode::Char('r')
+                            if matches!(inspector.target, InspectionTarget::Job(_)) =>
+                        {
+                            next = Some((
+                                inspector.target.clone(),
+                                inspector.offset,
+                                inspector.previous.clone(),
+                            ));
+                        }
                         _ => {}
                     }
                 }
@@ -3157,6 +3246,75 @@ impl App {
                         if let Some(target) = target {
                             self.open_inspector(target, 0, VecDeque::new(), jobs);
                         }
+                    }
+                }
+                KeyCode::F(4) => {
+                    let target = self.pane().and_then(|pane| {
+                        let view = pane.view.as_ref()?;
+                        let sequence = pane
+                            .viewport
+                            .anchor
+                            .as_ref()
+                            .and_then(|anchor| anchor.identity.sequence());
+                        view.entries
+                            .iter()
+                            .rev()
+                            .filter(|entry| sequence.is_none_or(|seq| entry.sequence <= seq))
+                            .find_map(|entry| {
+                                if let Some(tool) = &entry.tool {
+                                    Some(HitAction::Tool(tool.id.clone()))
+                                } else if entry
+                                    .thinking
+                                    .as_deref()
+                                    .is_some_and(|t| !t.trim().is_empty())
+                                {
+                                    Some(HitAction::Thinking(entry.sequence))
+                                } else {
+                                    None
+                                }
+                            })
+                    });
+                    match target {
+                        Some(HitAction::Tool(id)) => self.toggle_tool(id, jobs),
+                        Some(HitAction::Thinking(seq)) => {
+                            if let Some(pane) = self.pane_mut() {
+                                if !pane.expanded_thinking.remove(&seq) {
+                                    pane.expanded_thinking.insert(seq);
+                                }
+                                pane.rendered = None;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                KeyCode::Char('s' | 'S') if key.modifiers.contains(KeyModifiers::ALT) => {
+                    let queued = self
+                        .pane()
+                        .and_then(|pane| pane.visible_queue().first().cloned());
+                    if let (Some(handle), Some(thread), Some(input)) =
+                        (self.handle.clone(), self.selected.clone(), queued)
+                    {
+                        let epoch = self.runtime_epoch;
+                        let submission_id = input.id.clone();
+                        spawn_reply(jobs, epoch, async move {
+                            let result = handle
+                                .command(Command::SteerSubmission {
+                                    id: CommandId::new(),
+                                    submission: submission_id,
+                                })
+                                .await
+                                .map(Outcome::Receipt)
+                                .map_err(|e| format!("{e:#}"));
+                            Reply::Command {
+                                thread,
+                                submitted: String::new(),
+                                revision: 0,
+                                focus_epoch: 0,
+                                epoch,
+                                inspection_epoch: 0,
+                                result,
+                            }
+                        });
                     }
                 }
                 KeyCode::PageUp => self.page(true),
@@ -3233,6 +3391,9 @@ impl App {
                     if self.focus == Focus::Sidebar {
                         self.focus = Focus::Composer;
                     }
+                }
+                Some(HitAction::Job(id)) => {
+                    self.open_inspector(InspectionTarget::Job(id), 0, VecDeque::new(), jobs);
                 }
                 Some(HitAction::Question) => {
                     self.invalidate_control_focus();
@@ -3765,6 +3926,7 @@ impl App {
                 let thread = session.thread.clone();
                 let sequence = ready.view.sequence;
                 self.remote_host = Some(ready.handle.machine_name().to_owned());
+                self.remote_models = ready.models;
                 self.configure(
                     PathBuf::from(&session.workspace),
                     session.profile.model.clone(),
@@ -4378,6 +4540,7 @@ pub(super) struct RemoteLaunchReady {
     pub handle: super::handle::RemoteHandle,
     pub session: bob::kernel::SessionSnapshot,
     pub view: View,
+    pub models: Vec<bob::kernel::ModelInfo>,
     pub warning: Option<String>,
 }
 

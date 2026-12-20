@@ -90,12 +90,9 @@ fn seeded(actor: &mut Actor, thread: &ThreadId, complete: bool) -> (RunId, Compa
 fn pending_request(actor: &Actor, thread: &ThreadId) -> (OperationId, RequestSpec) {
     let (id,raw): (String,String) = actor.store.db.query_row("SELECT id,input FROM operations WHERE thread=?1 AND name='compact' ORDER BY rowid DESC LIMIT 1",[thread],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
     let value: Value = decode(raw).unwrap();
-    let spec = decode(
-        full_artifact(
-            &actor.store.db,
-            &ArtifactId(value["manifest"].as_str().unwrap().into()),
-        )
-        .unwrap(),
+    let spec = load_request_manifest(
+        &actor.store.db,
+        &ArtifactId(value["manifest"].as_str().unwrap().into()),
     )
     .unwrap();
     (OperationId(id), spec)

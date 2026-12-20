@@ -156,7 +156,7 @@ pub(crate) fn answer(
     }
     finish_tool_entry(tx, operation, text, false)?;
     tx.execute(
-        "UPDATE operations SET state='done' WHERE id=?1",
+        "UPDATE operations SET state='done',prepared=NULL WHERE id=?1",
         [operation],
     )?;
     Ok((

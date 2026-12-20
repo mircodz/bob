@@ -308,10 +308,12 @@ impl Actor {
         let mut cursor = 0;
         let mut bytes = 0;
         let mut over = false;
+        let mut message_ids = Vec::new();
         loop {
             let row:Option<(i64,String)>=self.store.db.query_row("SELECT ordinal,model FROM working WHERE thread=?1 AND ordinal>?2 ORDER BY ordinal LIMIT 1",params![thread,cursor],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
             let Some((ordinal, id)) = row else { break };
-            let message = load_message(&self.store.db, &ArtifactId(id))?;
+            let artifact_id = ArtifactId(id);
+            let message = load_message(&self.store.db, &artifact_id)?;
             tokens += estimate_message(&message);
             bytes += encode(&message)?.len();
             if tokens > input_limit * 4 / 5 || bytes > MAX_ARTIFACT / 2 {
@@ -319,6 +321,7 @@ impl Actor {
                 break;
             }
             spec.messages.push(message);
+            message_ids.push(artifact_id);
             cursor = ordinal;
         }
         over |= crate::kernel::context::measured_input(&self.store.db, thread, tokens)?
@@ -369,7 +372,7 @@ impl Actor {
             tx.commit()?;
             return Ok(());
         }
-        self.start_model(run, thread, spec, "model", None, done)
+        self.start_model(run, thread, spec, Some(&message_ids), "model", None, done)
     }
 
     fn prepare_context(
@@ -400,11 +403,13 @@ impl Actor {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_model(
         &mut self,
         run: &RunId,
         thread: &ThreadId,
         spec: RequestSpec,
+        message_ids: Option<&[ArtifactId]>,
         name: &str,
         next: Option<&CompactionState>,
         done: &mpsc::Sender<Finished>,
@@ -418,16 +423,22 @@ impl Actor {
             .store
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let manifest = artifact(&tx, &serialized)?;
+        let manifest = store_compact_request_manifest(&tx, &spec, message_ids)?;
         let checkpoint: Option<String> = tx.query_row(
             "SELECT checkpoint FROM contexts WHERE thread=?1",
             [thread],
             |r| r.get(0),
         )?;
-        let input = encode(
-            &json!({"manifest":manifest,"model":spec.model.id,"next":next,"checkpoint":checkpoint,"estimated_input_tokens":estimate_input_tokens(&spec)?}),
-        )?;
-        tx.execute("INSERT INTO operations(id,run,thread,name,kind,input,state,prepared) VALUES(?1,?2,?3,?4,'model',?5,'started',?5)",params![op,run,thread,name,input])?;
+        let input = encode(&json!({
+            "manifest": manifest,
+            "model": spec.model.id,
+            "context_window": spec.model.context_window,
+            "max_tokens": spec.max_tokens,
+            "next": next,
+            "checkpoint": checkpoint,
+            "estimated_input_tokens": estimate_input_tokens(&spec)?,
+        }))?;
+        tx.execute("INSERT INTO operations(id,run,thread,name,kind,input,state,prepared) VALUES(?1,?2,?3,?4,'model',?5,'started',NULL)",params![op,run,thread,name,input])?;
         if name == "model" {
             tx.execute("UPDATE runs SET requests=requests+1 WHERE id=?1", [run])?;
         }
@@ -724,7 +735,7 @@ impl Actor {
             "summary request exceeds planned input budget"
         );
         state.save(&self.store.db, thread)?;
-        self.start_model(run, thread, spec, "compact", Some(&next), done)
+        self.start_model(run, thread, spec, None, "compact", Some(&next), done)
     }
 
     /// Upgrades states persisted before the summarized prefix was pinned.
@@ -926,11 +937,18 @@ pub(super) fn retry_model_with_hint(
         if state.attempts as u64 != attempt || state.phase == Phase::Blocked {
             return Ok(false);
         }
-        let manifest = metadata["manifest"]
-            .as_str()
-            .context("missing compaction manifest")?;
-        let request: RequestSpec = decode(full_artifact(tx, &ArtifactId(manifest.into()))?)?;
-        let retry = state.retry(failure, truncated, max_output, request.model.context_window);
+        let context_window = match metadata["context_window"].as_u64() {
+            Some(window) => window as usize,
+            None => {
+                let manifest = metadata["manifest"]
+                    .as_str()
+                    .context("missing compaction manifest")?;
+                load_request_manifest(tx, &ArtifactId(manifest.into()))?
+                    .model
+                    .context_window
+            }
+        };
+        let retry = state.retry(failure, truncated, max_output, context_window);
         state.save(tx, &ThreadId(thread.clone()))?;
         if retry {
             let retry_at = if failure == ModelFailureKind::Transient && !truncated {
@@ -966,16 +984,24 @@ pub(super) fn retry_model_with_hint(
     let mut retry_at = 0;
     if truncated {
         let input: Value = decode(input)?;
-        let Some(manifest) = input["manifest"].as_str() else {
-            return Ok(false);
+        let (req_max_tokens, context_window) = match (
+            input["max_tokens"].as_u64(),
+            input["context_window"].as_u64(),
+        ) {
+            (Some(mt), Some(cw)) => (mt as u32, cw as usize),
+            _ => {
+                let Some(manifest) = input["manifest"].as_str() else {
+                    return Ok(false);
+                };
+                let request = load_request_manifest(tx, &ArtifactId(manifest.into()))?;
+                (request.max_tokens, request.model.context_window)
+            }
         };
-        let request: RequestSpec = decode(full_artifact(tx, &ArtifactId(manifest.into()))?)?;
-        let output = request
-            .max_tokens
+        let output = req_max_tokens
             .saturating_mul(2)
             .min(max_output)
-            .min((request.model.context_window / 2).min(u32::MAX as usize) as u32);
-        if output <= request.max_tokens {
+            .min((context_window / 2).min(u32::MAX as usize) as u32);
+        if output <= req_max_tokens {
             return Ok(false);
         }
         tx.execute(
@@ -984,9 +1010,21 @@ pub(super) fn retry_model_with_hint(
         )?;
     } else if failure == ModelFailureKind::ContextOverflow {
         let metadata: Value = decode(input)?;
-        if let Some(manifest) = metadata["manifest"].as_str() {
-            let request: RequestSpec = decode(full_artifact(tx, &ArtifactId(manifest.into()))?)?;
-            tx.execute("UPDATE operations SET input=json_set(input,'$.overflow_input_limit',?1) WHERE id=?2",params![estimate_input_tokens(&request)? * 3 / 4,operation])?;
+        let estimated = match metadata["estimated_input_tokens"].as_u64() {
+            Some(tokens) => Some(tokens as usize),
+            None => match metadata["manifest"].as_str() {
+                Some(manifest) => {
+                    let request = load_request_manifest(tx, &ArtifactId(manifest.into()))?;
+                    Some(estimate_input_tokens(&request)?)
+                }
+                None => None,
+            },
+        };
+        if let Some(tokens) = estimated {
+            tx.execute(
+                "UPDATE operations SET input=json_set(input,'$.overflow_input_limit',?1) WHERE id=?2",
+                params![tokens * 3 / 4, operation],
+            )?;
         }
         tx.execute(
             "UPDATE contexts SET compact_pending=1 WHERE thread=?1",
@@ -1084,7 +1122,7 @@ pub(super) fn finish_compact(
         &encode(&ModelRecord::Message(completion.message.clone()))?,
     )?;
     tx.execute(
-        "UPDATE operations SET state=?1,result=?2 WHERE id=?3",
+        "UPDATE operations SET state=?1,result=?2,prepared=NULL WHERE id=?3",
         params![
             if valid { "done" } else { "interrupted" },
             result,

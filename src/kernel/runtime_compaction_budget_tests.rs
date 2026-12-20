@@ -34,7 +34,7 @@ async fn normalized_measurement_triggers_compaction_and_raw_usage_is_unchanged()
     assert!(estimate_input_tokens(&spec).unwrap() < 10_000);
     let (done, mut completed) = mpsc::channel(16);
     actor
-        .start_model(&run, &receipt.thread, spec, "model", None, &done)
+        .start_model(&run, &receipt.thread, spec, None, "model", None, &done)
         .unwrap();
     let (_, response) = dispatch(&mut dispatched).await;
     let mut completion = answer("visible ordinary response");

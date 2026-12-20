@@ -131,6 +131,25 @@ pub struct RequestSpec {
     pub max_tokens: u32,
 }
 
+pub(crate) const COMPACT_MANIFEST_FORMAT: u8 = 2;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct CompactRequestManifest {
+    pub format: u8,
+    pub model: ModelInfo,
+    pub workspace: String,
+    pub system_artifact: ArtifactId,
+    pub system_bytes: usize,
+    pub tools_artifact: ArtifactId,
+    pub tools_count: usize,
+    pub tool_names: Vec<String>,
+    pub message_artifacts: Vec<ArtifactId>,
+    pub messages_count: usize,
+    #[serde(with = "reasoning")]
+    pub reasoning: ReasoningEffort,
+    pub max_tokens: u32,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PreparedAuthorizationRequirement {

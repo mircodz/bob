@@ -3,17 +3,24 @@ import {
   Activity,
   BarChart3,
   Brain,
+  FolderTree,
   GitBranch,
+  Layers,
   MessageSquare,
   Plus,
   Settings,
   Terminal,
+  Users,
 } from "lucide-react";
+import type { WorkbenchKind } from "./RightWorkbench";
 
 interface ActivityBarProps {
   nav: "sessions" | "stats" | "memories" | "diagnostics";
   sidebarOpen: boolean;
+  activeWorkbenchKind: WorkbenchKind | null;
   hasWaitingTabs: boolean;
+  activeAgentsCount: number;
+  waitingAgentsCount: number;
   gitDirtyCount: number;
   hasWorkspace: boolean;
   runningJobsCount: number;
@@ -23,8 +30,7 @@ interface ActivityBarProps {
   settingsOpen: boolean;
   onClickSessions: () => void;
   onNewSession: () => void;
-  onOpenGit: () => void;
-  onOpenJobs: () => void;
+  onToggleWorkbench: (kind: WorkbenchKind) => void;
   onClickDiagnostics: () => void;
   onClickStats: () => void;
   onClickMemories: () => void;
@@ -34,7 +40,10 @@ interface ActivityBarProps {
 export const ActivityBar: React.FC<ActivityBarProps> = ({
   nav,
   sidebarOpen,
+  activeWorkbenchKind,
   hasWaitingTabs,
+  activeAgentsCount,
+  waitingAgentsCount,
   gitDirtyCount,
   hasWorkspace,
   runningJobsCount,
@@ -44,8 +53,7 @@ export const ActivityBar: React.FC<ActivityBarProps> = ({
   settingsOpen,
   onClickSessions,
   onNewSession,
-  onOpenGit,
-  onOpenJobs,
+  onToggleWorkbench,
   onClickDiagnostics,
   onClickStats,
   onClickMemories,
@@ -84,15 +92,48 @@ export const ActivityBar: React.FC<ActivityBarProps> = ({
 
         <button
           type="button"
-          className="activity-btn"
+          className={`activity-btn ${activeWorkbenchKind === "agents" ? "active" : ""}`}
+          disabled={!hasSession}
+          onClick={() => onToggleWorkbench("agents")}
+          title={
+            waitingAgentsCount > 0
+              ? `Agents (${waitingAgentsCount} waiting) · Ctrl+T`
+              : activeAgentsCount > 0
+                ? `Agents (${activeAgentsCount} active) · Ctrl+T`
+                : "Agents · Ctrl+T"
+          }
+          aria-label="Agents"
+        >
+          <Users size={18} strokeWidth={1.75} />
+          {waitingAgentsCount > 0 ? (
+            <span className="activity-dot warn" />
+          ) : activeAgentsCount > 0 ? (
+            <span className="activity-dot live" />
+          ) : null}
+        </button>
+
+        <button
+          type="button"
+          className={`activity-btn ${activeWorkbenchKind === "files" ? "active" : ""}`}
           disabled={!hasWorkspace}
-          onClick={onOpenGit}
+          onClick={() => onToggleWorkbench("files")}
+          title="Workspace Files"
+          aria-label="Workspace Files"
+        >
+          <FolderTree size={18} strokeWidth={1.75} />
+        </button>
+
+        <button
+          type="button"
+          className={`activity-btn ${activeWorkbenchKind === "diffs" ? "active" : ""}`}
+          disabled={!hasWorkspace}
+          onClick={() => onToggleWorkbench("diffs")}
           title={
             gitDirtyCount > 0
-              ? `Workspace Files & Changes (${gitDirtyCount} changed) · /diff`
-              : "Workspace Files & Changes · /diff"
+              ? `Git Changes (${gitDirtyCount} changed) · /diff`
+              : "Git Changes · /diff"
           }
-          aria-label="Workspace Files & Changes"
+          aria-label="Git Changes"
         >
           <GitBranch size={18} strokeWidth={1.75} />
           {gitDirtyCount > 0 && (
@@ -104,9 +145,20 @@ export const ActivityBar: React.FC<ActivityBarProps> = ({
 
         <button
           type="button"
-          className="activity-btn"
+          className={`activity-btn ${activeWorkbenchKind === "terminal" ? "active" : ""}`}
+          disabled={!hasWorkspace}
+          onClick={() => onToggleWorkbench("terminal")}
+          title="Terminal"
+          aria-label="Terminal"
+        >
+          <Terminal size={18} strokeWidth={1.75} />
+        </button>
+
+        <button
+          type="button"
+          className={`activity-btn ${activeWorkbenchKind === "jobs" ? "active" : ""}`}
           disabled={!hasSession}
-          onClick={onOpenJobs}
+          onClick={() => onToggleWorkbench("jobs")}
           title={
             runningJobsCount > 0
               ? `Session Jobs (${runningJobsCount} running) · /jobs`
@@ -114,7 +166,7 @@ export const ActivityBar: React.FC<ActivityBarProps> = ({
           }
           aria-label="Session Jobs"
         >
-          <Terminal size={18} strokeWidth={1.75} />
+          <Layers size={18} strokeWidth={1.75} />
           {runningJobsCount > 0 && <span className="activity-dot live" />}
         </button>
 

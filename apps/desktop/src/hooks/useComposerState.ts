@@ -2,7 +2,6 @@ import type React from "react";
 import {
   useCallback,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -12,6 +11,7 @@ import type {
   MentionSpecialItem,
   SlashSuggestion,
 } from "../components/ComposerPopover";
+import type { ComposerInputHandle } from "../components/InlineComposerInput";
 import type { WorkbenchTab } from "../components/RightWorkbench";
 import type { TerminalSnapshot } from "../components/TerminalPane";
 import type {
@@ -61,8 +61,6 @@ interface UseComposerStateParams {
 
 export function useComposerState({
   opened,
-  activeTabId,
-  view,
   selectedThreadId,
   sessions,
   hasMoreAfterRef,
@@ -77,7 +75,7 @@ export function useComposerState({
   const [draft, setDraft] = useState("");
   const [pendingImages, setPendingImages] = useState<PendingImage[]>([]);
   const [pendingTerminals, setPendingTerminals] = useState<PendingTerminal[]>([]);
-  const [pendingFiles, setPendingFiles] = useState<string[]>([]);
+  const [knownMentions, setKnownMentions] = useState<Set<string>>(() => new Set());
   const [dragActive, setDragActive] = useState(false);
   const [cursorPos, setCursorPos] = useState(0);
   const [sending, setSending] = useState(false);
@@ -91,7 +89,7 @@ export function useComposerState({
   const [steeringIds, setSteeringIds] = useState<Record<string, boolean>>({});
   const [recallingIds, setRecallingIds] = useState<Record<string, boolean>>({});
 
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const textareaRef = useRef<ComposerInputHandle>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const policyMenuRef = useRef<HTMLDivElement>(null);
 
@@ -103,17 +101,17 @@ export function useComposerState({
   pendingImagesRef.current = pendingImages;
   const pendingTerminalsRef = useRef(pendingTerminals);
   pendingTerminalsRef.current = pendingTerminals;
-  const pendingFilesRef = useRef(pendingFiles);
-  pendingFilesRef.current = pendingFiles;
   const onErrorRef = useRef(onError);
   onErrorRef.current = onError;
 
-  useLayoutEffect(() => {
-    const el = textareaRef.current;
-    if (!el) return;
-    el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
-  }, [draft, activeTabId, view]);
+  const registerKnownMention = useCallback((filePath: string) => {
+    setKnownMentions((prev) => {
+      if (prev.has(filePath)) return prev;
+      const next = new Set(prev);
+      next.add(filePath);
+      return next;
+    });
+  }, []);
 
   const handleAddClipboardImages = useCallback((incoming: ClipboardImageDto[]) => {
     if (incoming.length === 0) return;
@@ -135,10 +133,9 @@ export function useComposerState({
     if (!inserted) return;
     const ta = textareaRef.current;
     const cur = draftRef.current;
-    const start = ta ? (ta.selectionStart ?? cur.length) : cur.length;
-    const end = ta ? (ta.selectionEnd ?? start) : cur.length;
-    const next = cur.slice(0, start) + inserted + cur.slice(end);
-    const nextPos = start + inserted.length;
+    const sel = ta ? ta.getSelectionRange() : { start: cur.length, end: cur.length };
+    const next = cur.slice(0, sel.start) + inserted + cur.slice(sel.end);
+    const nextPos = sel.start + inserted.length;
     setDraft(next);
     setCursorPos(nextPos);
     window.requestAnimationFrame(() => {
@@ -153,12 +150,11 @@ export function useComposerState({
   const handleInsertAtContext = useCallback(() => {
     const ta = textareaRef.current;
     const cur = draftRef.current;
-    const start = ta ? (ta.selectionStart ?? cur.length) : cur.length;
-    const end = ta ? (ta.selectionEnd ?? start) : cur.length;
-    const before = cur.slice(0, start);
+    const sel = ta ? ta.getSelectionRange() : { start: cur.length, end: cur.length };
+    const before = cur.slice(0, sel.start);
     const prefix = before.length > 0 && !/\s$/.test(before) ? " @" : "@";
-    const next = before + prefix + cur.slice(end);
-    const nextPos = start + prefix.length;
+    const next = before + prefix + cur.slice(sel.end);
+    const nextPos = sel.start + prefix.length;
     setDraft(next);
     setCursorPos(nextPos);
     setPopoverDismissedFor(null);
@@ -321,7 +317,7 @@ export function useComposerState({
     if (!spoken) return;
     const prev = draftRef.current;
     const ta = textareaRef.current;
-    const pos = ta ? (ta.selectionStart ?? prev.length) : prev.length;
+    const pos = ta ? ta.getSelectionRange().start : prev.length;
     const before = prev.slice(0, pos);
     const after = prev.slice(pos);
     const lead = before.length > 0 && !/\s$/.test(before) ? " " : "";
@@ -344,21 +340,31 @@ export function useComposerState({
     if (updateCursor) {
       setCursorPos(next.length);
     }
-    window.requestAnimationFrame(() => textareaRef.current?.focus());
+    window.requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        if (updateCursor) {
+          el.setSelectionRange(next.length, next.length);
+        }
+      }
+    });
   }, []);
 
   const prependDraftAndFocus = useCallback((editText: string) => {
+    let nextLen = editText.length;
     setDraft((prev) => {
       const trimmed = prev.trim();
-      return trimmed ? `${editText}\n${prev}` : editText;
+      const next = trimmed ? `${editText}\n${prev}` : editText;
+      nextLen = next.length;
+      return next;
     });
     window.requestAnimationFrame(() => {
       const el = textareaRef.current;
       if (el) {
         el.focus();
-        const end = el.value.length;
-        el.setSelectionRange(end, end);
-        setCursorPos(end);
+        el.setSelectionRange(nextLen, nextLen);
+        setCursorPos(nextLen);
       }
     });
   }, []);
@@ -378,13 +384,11 @@ export function useComposerState({
         draft: draftRef.current,
         pendingImages: pendingImagesRef.current,
         pendingTerminals: pendingTerminalsRef.current,
-        pendingFiles: pendingFilesRef.current,
       }),
       restoreDraftSnapshot: (snap: ComposerDraftSnapshot, syncCursor: boolean) => {
         setDraft(snap.draft);
         setPendingImages(snap.pendingImages);
         setPendingTerminals(snap.pendingTerminals);
-        setPendingFiles(snap.pendingFiles);
         if (syncCursor) {
           setCursorPos(snap.draft.length);
         }
@@ -393,7 +397,6 @@ export function useComposerState({
         setDraft("");
         setPendingImages([]);
         setPendingTerminals([]);
-        setPendingFiles([]);
       },
     }),
     []
@@ -404,10 +407,9 @@ export function useComposerState({
       const text = draft.trim();
       const images = pendingImages;
       const terminals = [...pendingTerminals];
-      const files = [...pendingFiles];
 
       if (
-        (!text && images.length === 0 && terminals.length === 0 && files.length === 0) ||
+        (!text && images.length === 0 && terminals.length === 0) ||
         !opened ||
         sending
       ) {
@@ -416,8 +418,7 @@ export function useComposerState({
       if (
         text.startsWith("/") &&
         images.length === 0 &&
-        terminals.length === 0 &&
-        files.length === 0
+        terminals.length === 0
       ) {
         const handled = await executeSlashCommandRef.current(text);
         if (handled) return;
@@ -426,7 +427,6 @@ export function useComposerState({
 
       const formatted = formatSubmissionText({
         rawText: text,
-        files,
         pendingTerminals: terminals,
         workbenchTabs: workbenchTabsRef.current,
         readTerminalSnapshotById,
@@ -454,7 +454,6 @@ export function useComposerState({
         setDraft("");
         setPendingImages([]);
         setPendingTerminals([]);
-        setPendingFiles([]);
         setCursorPos(0);
         if (hasMoreAfterRef.current) {
           await handleJumpToLatest();
@@ -476,7 +475,6 @@ export function useComposerState({
       handleJumpToLatest,
       hasMoreAfterRef,
       opened,
-      pendingFiles,
       pendingImages,
       pendingTerminals,
       readTerminalSnapshotById,
@@ -541,8 +539,8 @@ export function useComposerState({
     setPendingImages,
     pendingTerminals,
     setPendingTerminals,
-    pendingFiles,
-    setPendingFiles,
+    knownMentions,
+    registerKnownMention,
     dragActive,
     setDragActive,
     cursorPos,
@@ -613,7 +611,8 @@ export function useComposerPopovers({
     setTabCycle,
     setDraft,
     setCursorPos,
-    setPendingFiles,
+    knownMentions,
+    registerKnownMention,
     textareaRef,
     attachTerminalSnapshot,
   } = composer;
@@ -629,10 +628,13 @@ export function useComposerPopovers({
     const before = draft.slice(0, pos);
     const m = /(?:^|\s)@([^\s@]*)$/.exec(before);
     if (!m) return null;
+    const query = m[1] ?? "";
+    // Don't re-open the popover or unpack a committed inline pill when the caret sits right after it.
+    if (query && knownMentions.has(query)) return null;
     const atIndex = before.lastIndexOf("@");
     if (atIndex < 0) return null;
-    return { start: atIndex, end: pos, query: m[1] ?? "" };
-  }, [cursorPos, draft, isLive, workspace]);
+    return { start: atIndex, end: pos, query };
+  }, [cursorPos, draft, isLive, knownMentions, workspace]);
 
   const popoverKey =
     slashInput?.stage === "command"
@@ -797,36 +799,45 @@ export function useComposerPopovers({
     (filePath: string) => {
       const normalized = filePath.trim();
       if (!normalized) return;
+      registerKnownMention(normalized);
+      const token = `@${normalized}`;
+      let next: string;
+      let nextPos: number;
       if (mentionMatch) {
         const before = draft.slice(0, mentionMatch.start);
         const after = draft.slice(mentionMatch.end);
-        const next = `${before}${after}`;
-        const nextPos = before.length;
-        setDraft(next);
-        setCursorPos(nextPos);
-        setPopoverDismissedFor(null);
-        window.requestAnimationFrame(() => {
-          const ta = textareaRef.current;
-          if (ta) {
-            ta.focus();
-            ta.setSelectionRange(nextPos, nextPos);
-          }
-        });
+        const trail = after.startsWith(" ") ? "" : " ";
+        next = `${before}${token}${trail}${after}`;
+        nextPos = before.length + token.length + trail.length;
       } else {
-        window.requestAnimationFrame(() => {
-          textareaRef.current?.focus();
-        });
+        const ta = textareaRef.current;
+        const sel = ta
+          ? ta.getSelectionRange()
+          : { start: draft.length, end: draft.length };
+        const before = draft.slice(0, sel.start);
+        const after = draft.slice(sel.end);
+        const lead = before.length > 0 && !/\s$/.test(before) ? " " : "";
+        const trail = after.startsWith(" ") ? "" : " ";
+        next = `${before}${lead}${token}${trail}${after}`;
+        nextPos = before.length + lead.length + token.length + trail.length;
       }
-      setPendingFiles((prev) =>
-        prev.includes(normalized) ? prev : [...prev, normalized]
-      );
+      setDraft(next);
+      setCursorPos(nextPos);
+      setPopoverDismissedFor(null);
+      window.requestAnimationFrame(() => {
+        const ta = textareaRef.current;
+        if (ta) {
+          ta.focus();
+          ta.setSelectionRange(nextPos, nextPos);
+        }
+      });
     },
     [
       draft,
       mentionMatch,
+      registerKnownMention,
       setCursorPos,
       setDraft,
-      setPendingFiles,
       setPopoverDismissedFor,
       textareaRef,
     ]

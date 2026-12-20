@@ -170,8 +170,7 @@ async fn requests(handle: &Handle, view: &View, model: &str) -> Result<Vec<Reque
         let id = operation.specification["manifest"]
             .as_str()
             .context("missing request manifest")?;
-        let request: RequestSpec =
-            serde_json::from_str(&handle.artifact(ArtifactId(id.into()), 0, PAGE).await?)?;
+        let request = handle.request_manifest(ArtifactId(id.into())).await?;
         ensure!(
             request.model.id == model && request.model.id.starts_with("copilot:"),
             "unexpected request model/provider: {}",

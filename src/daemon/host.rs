@@ -328,6 +328,12 @@ impl DaemonHost {
             RpcRequest::StopJob { session_id, job_id } => Ok(serde_json::to_value(
                 self.host.stop_job(session_id, job_id).await?,
             )?),
+            RpcRequest::BackgroundThread {
+                session_id,
+                thread_id,
+            } => Ok(serde_json::to_value(
+                self.host.background_thread(session_id, thread_id).await?,
+            )?),
             RpcRequest::DecideApproval {
                 session_id,
                 operation_id,

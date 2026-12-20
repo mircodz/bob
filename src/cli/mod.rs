@@ -71,11 +71,6 @@ pub struct Args {
     pub reasoning: Option<ReasoningEffort>,
     #[arg(long, help = "Model id for delegated work")]
     pub worker_model: Option<String>,
-    #[arg(
-        long,
-        help = "Disable terminal titles and automatic session title generation"
-    )]
-    pub no_terminal_title: bool,
     #[arg(long, visible_alias = "restore", num_args = 0..=1, default_missing_value = "", help = "Resume by id; omit the id for the Local/All session picker (Tab switches views)")]
     pub resume: Option<String>,
     #[arg(
@@ -116,7 +111,7 @@ pub async fn selection(
         return Ok(SessionSelection::Latest);
     }
     match args.resume.as_deref() {
-        Some("") => sessions::pick_session(database, workspace, !args.no_terminal_title).await,
+        Some("") => sessions::pick_session(database, workspace).await,
         Some(id) => Ok(SessionSelection::Id(bob::kernel::SessionId(id.to_owned()))),
         None => Ok(SessionSelection::New),
     }

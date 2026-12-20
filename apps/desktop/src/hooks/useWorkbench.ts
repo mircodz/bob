@@ -59,7 +59,13 @@ export function useWorkbench({
           return;
         }
         const title =
-          kind === "agents" ? "Agents" : kind === "files" ? "Files" : "Diffs";
+          kind === "agents"
+            ? "Agents"
+            : kind === "files"
+              ? "Files"
+              : kind === "jobs"
+                ? "Jobs"
+                : "Diffs";
         const id = `${kind}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
         const nextTab: WorkbenchTab = {
           id,

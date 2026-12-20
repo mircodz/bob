@@ -401,11 +401,7 @@ async fn verify(
                 let manifest = operation.specification["manifest"]
                     .as_str()
                     .context("request manifest missing")?;
-                let request: RequestSpec = serde_json::from_str(
-                    &handle
-                        .artifact(ArtifactId(manifest.into()), 0, PAGE)
-                        .await?,
-                )?;
+                let request = handle.request_manifest(ArtifactId(manifest.into())).await?;
                 ensure!(
                     request.model.id == model && request.model.id.starts_with("copilot:"),
                     "provider fallback"

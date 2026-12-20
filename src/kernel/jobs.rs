@@ -649,6 +649,10 @@ pub(crate) fn finish_shell(
         "UPDATE jobs SET state=?2,result=?3,delivered=1 WHERE id=?1",
         params![id, state, output],
     )?;
+    tx.execute(
+        "UPDATE operations SET prepared=NULL WHERE id=?1",
+        [operation],
+    )?;
     tx.execute("DELETE FROM job_spool WHERE job=?1", [&id])?;
     let current: i64 = tx.query_row(
         "SELECT epoch FROM contexts WHERE thread=?1",

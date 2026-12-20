@@ -361,11 +361,27 @@ pub struct McpServerViewDto {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct McpPresetDto {
+    pub name: String,
+    pub label: String,
+    pub description: String,
+    pub transport: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub url: Option<String>,
+    pub command_available: bool,
+    pub already_configured: bool,
+    pub requires_setup: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct McpSnapshotDto {
     pub global_config_path: String,
     pub project_config_path: Option<String>,
     pub has_live_session: bool,
     pub servers: Vec<McpServerViewDto>,
+    #[serde(default)]
+    pub presets: Vec<McpPresetDto>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -428,6 +444,8 @@ pub struct LspPresetDto {
     pub command_available: bool,
     pub detected_in_workspace: bool,
     pub already_configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

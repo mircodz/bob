@@ -204,7 +204,7 @@ export const LspModal: React.FC<LspModalProps> = ({ workspace, sessionId }) => {
   };
 
   const handleQuickAddPreset = async (preset: LspPresetDto) => {
-    if (!preset.command_available) {
+    if (!preset.command_available || preset.note) {
       openAddForm(preset);
       return;
     }
@@ -603,19 +603,23 @@ export const LspModal: React.FC<LspModalProps> = ({ workspace, sessionId }) => {
                           )}
                         </div>
                         <div className="lsp-preset-meta mono">
-                          {preset.command} · {preset.extensions.map((e) => `.${e}`).join(" ")}
+                          {[preset.command, ...preset.args].join(" ")} ·{" "}
+                          {preset.extensions.map((e) => `.${e}`).join(" ")}
                         </div>
+                        {preset.note && (
+                          <div className="lsp-preset-meta">{preset.note}</div>
+                        )}
                       </div>
                       <button
                         type="button"
-                        className={preset.detected_in_workspace && preset.command_available ? "btn-primary" : "btn-secondary"}
+                        className={preset.detected_in_workspace && preset.command_available && !preset.note ? "btn-primary" : "btn-secondary"}
                         style={{ height: 25, fontSize: 11.5, padding: "0 9px", flexShrink: 0 }}
                         disabled={busy !== null}
                         onClick={() => void handleQuickAddPreset(preset)}
                         title={
-                          preset.command_available
-                            ? `Add ${preset.label} (${preset.command}) and start immediately`
-                            : `Customize ${preset.label} command before saving`
+                          preset.command_available && !preset.note
+                            ? `Add ${preset.label} (${[preset.command, ...preset.args].join(" ")}) and start immediately`
+                            : `Customize ${preset.label} command/arguments before saving`
                         }
                       >
                         {isAdding ? (
@@ -623,7 +627,7 @@ export const LspModal: React.FC<LspModalProps> = ({ workspace, sessionId }) => {
                         ) : (
                           <Plus size={11} />
                         )}
-                        {preset.command_available ? "Add" : "Configure"}
+                        {preset.command_available && !preset.note ? "Add" : "Configure"}
                       </button>
                     </div>
                   );
@@ -756,7 +760,7 @@ export const LspModal: React.FC<LspModalProps> = ({ workspace, sessionId }) => {
             <textarea
               rows={3}
               className="mcp-textarea mono"
-              placeholder={"--stdio"}
+              placeholder={"--stdio\n-s\nMySolution.sln"}
               value={formArgsText}
               onChange={(e) => setFormArgsText(e.target.value)}
             />

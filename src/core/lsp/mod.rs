@@ -51,6 +51,31 @@ pub struct LspPreset {
     pub root: String,
     pub installed: bool,
     pub detected_in_workspace: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+fn workspace_root_entries(workspace: &Path) -> Vec<String> {
+    let Ok(read_dir) = std::fs::read_dir(workspace) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = read_dir
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect();
+    names.sort_by_key(|name| name.to_ascii_lowercase());
+    names
+}
+
+fn marker_matches(workspace: &Path, root_entries: &[String], marker: &str) -> bool {
+    if let Some(suffix) = marker.strip_prefix('*') {
+        let suffix_lower = suffix.to_ascii_lowercase();
+        root_entries
+            .iter()
+            .any(|name| name.to_ascii_lowercase().ends_with(&suffix_lower))
+    } else {
+        workspace.join(marker).exists()
+    }
 }
 
 pub fn detect_presets(workspace: &Path) -> Vec<LspPreset> {
@@ -61,6 +86,7 @@ pub fn detect_presets(workspace: &Path) -> Vec<LspPreset> {
         args: &'static [&'static str],
         extensions: &'static [&'static str],
         markers: &'static [&'static str],
+        csharp_solution_flag: bool,
     }
     const SPECS: &[Spec] = &[
         Spec {
@@ -70,6 +96,7 @@ pub fn detect_presets(workspace: &Path) -> Vec<LspPreset> {
             args: &[],
             extensions: &["rs"],
             markers: &["Cargo.toml"],
+            csharp_solution_flag: false,
         },
         Spec {
             name: "ts",
@@ -78,6 +105,16 @@ pub fn detect_presets(workspace: &Path) -> Vec<LspPreset> {
             args: &["--stdio"],
             extensions: &["ts", "tsx", "js", "jsx", "mjs", "cjs"],
             markers: &["tsconfig.json", "package.json", "jsconfig.json"],
+            csharp_solution_flag: false,
+        },
+        Spec {
+            name: "vtsls",
+            label: "TypeScript (vtsls)",
+            command: "vtsls",
+            args: &["--stdio"],
+            extensions: &["ts", "tsx", "js", "jsx", "mjs", "cjs"],
+            markers: &["tsconfig.json", "package.json", "jsconfig.json"],
+            csharp_solution_flag: false,
         },
         Spec {
             name: "python",
@@ -91,6 +128,39 @@ pub fn detect_presets(workspace: &Path) -> Vec<LspPreset> {
                 "setup.py",
                 "pyrightconfig.json",
             ],
+            csharp_solution_flag: false,
+        },
+        Spec {
+            name: "basedpyright",
+            label: "Python (basedpyright)",
+            command: "basedpyright-langserver",
+            args: &["--stdio"],
+            extensions: &["py", "pyi"],
+            markers: &[
+                "pyproject.toml",
+                "requirements.txt",
+                "setup.py",
+                "pyrightconfig.json",
+            ],
+            csharp_solution_flag: false,
+        },
+        Spec {
+            name: "csharp",
+            label: "C# (csharp-ls)",
+            command: "csharp-ls",
+            args: &[],
+            extensions: &["cs", "csx"],
+            markers: &["*.sln", "*.slnx", "*.csproj"],
+            csharp_solution_flag: true,
+        },
+        Spec {
+            name: "omnisharp",
+            label: "C# (OmniSharp)",
+            command: "OmniSharp",
+            args: &["--languageserver"],
+            extensions: &["cs", "csx"],
+            markers: &["*.sln", "*.slnx", "*.csproj"],
+            csharp_solution_flag: true,
         },
         Spec {
             name: "go",
@@ -99,6 +169,7 @@ pub fn detect_presets(workspace: &Path) -> Vec<LspPreset> {
             args: &[],
             extensions: &["go"],
             markers: &["go.mod"],
+            csharp_solution_flag: false,
         },
         Spec {
             name: "cpp",
@@ -107,6 +178,34 @@ pub fn detect_presets(workspace: &Path) -> Vec<LspPreset> {
             args: &[],
             extensions: &["c", "cc", "cpp", "cxx", "h", "hpp"],
             markers: &["compile_commands.json", "CMakeLists.txt", ".clangd"],
+            csharp_solution_flag: false,
+        },
+        Spec {
+            name: "swift",
+            label: "Swift (sourcekit-lsp)",
+            command: "sourcekit-lsp",
+            args: &[],
+            extensions: &["swift"],
+            markers: &["Package.swift", "*.xcodeproj", "*.xcworkspace"],
+            csharp_solution_flag: false,
+        },
+        Spec {
+            name: "java",
+            label: "Java (jdtls)",
+            command: "jdtls",
+            args: &[],
+            extensions: &["java"],
+            markers: &["pom.xml", "build.gradle", "build.gradle.kts"],
+            csharp_solution_flag: false,
+        },
+        Spec {
+            name: "ruby",
+            label: "Ruby (ruby-lsp)",
+            command: "ruby-lsp",
+            args: &[],
+            extensions: &["rb"],
+            markers: &["Gemfile", "*.gemspec"],
+            csharp_solution_flag: false,
         },
         Spec {
             name: "zig",
@@ -115,6 +214,7 @@ pub fn detect_presets(workspace: &Path) -> Vec<LspPreset> {
             args: &[],
             extensions: &["zig"],
             markers: &["build.zig"],
+            csharp_solution_flag: false,
         },
         Spec {
             name: "lua",
@@ -123,19 +223,76 @@ pub fn detect_presets(workspace: &Path) -> Vec<LspPreset> {
             args: &[],
             extensions: &["lua"],
             markers: &[".luarc.json", ".luarc.jsonc"],
+            csharp_solution_flag: false,
+        },
+        Spec {
+            name: "bash",
+            label: "Shell (bash-language-server)",
+            command: "bash-language-server",
+            args: &["start"],
+            extensions: &["sh", "bash", "zsh"],
+            markers: &["*.sh"],
+            csharp_solution_flag: false,
+        },
+        Spec {
+            name: "toml",
+            label: "TOML (taplo)",
+            command: "taplo",
+            args: &["lsp", "stdio"],
+            extensions: &["toml"],
+            markers: &["Cargo.toml", "pyproject.toml", "taplo.toml"],
+            csharp_solution_flag: false,
+        },
+        Spec {
+            name: "terraform",
+            label: "Terraform (terraform-ls)",
+            command: "terraform-ls",
+            args: &["serve"],
+            extensions: &["tf", "tfvars"],
+            markers: &["*.tf"],
+            csharp_solution_flag: false,
         },
     ];
+
+    let root_entries = workspace_root_entries(workspace);
+    let solutions: Vec<&String> = root_entries
+        .iter()
+        .filter(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower.ends_with(".sln") || lower.ends_with(".slnx")
+        })
+        .collect();
+
     SPECS
         .iter()
-        .map(|spec| LspPreset {
-            name: spec.name.to_string(),
-            label: spec.label.to_string(),
-            command: spec.command.to_string(),
-            args: spec.args.iter().map(|s| (*s).to_string()).collect(),
-            extensions: spec.extensions.iter().map(|s| (*s).to_string()).collect(),
-            root: ".".to_string(),
-            installed: command::is_command_available(spec.command),
-            detected_in_workspace: spec.markers.iter().any(|m| workspace.join(m).exists()),
+        .map(|spec| {
+            let mut args: Vec<String> = spec.args.iter().map(|s| (*s).to_string()).collect();
+            let mut note = None;
+            if spec.csharp_solution_flag {
+                if solutions.len() == 1 {
+                    args.push("-s".to_string());
+                    args.push(solutions[0].clone());
+                } else if solutions.len() > 1 {
+                    note = Some(format!(
+                        "{} solutions found — pass -s <Solution.sln> in Arguments",
+                        solutions.len()
+                    ));
+                }
+            }
+            LspPreset {
+                name: spec.name.to_string(),
+                label: spec.label.to_string(),
+                command: spec.command.to_string(),
+                args,
+                extensions: spec.extensions.iter().map(|s| (*s).to_string()).collect(),
+                root: ".".to_string(),
+                installed: command::is_command_available(spec.command),
+                detected_in_workspace: spec
+                    .markers
+                    .iter()
+                    .any(|m| marker_matches(workspace, &root_entries, m)),
+                note,
+            }
         })
         .collect()
 }
@@ -270,10 +427,16 @@ impl LspClient {
 
         let client = LspClient { inner };
 
+        let folder_name = server_root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("workspace");
         #[allow(clippy::disallowed_names)]
         let init = json!({
             "processId": std::process::id(),
             "rootUri": root_uri,
+            "workspaceFolders": [{ "uri": root_uri, "name": folder_name }],
             "capabilities": {
                 "general": { "positionEncodings": ["utf-8", "utf-16", "utf-32"] },
                 "textDocument": {
@@ -1345,6 +1508,39 @@ mod tests {
         .await
         .unwrap_err();
         assert!(error.downcast_ref::<serde_json::Error>().is_some());
+    }
+
+    #[test]
+    fn detect_presets_handles_wildcard_markers_and_csharp_solutions() {
+        let single = TestDir::new();
+        single.write("App.sln", "");
+        let presets = detect_presets(single.path());
+        let csharp = presets.iter().find(|p| p.name == "csharp").unwrap();
+        assert!(csharp.detected_in_workspace);
+        assert_eq!(csharp.args, vec!["-s", "App.sln"]);
+        assert!(csharp.note.is_none());
+        let omnisharp = presets.iter().find(|p| p.name == "omnisharp").unwrap();
+        assert_eq!(omnisharp.args, vec!["--languageserver", "-s", "App.sln"]);
+
+        let multi = TestDir::new();
+        multi.write("Api.sln", "");
+        multi.write("Tools.slnx", "");
+        let presets = detect_presets(multi.path());
+        let csharp = presets.iter().find(|p| p.name == "csharp").unwrap();
+        assert!(csharp.detected_in_workspace);
+        assert!(csharp.args.is_empty());
+        assert!(csharp.note.as_deref().unwrap().contains("-s"));
+
+        let swift = TestDir::new();
+        std::fs::create_dir(swift.join("Demo.xcodeproj")).unwrap();
+        let presets = detect_presets(swift.path());
+        assert!(
+            presets
+                .iter()
+                .find(|p| p.name == "swift")
+                .unwrap()
+                .detected_in_workspace
+        );
     }
 
     #[tokio::test]

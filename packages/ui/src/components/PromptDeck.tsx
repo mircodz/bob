@@ -20,6 +20,7 @@ import type {
   PermissionGrant,
   TodoItem,
 } from "../types/bob";
+import { highlightCode } from "../utils/highlight";
 import { Markdown } from "./Markdown";
 
 interface PromptDeckProps {
@@ -180,7 +181,19 @@ const ApprovalCard: React.FC<{
             ))}
           </div>
         ) : pres?.body.kind === "command" ? (
-          <pre className="tool-output-pre">{pres.body.command}</pre>
+          <pre className="tool-output-pre">
+            {(() => {
+              const highlighted = highlightCode(pres.body.command, "bash");
+              return highlighted ? (
+                <code
+                  className="hljs"
+                  dangerouslySetInnerHTML={{ __html: highlighted }}
+                />
+              ) : (
+                pres.body.command
+              );
+            })()}
+          </pre>
         ) : pres?.body.kind === "create" ? (
           <pre className="tool-output-pre">{pres.body.content.slice(0, 1500)}</pre>
         ) : (
@@ -301,16 +314,31 @@ export const PromptDeck: React.FC<PromptDeckProps> = ({
                     style={{ flexShrink: 0 }}
                   />
                   <Terminal size={13} color="var(--text-2)" style={{ flexShrink: 0 }} />
-                  <span
-                    style={{
-                      color: "var(--text)",
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                    }}
-                  >
-                    {job.title}
-                  </span>
+                  {(() => {
+                    const highlighted = highlightCode(job.title, "bash");
+                    return highlighted ? (
+                      <span
+                        className="shell-job-cmd hljs"
+                        style={{
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                        dangerouslySetInnerHTML={{ __html: highlighted }}
+                      />
+                    ) : (
+                      <span
+                        style={{
+                          color: "var(--text)",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {job.title}
+                      </span>
+                    );
+                  })()}
                 </div>
                 <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
                   {stopping && (

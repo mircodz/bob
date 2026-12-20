@@ -148,11 +148,16 @@ fn route(text: &str, thread: &ThreadSummary, policy: Option<&SessionPolicy>) -> 
                     .context("Offset must be a nonnegative integer")?,
             ))
         }
-        ("/yolo", []) => {
+        ("/yolo", args) if args.len() <= 1 => {
             let current = policy
                 .context("Current session policy is unavailable; wait for a successful refresh")?;
             let mut policy = current.policy.clone();
-            policy.yolo = !policy.yolo;
+            policy.yolo = match args.first().map(|s| s.to_ascii_lowercase()).as_deref() {
+                None => !policy.yolo,
+                Some("on" | "true" | "1") => true,
+                Some("off" | "false" | "0") => false,
+                Some(_) => bail!("Usage: /yolo [on|off]"),
+            };
             Command::SetPolicy {
                 id,
                 session: thread.session.clone(),
@@ -172,12 +177,9 @@ fn route(text: &str, thread: &ThreadSummary, policy: Option<&SessionPolicy>) -> 
     Ok(Action::Command(command))
 }
 
-async fn initialize(
-    options: Options,
-    auto_titles: bool,
-) -> Result<(bob::application::Application, View)> {
+async fn initialize(options: Options) -> Result<(bob::application::Application, View)> {
     let page_size = options.page_size;
-    let application = bob::application::open_with_titles(options, auto_titles).await?;
+    let application = bob::application::open_with_titles(options, true).await?;
     let result = application
         .handle
         .transcript(Some(application.session.thread.clone()), None, page_size)
@@ -199,7 +201,7 @@ pub(crate) struct RemoteOptions {
     pub page_size: usize,
 }
 
-pub(crate) async fn run_remote(options: RemoteOptions, terminal_titles: bool) -> Result<()> {
+pub(crate) async fn run_remote(options: RemoteOptions) -> Result<()> {
     bob::ui::highlight::warm_up();
     let crash_notice = crate::crash::directory().and_then(|directory| {
         let notice = crate::crash::unseen_notice(&directory);
@@ -221,14 +223,15 @@ pub(crate) async fn run_remote(options: RemoteOptions, terminal_titles: bool) ->
         handle: remote_handle,
         session: options.opened.session,
         view: options.opened.view,
+        models: options.opened.models,
         warning: options.opened.warning,
     })));
     let mut jobs = JoinSet::new();
     app.refresh(&mut jobs);
-    run_event_loop(app, jobs, terminal_titles).await
+    run_event_loop(app, jobs).await
 }
 
-pub(crate) async fn run(options: Options, terminal_titles: bool) -> Result<()> {
+pub(crate) async fn run(options: Options) -> Result<()> {
     bob::ui::highlight::warm_up();
     let crash_notice = crate::crash::directory().and_then(|directory| {
         let notice = crate::crash::unseen_notice(&directory);
@@ -254,20 +257,16 @@ pub(crate) async fn run(options: Options, terminal_titles: bool) -> Result<()> {
     });
     jobs.spawn(async move {
         Reply::ApplicationReady(Box::new(
-            initialize(options, terminal_titles)
+            initialize(options)
                 .await
                 .map_err(|error| format!("{error:#}")),
         ))
     });
-    run_event_loop(app, jobs, terminal_titles).await
+    run_event_loop(app, jobs).await
 }
 
-async fn run_event_loop(
-    mut app: App,
-    mut jobs: JoinSet<Reply>,
-    terminal_titles: bool,
-) -> Result<()> {
-    let mut guard = TerminalGuard::activate_with_titles(terminal_titles)?;
+async fn run_event_loop(mut app: App, mut jobs: JoinSet<Reply>) -> Result<()> {
+    let mut guard = TerminalGuard::activate_with_titles(true)?;
     let mut terminal = Terminal::new(output())?;
     guard.set_title(terminal.backend_mut(), &app.terminal_title());
     present(&mut terminal, |frame| draw(frame, &mut app))?;
@@ -590,6 +589,17 @@ fn clipped(text: &str, limit: usize) -> String {
     let mut result: String = chars.by_ref().take(limit).collect();
     if chars.next().is_some() {
         result.push_str(" … [preview truncated; inspect artifact]");
+    }
+    result
+}
+
+const NOTICE_MAX_CHARS: usize = 16_384;
+
+fn clip_notice(text: &str, limit: usize) -> String {
+    let mut chars = text.chars();
+    let mut result: String = chars.by_ref().take(limit).collect();
+    if chars.next().is_some() {
+        result.push_str(" … [truncated]");
     }
     result
 }

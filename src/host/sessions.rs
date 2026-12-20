@@ -1397,21 +1397,37 @@ impl SessionHost {
         session_id: Option<String>,
         job_id: String,
     ) -> Result<String> {
-        let handle = self.live_handle(session_id.as_deref()).await?;
+        const JOB_OUTPUT_CHUNK: usize = 24_000;
         let job = JobId(job_id);
-        let mut out = String::new();
-        let mut offset = 0usize;
-        while out.len() < MAX_FULL_TEXT_BYTES {
-            let page = handle
-                .job_output(job.clone(), offset, FULL_TEXT_CHUNK)
-                .await?;
-            out.push_str(&page.text);
-            match page.next_offset {
-                Some(next) if next > offset => offset = next,
-                _ => break,
+        if let Ok(handle) = self.live_handle(session_id.as_deref()).await {
+            let mut out = String::new();
+            let mut offset = 0usize;
+            while out.len() < MAX_FULL_TEXT_BYTES {
+                let page = handle
+                    .job_output(job.clone(), offset, JOB_OUTPUT_CHUNK)
+                    .await?;
+                out.push_str(&page.text);
+                match page.next_offset {
+                    Some(next) if next > offset => offset = next,
+                    _ => break,
+                }
             }
+            return Ok(out);
         }
-        Ok(out)
+        self.with_catalog(move |catalog| {
+            let mut out = String::new();
+            let mut offset = 0usize;
+            while out.len() < MAX_FULL_TEXT_BYTES {
+                let page = catalog.job_output(job.clone(), offset, JOB_OUTPUT_CHUNK)?;
+                out.push_str(&page.text);
+                match page.next_offset {
+                    Some(next) if next > offset => offset = next,
+                    _ => break,
+                }
+            }
+            Ok(out)
+        })
+        .await
     }
 
     pub async fn stop_job(&self, session_id: Option<String>, job_id: String) -> Result<Receipt> {
@@ -1420,6 +1436,20 @@ impl SessionHost {
             .command(Command::StopJob {
                 id: CommandId::new(),
                 job: JobId(job_id),
+            })
+            .await
+    }
+
+    pub async fn background_thread(
+        &self,
+        session_id: Option<String>,
+        thread_id: String,
+    ) -> Result<Receipt> {
+        let handle = self.live_handle(session_id.as_deref()).await?;
+        handle
+            .command(Command::Background {
+                id: CommandId::new(),
+                thread: ThreadId(thread_id),
             })
             .await
     }
@@ -1591,10 +1621,26 @@ impl SessionHost {
 
     pub async fn get_trace_manifest(&self, artifact_id: String) -> Result<TraceManifestDto> {
         let aid = ArtifactId(artifact_id.clone());
-        let raw = self
-            .with_catalog(move |catalog| catalog.artifact(aid, 0, 2 * 1024 * 1024))
+        let (raw, system_preview) = self
+            .with_catalog(move |catalog| {
+                let raw = catalog.artifact(aid, 0, 2 * 1024 * 1024)?;
+                let system_preview = serde_json::from_str::<serde_json::Value>(&raw)
+                    .ok()
+                    .and_then(|val| {
+                        let sys_id = val.get("system_artifact")?.as_str()?;
+                        catalog
+                            .artifact(ArtifactId(sys_id.to_owned()), 0, 2400)
+                            .ok()
+                            .map(|s| s.chars().take(600).collect::<String>())
+                    });
+                Ok((raw, system_preview))
+            })
             .await?;
-        Ok(parse_trace_manifest(artifact_id, &raw))
+        Ok(parse_trace_manifest_with_preview(
+            artifact_id,
+            &raw,
+            system_preview,
+        ))
     }
 
     pub async fn list_memories(&self, workspace: Option<String>) -> Result<MemorySnapshotDto> {
@@ -1621,6 +1667,14 @@ pub fn lsp_status_event(session_id: &str, services: &Services) -> LspStatusEvent
 }
 
 pub fn parse_trace_manifest(artifact_id: String, raw: &str) -> TraceManifestDto {
+    parse_trace_manifest_with_preview(artifact_id, raw, None)
+}
+
+fn parse_trace_manifest_with_preview(
+    artifact_id: String,
+    raw: &str,
+    fetched_system_preview: Option<String>,
+) -> TraceManifestDto {
     let mut model = None;
     let mut workspace = None;
     let mut reasoning = None;
@@ -1649,20 +1703,39 @@ pub fn parse_trace_manifest(artifact_id: String, raw: &str) -> TraceManifestDto 
             .map(str::to_string);
         max_tokens = val.get("max_tokens").and_then(|v| v.as_u64());
         system_bytes = val
-            .get("system")
-            .and_then(|v| v.as_str())
-            .map(str::len)
+            .get("system_bytes")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize)
+            .or_else(|| val.get("system").and_then(|v| v.as_str()).map(str::len))
             .unwrap_or(0);
-        if let Some(msgs) = val.get("messages").and_then(|v| v.as_array()) {
-            messages_count = msgs.len();
-        }
-        if let Some(tools) = val.get("tools").and_then(|v| v.as_array()) {
+        messages_count = val
+            .get("messages_count")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize)
+            .or_else(|| val.get("messages").and_then(|v| v.as_array()).map(Vec::len))
+            .unwrap_or(0);
+        if let Some(names) = val.get("tool_names").and_then(|v| v.as_array()) {
+            tool_names = names
+                .iter()
+                .filter_map(|n| n.as_str().map(str::to_string))
+                .collect();
+            tools_count = val
+                .get("tools_count")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(tool_names.len());
+        } else if let Some(tools) = val.get("tools").and_then(|v| v.as_array()) {
             tools_count = tools.len();
             tool_names = tools
                 .iter()
                 .filter_map(|t| t.get("name").and_then(|n| n.as_str()).map(str::to_string))
                 .collect();
         }
+        let system_preview = fetched_system_preview.or_else(|| {
+            val.get("system")
+                .and_then(|v| v.as_str())
+                .map(|s| s.chars().take(600).collect::<String>())
+        });
         let summary = serde_json::json!({
             "model": model,
             "workspace": workspace,
@@ -1672,10 +1745,7 @@ pub fn parse_trace_manifest(artifact_id: String, raw: &str) -> TraceManifestDto 
             "messages_count": messages_count,
             "tools_count": tools_count,
             "tool_names": tool_names,
-            "system_preview": val
-                .get("system")
-                .and_then(|v| v.as_str())
-                .map(|s| s.chars().take(600).collect::<String>()),
+            "system_preview": system_preview,
         });
         serde_json::to_string_pretty(&summary).unwrap_or_else(|_| "{}".to_string())
     } else {

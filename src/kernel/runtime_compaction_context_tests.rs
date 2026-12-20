@@ -474,7 +474,7 @@ async fn ordinary_overflow_recovers_to_a_genuinely_smaller_full_request() {
     let failed_size = estimate_input_tokens(&spec).unwrap();
     let (done, _completed) = mpsc::channel(16);
     actor
-        .start_model(&run, &receipt.thread, spec, "model", None, &done)
+        .start_model(&run, &receipt.thread, spec, None, "model", None, &done)
         .unwrap();
     let operation = actor.workers.keys().next().unwrap().clone();
     let worker = actor.workers.remove(&operation).unwrap();
@@ -507,12 +507,9 @@ async fn ordinary_overflow_recovers_to_a_genuinely_smaller_full_request() {
         )
         .unwrap();
     let metadata: Value = decode(raw).unwrap();
-    let request: RequestSpec = decode(
-        full_artifact(
-            &actor.store.db,
-            &ArtifactId(metadata["manifest"].as_str().unwrap().into()),
-        )
-        .unwrap(),
+    let request = load_request_manifest(
+        &actor.store.db,
+        &ArtifactId(metadata["manifest"].as_str().unwrap().into()),
     )
     .unwrap();
     assert!(estimate_input_tokens(&request).unwrap() <= failed_size * 3 / 4);

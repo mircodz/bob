@@ -7,11 +7,20 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::fs::{File, OpenOptions};
 use std::path::Path;
 
 pub(crate) const APPLICATION: i64 = 0x424f4232;
-pub(crate) const SCHEMA: i64 = 14;
+pub(crate) const SCHEMA: i64 = 16;
+pub(crate) const CODEC_RAW: i64 = 0;
+pub(crate) const CODEC_DEFLATE: i64 = 1;
+const MIN_COMPRESS_BYTES: usize = 256;
+const MIN_COMPRESS_SAVINGS: usize = 16;
+const BLOBS_SCHEMA_SQL: &str = "
+CREATE TABLE IF NOT EXISTS blobs(hash TEXT PRIMARY KEY, length INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS blob_chunks(hash TEXT NOT NULL REFERENCES blobs(hash), ordinal INTEGER NOT NULL, codec INTEGER NOT NULL DEFAULT 0, data BLOB NOT NULL, PRIMARY KEY(hash,ordinal)) WITHOUT ROWID;
+";
 /// Schema 12 adds targeted indexes for hot-path settlement, submission delivery,
 /// coordination lookups, root thread discovery, and last-measurement queries.
 const PERF_INDEXES_SQL: &str = "
@@ -257,26 +266,138 @@ pub(crate) fn change(
     Ok(db.last_insert_rowid())
 }
 
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+pub(crate) fn encode_chunk(raw: &[u8]) -> (i64, Cow<'_, [u8]>) {
+    if raw.len() >= MIN_COMPRESS_BYTES {
+        use flate2::{write::DeflateEncoder, Compression};
+        use std::io::Write;
+        let mut encoder =
+            DeflateEncoder::new(Vec::with_capacity(raw.len() / 2), Compression::fast());
+        if encoder.write_all(raw).is_ok() {
+            if let Ok(compressed) = encoder.finish() {
+                if compressed.len().saturating_add(MIN_COMPRESS_SAVINGS) < raw.len() {
+                    return (CODEC_DEFLATE, Cow::Owned(compressed));
+                }
+            }
+        }
+    }
+    (CODEC_RAW, Cow::Borrowed(raw))
+}
+
+pub(crate) fn decode_chunk<'a>(
+    codec: i64,
+    data: &'a [u8],
+    max_output: usize,
+) -> anyhow::Result<Cow<'a, [u8]>> {
+    match codec {
+        CODEC_RAW => {
+            ensure!(
+                data.len() <= max_output,
+                "raw chunk exceeds maximum chunk size"
+            );
+            Ok(Cow::Borrowed(data))
+        }
+        CODEC_DEFLATE => {
+            use flate2::read::DeflateDecoder;
+            use std::io::Read;
+            let mut decoder = DeflateDecoder::new(data).take((max_output + 1) as u64);
+            let mut out = Vec::with_capacity(data.len().saturating_mul(2).min(max_output));
+            decoder
+                .read_to_end(&mut out)
+                .context("corrupt compressed artifact chunk")?;
+            ensure!(
+                out.len() <= max_output,
+                "compressed chunk exceeded bounded output size"
+            );
+            Ok(Cow::Owned(out))
+        }
+        other => anyhow::bail!("unsupported artifact chunk codec {other}"),
+    }
+}
+
+pub(crate) fn has_blobs_schema(db: &Connection) -> anyhow::Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('artifacts') WHERE name='blob')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+pub(crate) fn artifact_blob(db: &Connection, id: &ArtifactId) -> anyhow::Result<Option<String>> {
+    if !has_blobs_schema(db)? {
+        return Ok(None);
+    }
+    Ok(db
+        .query_row("SELECT blob FROM artifacts WHERE id=?1", [id], |r| r.get(0))
+        .optional()?
+        .flatten())
+}
+
+pub(crate) fn store_blob(db: &Connection, bytes: &[u8]) -> anyhow::Result<String> {
+    let hash = sha256_hex(bytes);
+    let inserted = db.execute(
+        "INSERT OR IGNORE INTO blobs(hash,length) VALUES(?1,?2)",
+        params![hash, bytes.len()],
+    )?;
+    if inserted == 1 {
+        for (ordinal, chunk) in bytes.chunks(CHUNK).enumerate() {
+            let (codec, encoded) = encode_chunk(chunk);
+            db.execute(
+                "INSERT INTO blob_chunks(hash,ordinal,codec,data) VALUES(?1,?2,?3,?4)",
+                params![hash, ordinal, codec, encoded.as_ref()],
+            )?;
+        }
+    }
+    Ok(hash)
+}
+
 pub(crate) fn artifact_bytes(db: &Connection, bytes: &[u8]) -> anyhow::Result<ArtifactId> {
     ensure!(
         bytes.len() <= crate::kernel::attachments::MAX_ATTACHMENT_BYTES,
         "binary artifact exceeds retention limit"
     );
     let id = ArtifactId::new();
-    db.execute(
-        "INSERT INTO artifacts(id,length) VALUES(?1,?2)",
-        params![id, bytes.len()],
-    )?;
-    for (ordinal, chunk) in bytes.chunks(CHUNK).enumerate() {
+    if has_blobs_schema(db)? {
+        let hash = store_blob(db, bytes)?;
         db.execute(
-            "INSERT INTO chunks(artifact,ordinal,data) VALUES(?1,?2,?3)",
-            params![id, ordinal, chunk],
+            "INSERT INTO artifacts(id,length,blob) VALUES(?1,?2,?3)",
+            params![id, bytes.len(), hash],
         )?;
+    } else {
+        db.execute(
+            "INSERT INTO artifacts(id,length) VALUES(?1,?2)",
+            params![id, bytes.len()],
+        )?;
+        for (ordinal, chunk) in bytes.chunks(CHUNK).enumerate() {
+            db.execute(
+                "INSERT INTO chunks(artifact,ordinal,data) VALUES(?1,?2,?3)",
+                params![id, ordinal, chunk],
+            )?;
+        }
     }
     Ok(id)
 }
 
 pub(crate) fn full_artifact_bytes(db: &Connection, id: &ArtifactId) -> anyhow::Result<Vec<u8>> {
+    if let Some(hash) = artifact_blob(db, id)? {
+        let mut stmt =
+            db.prepare("SELECT codec,data FROM blob_chunks WHERE hash=?1 ORDER BY ordinal")?;
+        let chunks = stmt.query_map([&hash], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?;
+        let mut bytes = Vec::new();
+        for chunk in chunks {
+            let (codec, data) = chunk?;
+            let decoded = decode_chunk(codec, &data, CHUNK)?;
+            bytes.extend_from_slice(&decoded);
+        }
+        return Ok(bytes);
+    }
     let mut stmt = db.prepare("SELECT data FROM chunks WHERE artifact=?1 ORDER BY ordinal")?;
     let chunks = stmt.query_map([id], |row| row.get::<_, Vec<u8>>(0))?;
     let mut bytes = Vec::new();
@@ -292,27 +413,93 @@ pub(crate) fn artifact(db: &Connection, text: &str) -> anyhow::Result<ArtifactId
         "artifact exceeds the 4 MiB retention limit"
     );
     let id = ArtifactId::new();
-    db.execute(
-        "INSERT INTO artifacts(id,length) VALUES(?1,?2)",
-        params![id, text.len()],
-    )?;
-    for (ordinal, bytes) in text.as_bytes().chunks(CHUNK).enumerate() {
+    if has_blobs_schema(db)? {
+        let hash = store_blob(db, text.as_bytes())?;
         db.execute(
-            "INSERT INTO chunks(artifact,ordinal,data) VALUES(?1,?2,?3)",
-            params![id, ordinal, bytes],
+            "INSERT INTO artifacts(id,length,blob) VALUES(?1,?2,?3)",
+            params![id, text.len(), hash],
         )?;
+    } else {
+        db.execute(
+            "INSERT INTO artifacts(id,length) VALUES(?1,?2)",
+            params![id, text.len()],
+        )?;
+        for (ordinal, bytes) in text.as_bytes().chunks(CHUNK).enumerate() {
+            db.execute(
+                "INSERT INTO chunks(artifact,ordinal,data) VALUES(?1,?2,?3)",
+                params![id, ordinal, bytes],
+            )?;
+        }
     }
     Ok(id)
 }
 
 pub(crate) fn full_artifact(db: &Connection, id: &ArtifactId) -> anyhow::Result<String> {
-    let mut stmt = db.prepare("SELECT data FROM chunks WHERE artifact=?1 ORDER BY ordinal")?;
-    let chunks = stmt.query_map([id], |row| row.get::<_, Vec<u8>>(0))?;
-    let mut bytes = Vec::new();
-    for chunk in chunks {
-        bytes.extend(chunk?);
+    Ok(String::from_utf8(full_artifact_bytes(db, id)?)?)
+}
+
+pub(crate) fn store_compact_request_manifest(
+    db: &Connection,
+    spec: &RequestSpec,
+    message_ids: Option<&[ArtifactId]>,
+) -> anyhow::Result<ArtifactId> {
+    let system_artifact = artifact(db, &spec.system)?;
+    let tools_artifact = artifact(db, &encode(&spec.tools)?)?;
+    let message_artifacts = match message_ids {
+        Some(ids) => ids.to_vec(),
+        None => {
+            let mut ids = Vec::with_capacity(spec.messages.len());
+            for message in &spec.messages {
+                ids.push(artifact(
+                    db,
+                    &encode(&ModelRecord::Message(message.clone()))?,
+                )?);
+            }
+            ids
+        }
+    };
+    let compact = CompactRequestManifest {
+        format: COMPACT_MANIFEST_FORMAT,
+        model: spec.model.clone(),
+        workspace: spec.workspace.clone(),
+        system_artifact,
+        system_bytes: spec.system.len(),
+        tools_artifact,
+        tools_count: spec.tools.len(),
+        tool_names: spec.tools.iter().map(|t| t.name.clone()).collect(),
+        messages_count: spec.messages.len(),
+        message_artifacts,
+        reasoning: spec.reasoning,
+        max_tokens: spec.max_tokens,
+    };
+    artifact(db, &encode(&compact)?)
+}
+
+pub(crate) fn load_request_manifest(
+    db: &Connection,
+    id: &ArtifactId,
+) -> anyhow::Result<RequestSpec> {
+    let raw = full_artifact(db, id)?;
+    if let Ok(compact) = serde_json::from_str::<CompactRequestManifest>(&raw) {
+        if compact.format == COMPACT_MANIFEST_FORMAT {
+            let system = full_artifact(db, &compact.system_artifact)?;
+            let tools = decode(full_artifact(db, &compact.tools_artifact)?)?;
+            let mut messages = Vec::with_capacity(compact.message_artifacts.len());
+            for msg_id in &compact.message_artifacts {
+                messages.push(load_message(db, msg_id)?);
+            }
+            return Ok(RequestSpec {
+                model: compact.model,
+                workspace: compact.workspace,
+                system,
+                messages,
+                tools,
+                reasoning: compact.reasoning,
+                max_tokens: compact.max_tokens,
+            });
+        }
     }
-    Ok(String::from_utf8(bytes)?)
+    decode(raw)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -480,6 +667,7 @@ impl Store {
         // commit, which made each streamed progress chunk slow on Windows.
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=25; PRAGMA cache_size=-16000; PRAGMA temp_store=MEMORY;")?;
         if tables == 0 {
+            db.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;")?;
             db.execute_batch(&format!("BEGIN IMMEDIATE;
                 PRAGMA application_id={APPLICATION}; PRAGMA user_version=9;
                 CREATE TABLE sessions(id TEXT PRIMARY KEY, workspace TEXT NOT NULL, policy TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0, permissions TEXT NOT NULL DEFAULT '{{}}', updated INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT (unixepoch()));
@@ -568,8 +756,38 @@ impl Store {
                      DELETE FROM jobs WHERE kind='workflow';",
                 )?;
             }
-            tx.pragma_update(None, "user_version", SCHEMA)?;
+            if version < 15 {
+                tx.execute_batch(BLOBS_SCHEMA_SQL)?;
+                let has_blob: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('artifacts') WHERE name='blob')",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if !has_blob {
+                    tx.execute_batch(
+                        "ALTER TABLE artifacts ADD COLUMN blob TEXT REFERENCES blobs(hash);",
+                    )?;
+                }
+                tx.execute_batch(
+                    "CREATE INDEX IF NOT EXISTS artifacts_blob ON artifacts(blob) WHERE blob IS NOT NULL;",
+                )?;
+            }
+            if tables == 0 {
+                tx.pragma_update(None, "user_version", SCHEMA)?;
+            } else if version < 15 {
+                tx.pragma_update(None, "user_version", 15)?;
+            }
             tx.commit()?;
+
+            // Existing databases upgrading to schema v16 run a one-time, transparent
+            // compact-storage migration (dedup + deflate blobs, compact manifests,
+            // orphan pruning, incremental auto_vacuum + VACUUM) while holding the
+            // exclusive compatibility lock. Fresh databases (`tables == 0`) are
+            // already created in the v16 format and skip this pass.
+            if tables > 0 && version < 16 {
+                crate::kernel::maintenance::migrate_to_compact_storage(&mut db)?;
+                db.pragma_update(None, "user_version", SCHEMA)?;
+            }
         }
         if !current {
             lock.unlock()?;
@@ -643,10 +861,13 @@ impl Store {
                         r.get(0)
                     })?;
                 if state == "preparing" && kind == "tool" {
-                    tx.execute("UPDATE operations SET state='pending' WHERE id=?1", [&id])?;
+                    tx.execute(
+                        "UPDATE operations SET state='pending',prepared=NULL WHERE id=?1",
+                        [&id],
+                    )?;
                 } else if kind == "model" {
                     tx.execute(
-                        "UPDATE operations SET state='interrupted' WHERE id=?1",
+                        "UPDATE operations SET state='interrupted',prepared=NULL WHERE id=?1",
                         [&id],
                     )?;
                     entry(
@@ -660,7 +881,10 @@ impl Store {
                         },
                     )?;
                 } else if kind == "tool" && !effect_write && is_read_only(&name) {
-                    tx.execute("UPDATE operations SET state='failed' WHERE id=?1", [&id])?;
+                    tx.execute(
+                        "UPDATE operations SET state='failed',prepared=NULL WHERE id=?1",
+                        [&id],
+                    )?;
                     finish_tool_entry(
                         &tx,
                         &OperationId(id.clone()),
@@ -668,7 +892,10 @@ impl Store {
                         true,
                     )?;
                 } else {
-                    tx.execute("UPDATE operations SET state='unknown' WHERE id=?1", [&id])?;
+                    tx.execute(
+                        "UPDATE operations SET state='unknown',prepared=NULL WHERE id=?1",
+                        [&id],
+                    )?;
                     finish_tool_entry(&tx,&OperationId(id.clone()),&format!("Interrupted {name}; the outcome is unknown. Do not repeat this operation without inspecting its effects."),true)?;
                 }
                 change(&tx, Some(&ThreadId(thread)), "recovery", &id)?;
@@ -867,8 +1094,17 @@ impl Store {
                 ensure!(current == *revision, "decision is stale; policy changed");
                 let changed=tx.execute("UPDATE decisions SET state=?1 WHERE operation=?2 AND revision=?3 AND state='pending'",params![if *approve {"approved"} else {"denied"},operation,revision])?;
                 ensure!(changed == 1, "decision is no longer pending");
-                let state = if *approve { "ready" } else { "failed" };
-                let changed=tx.execute("UPDATE operations SET state=?1 WHERE id=?2 AND state='approval' AND run IN (SELECT id FROM runs WHERE state='active')",params![state,operation])?;
+                let changed = if *approve {
+                    tx.execute(
+                        "UPDATE operations SET state='ready' WHERE id=?1 AND state='approval' AND run IN (SELECT id FROM runs WHERE state='active')",
+                        params![operation],
+                    )?
+                } else {
+                    tx.execute(
+                        "UPDATE operations SET state='failed',prepared=NULL WHERE id=?1 AND state='approval' AND run IN (SELECT id FROM runs WHERE state='active')",
+                        params![operation],
+                    )?
+                };
                 ensure!(changed == 1, "owning run is no longer active");
                 if !approve {
                     finish_tool_entry(&tx, operation, "Permission denied by user.", true)?;
@@ -1465,18 +1701,33 @@ pub(crate) fn artifact_page(
     let end = offset
         .saturating_add(limit.clamp(1, 256 * 1024))
         .min(length);
-    let mut stmt = db.prepare(
-        "SELECT data FROM chunks WHERE artifact=?1 AND ordinal BETWEEN ?2 AND ?3 ORDER BY ordinal",
-    )?;
-    let rows = stmt.query_map(params![id, offset / CHUNK, (end - 1) / CHUNK], |r| {
-        r.get::<_, Vec<u8>>(0)
-    })?;
+    let first = offset / CHUNK;
+    let last = (end - 1) / CHUNK;
     let mut bytes = Vec::new();
-    for row in rows {
-        bytes.extend(row?);
+    if let Some(hash) = artifact_blob(db, id)? {
+        let mut stmt = db.prepare(
+            "SELECT codec,data FROM blob_chunks WHERE hash=?1 AND ordinal BETWEEN ?2 AND ?3 ORDER BY ordinal",
+        )?;
+        let rows = stmt.query_map(params![hash, first, last], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })?;
+        for row in rows {
+            let (codec, data) = row?;
+            let decoded = decode_chunk(codec, &data, CHUNK)?;
+            bytes.extend_from_slice(&decoded);
+        }
+    } else {
+        let mut stmt = db.prepare(
+            "SELECT data FROM chunks WHERE artifact=?1 AND ordinal BETWEEN ?2 AND ?3 ORDER BY ordinal",
+        )?;
+        let rows = stmt.query_map(params![id, first, last], |r| r.get::<_, Vec<u8>>(0))?;
+        for row in rows {
+            bytes.extend(row?);
+        }
     }
     let start = offset % CHUNK;
     let mut end = end - offset + start;
+    ensure!(bytes.len() >= end, "artifact chunks are incomplete");
     if let Err(error) = std::str::from_utf8(&bytes[start..end]) {
         if error.error_len().is_some() {
             return Err(error.into());

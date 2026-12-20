@@ -321,6 +321,9 @@ impl Handle {
     ) -> anyhow::Result<String> {
         self.reader.artifact(id, offset, limit).await
     }
+    pub async fn request_manifest(&self, id: ArtifactId) -> anyhow::Result<RequestSpec> {
+        self.reader.request_manifest(id).await
+    }
     pub async fn tool_output(
         &self,
         operation: OperationId,
@@ -1312,13 +1315,13 @@ impl Actor {
                         } else {
                             finish_tool_entry(&tx, &id, "Cancelled before execution.", true)?;
                             tx.execute(
-                                "UPDATE operations SET state='cancelled' WHERE id=?1",
+                                "UPDATE operations SET state='cancelled',prepared=NULL WHERE id=?1",
                                 [id],
                             )?;
                         }
                     }
                     tx.execute("UPDATE decisions SET state='cancelled' WHERE operation IN (SELECT id FROM operations WHERE run=?1)",[&run])?;
-                    tx.execute("UPDATE operations SET state='cancelled' WHERE run=?1 AND kind='model' AND state='waiting'", [&run])?;
+                    tx.execute("UPDATE operations SET state='cancelled',prepared=NULL WHERE run=?1 AND kind='model' AND state='waiting'", [&run])?;
                     let failure: Option<String> =
                         tx.query_row("SELECT failure FROM runs WHERE id=?1", [&run], |r| r.get(0))?;
                     let child: bool = tx.query_row(
@@ -1377,7 +1380,7 @@ impl Actor {
                                 &tx, &run, &thread,
                             )? {
                                 tx.execute(
-                                    "UPDATE operations SET state='done' WHERE id=?1",
+                                    "UPDATE operations SET state='done',prepared=NULL WHERE id=?1",
                                     [&op.id],
                                 )?;
                                 change(&tx, Some(&thread), "operation_updated", &op.id.0)?;
@@ -1394,7 +1397,10 @@ impl Actor {
                             tx.commit()?;
                             continue;
                         }
-                        tx.execute("UPDATE operations SET state='done' WHERE id=?1", [&op.id])?;
+                        tx.execute(
+                            "UPDATE operations SET state='done',prepared=NULL WHERE id=?1",
+                            [&op.id],
+                        )?;
                         change(&tx, Some(&thread), "operation_updated", &op.id.0)?;
                         tx.commit()?;
                     } else if op.kind == "tool" {
@@ -1462,7 +1468,7 @@ impl Actor {
             .store
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if tx.execute("UPDATE operations SET state='failed' WHERE id=?1 AND state IN ('pending','ready','approval','waiting')", [operation])? == 1 {
+        if tx.execute("UPDATE operations SET state='failed',prepared=NULL WHERE id=?1 AND state IN ('pending','ready','approval','waiting')", [operation])? == 1 {
             finish_tool_entry(&tx, operation, &text, true)?;
             change(&tx, Some(thread), "tool_failed", &operation.0)?;
         }
@@ -1828,7 +1834,10 @@ impl Actor {
             )?;
         }
         finish_tool_entry(&tx, &op.id, text, true)?;
-        tx.execute("UPDATE operations SET state='failed' WHERE id=?1", [&op.id])?;
+        tx.execute(
+            "UPDATE operations SET state='failed',prepared=NULL WHERE id=?1",
+            [&op.id],
+        )?;
         change(&tx, Some(&op.thread), "tool_failed", &op.id.0)?;
         tx.commit()?;
         Ok(())
@@ -2027,7 +2036,7 @@ impl Actor {
         match result {
             Ok(Output::Context(system)) => {
                 tx.execute(
-                    "UPDATE operations SET state=?1 WHERE id=?2",
+                    "UPDATE operations SET state=?1,prepared=NULL WHERE id=?2",
                     params![if active { "done" } else { "cancelled" }, opid],
                 )?;
                 if active {
@@ -2059,7 +2068,7 @@ impl Actor {
                 if !active {
                     finish_tool_entry(&tx, opid, "Cancelled before execution.", true)?;
                     tx.execute(
-                        "UPDATE operations SET state='cancelled' WHERE id=?1",
+                        "UPDATE operations SET state='cancelled',prepared=NULL WHERE id=?1",
                         [opid],
                     )?;
                 } else if steered {
@@ -2074,7 +2083,10 @@ impl Actor {
                         [opid],
                     )?;
                 } else if revision != current {
-                    tx.execute("UPDATE operations SET state='pending' WHERE id=?1", [opid])?;
+                    tx.execute(
+                        "UPDATE operations SET state='pending',prepared=NULL WHERE id=?1",
+                        [opid],
+                    )?;
                 } else if prepared_decision == Some(RuleDecision::Deny) {
                     finish_tool_entry(
                         &tx,
@@ -2082,7 +2094,10 @@ impl Actor {
                         "Prepared capability denied; nothing executed.",
                         true,
                     )?;
-                    tx.execute("UPDATE operations SET state='failed' WHERE id=?1", [opid])?;
+                    tx.execute(
+                        "UPDATE operations SET state='failed',prepared=NULL WHERE id=?1",
+                        [opid],
+                    )?;
                 } else {
                     let approval = prepared_decision != Some(RuleDecision::Allow);
                     tx.execute(
@@ -2164,7 +2179,7 @@ impl Actor {
                     result.is_error || result.interrupted,
                 )?;
                 tx.execute(
-                    "UPDATE operations SET state=?1,presentation=?3 WHERE id=?2",
+                    "UPDATE operations SET state=?1,presentation=?3,prepared=NULL WHERE id=?2",
                     params![
                         if result.interrupted {
                             "unknown"
@@ -2236,7 +2251,7 @@ impl Actor {
                 let result = artifact(&tx, &encode(&ModelRecord::Message(message.clone()))?)?;
                 crate::kernel::visible_text::retain(&tx, &result, &message)?;
                 tx.execute(
-                    "UPDATE operations SET state=?1,result=?2 WHERE id=?3",
+                    "UPDATE operations SET state=?1,result=?2,prepared=NULL WHERE id=?3",
                     params![if valid { "done" } else { "interrupted" }, result, opid],
                 )?;
                 entry(
@@ -2304,7 +2319,10 @@ impl Actor {
                 let text = format!("{error:#}");
                 let uncertain = kind == "tool" && state == "started" && !read_only;
                 if kind == "model" && cancelled {
-                    tx.execute("UPDATE operations SET state='failed' WHERE id=?1", [opid])?;
+                    tx.execute(
+                        "UPDATE operations SET state='failed',prepared=NULL WHERE id=?1",
+                        [opid],
+                    )?;
                 } else {
                     if kind == "tool" {
                         finish_tool_entry(
@@ -2324,7 +2342,7 @@ impl Actor {
                         )?;
                     }
                     tx.execute(
-                        "UPDATE operations SET state=?1 WHERE id=?2",
+                        "UPDATE operations SET state=?1,prepared=NULL WHERE id=?2",
                         params![if uncertain { "unknown" } else { "failed" }, opid],
                     )?;
                     let retry_after_ms = model_runtime::parse_retry_after_ms(&text);
@@ -2559,7 +2577,10 @@ impl Actor {
             {
                 let job = crate::kernel::delegation::yield_group(&tx, &op.id)?;
                 finish_tool_entry(&tx, &op.id, &json!({"status":"running","job_id":job,"message":"Collection yielded to accepted coordination. Respond to guidance first. This run still owns the work: each report arrives in your context on its own when it is ready, so do not poll job_status or job_output; read_agent reads or waits for one agent."}).to_string(), false)?;
-                tx.execute("UPDATE operations SET state='done' WHERE id=?1", [&op.id])?;
+                tx.execute(
+                    "UPDATE operations SET state='done',prepared=NULL WHERE id=?1",
+                    [&op.id],
+                )?;
             }
             Ok(None) if op.state == "waiting" => {
                 tx.commit()?;
@@ -2574,7 +2595,10 @@ impl Actor {
             Err(error) => {
                 let text = format!("{error:#}");
                 finish_tool_entry(&tx, &op.id, &text, true)?;
-                tx.execute("UPDATE operations SET state='failed' WHERE id=?1", [&op.id])?;
+                tx.execute(
+                    "UPDATE operations SET state='failed',prepared=NULL WHERE id=?1",
+                    [&op.id],
+                )?;
             }
         }
         change(&tx, Some(&op.thread), "control_updated", &op.id.0)?;
@@ -2632,7 +2656,7 @@ fn finish_delegation(
         )?;
     }
     tx.execute(
-        "UPDATE operations SET state=?2,presentation=COALESCE(?3,presentation) WHERE id=?1",
+        "UPDATE operations SET state=?2,presentation=COALESCE(?3,presentation),prepared=NULL WHERE id=?1",
         params![
             id,
             if failed { "failed" } else { "done" },

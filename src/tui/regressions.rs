@@ -303,10 +303,17 @@ fn notice_history_is_bounded_and_cleared_on_runtime_reset() {
     app.live_instance = Some("old-runtime".into());
     let pane = app.pane_mut().unwrap();
     for _ in 0..100 {
-        pane.notify(1, "x".repeat(10_000));
+        pane.notify(1, "x".repeat(30_000));
     }
     assert_eq!(pane.notices.len(), 64);
-    assert!(pane.notices.iter().all(|notice| notice.text.len() < 2100));
+    assert!(pane
+        .notices
+        .iter()
+        .all(|notice| notice.text.len() > 2000 && notice.text.len() < 16_500));
+    assert!(pane
+        .notices
+        .iter()
+        .all(|notice| !notice.text.contains("inspect artifact")));
     assert_eq!(pane.notices.front().unwrap().id, 37);
     app.accept_live(std::sync::Arc::new(bob::kernel::LiveSnapshot {
         instance: "new-runtime".into(),

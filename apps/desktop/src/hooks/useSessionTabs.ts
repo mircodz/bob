@@ -31,7 +31,10 @@ import type {
   PendingTerminal,
 } from "../utils/composer";
 import { extractTodosFromEntries } from "../utils/format";
-import { groupSessionsByWorkspace } from "../utils/storage";
+import {
+  groupSessionsByWorkspace,
+  readNotificationPreferences,
+} from "../utils/storage";
 import {
   collectCommittedOperations,
   combineTranscriptEntries,
@@ -60,7 +63,6 @@ export interface TabState {
   draft: string;
   pendingImages: PendingImage[];
   pendingTerminals: PendingTerminal[];
-  pendingFiles: string[];
 }
 
 export interface DraftAdapter {
@@ -185,6 +187,7 @@ export function useSessionTabs({
   const refreshTimerRef = useRef<number | null>(null);
   const tabStateRef = useRef<Map<string, TabState>>(new Map());
   const tabStatusRef = useRef<Map<string, SessionTabStatus>>(new Map());
+  const tabWaitingCountRef = useRef<Map<string, number>>(new Map());
   const tabsHydratedRef = useRef(false);
 
   const saveActiveTabState = useCallback(() => {
@@ -214,7 +217,6 @@ export function useSessionTabs({
       draft: draftSnap.draft,
       pendingImages: draftSnap.pendingImages,
       pendingTerminals: draftSnap.pendingTerminals,
-      pendingFiles: draftSnap.pendingFiles,
     });
   }, []);
 
@@ -284,7 +286,6 @@ export function useSessionTabs({
         draft: state.draft,
         pendingImages: state.pendingImages,
         pendingTerminals: state.pendingTerminals,
-        pendingFiles: state.pendingFiles,
       },
       true
     );
@@ -372,9 +373,6 @@ export function useSessionTabs({
         pendingTerminals: liveDraftSnap
           ? liveDraftSnap.pendingTerminals
           : (existing?.pendingTerminals ?? []),
-        pendingFiles: liveDraftSnap
-          ? liveDraftSnap.pendingFiles
-          : (existing?.pendingFiles ?? []),
       };
       tabStateRef.current.set(sid, nextState);
       upsertTabMeta(res.session, res.mode, isFocused, tabHostId, tabHostName);
@@ -398,7 +396,6 @@ export function useSessionTabs({
             draft: nextState.draft,
             pendingImages: nextState.pendingImages,
             pendingTerminals: nextState.pendingTerminals,
-            pendingFiles: nextState.pendingFiles,
           },
           false
         );
@@ -596,7 +593,6 @@ export function useSessionTabs({
               draft: "",
               pendingImages: [],
               pendingTerminals: [],
-              pendingFiles: [],
             };
             tabStateRef.current.set(sessionId, previewState);
             upsertTabMeta(
@@ -615,6 +611,7 @@ export function useSessionTabs({
               setOpenTabs((prev) => prev.filter((t) => t.sessionId !== sessionId));
               tabStateRef.current.delete(sessionId);
               tabStatusRef.current.delete(sessionId);
+              tabWaitingCountRef.current.delete(sessionId);
               if (activeTabIdRef.current === sessionId) {
                 activeTabIdRef.current = null;
                 setActiveTabId(null);
@@ -658,6 +655,7 @@ export function useSessionTabs({
       setOpenTabs(remaining);
       tabStateRef.current.delete(sessionId);
       tabStatusRef.current.delete(sessionId);
+      tabWaitingCountRef.current.delete(sessionId);
       setLspBySession((prev) => {
         if (!(sessionId in prev)) return prev;
         const next = { ...prev };
@@ -987,14 +985,17 @@ export function useSessionTabs({
       .onSessionStatus((ev) => {
         if (disposed) return;
         const prevStatus = tabStatusRef.current.get(ev.session_id);
+        const prevWaitingCount = tabWaitingCountRef.current.get(ev.session_id) ?? 0;
         tabStatusRef.current.set(ev.session_id, ev.status);
+        tabWaitingCountRef.current.set(ev.session_id, ev.waiting_count);
 
         const isActiveTab = activeTabIdRef.current === ev.session_id;
-        const shouldMarkUnread =
-          !isActiveTab &&
-          (ev.status === "waiting" ||
-            ev.status === "failed" ||
-            (prevStatus === "working" && ev.status === "idle"));
+        const newlyWaiting =
+          ev.status === "waiting" &&
+          (prevStatus !== "waiting" || ev.waiting_count > prevWaitingCount);
+        const newlyFailed = ev.status === "failed" && prevStatus !== "failed";
+        const newlyDone = prevStatus === "working" && ev.status === "idle";
+        const shouldMarkUnread = !isActiveTab && (newlyWaiting || newlyFailed || newlyDone);
 
         setOpenTabs((prev) =>
           prev.map((t) =>
@@ -1009,29 +1010,32 @@ export function useSessionTabs({
           )
         );
 
-        const tabTitle =
-          openTabsRef.current.find((t) => t.sessionId === ev.session_id)?.title ||
-          "Session";
-        const isBackground = !isActiveTab || !document.hasFocus();
-        if (isBackground && prevStatus !== undefined) {
-          if (ev.status === "waiting" && prevStatus !== "waiting") {
+        const prefs = readNotificationPreferences();
+        if (prefs.enabled && prevStatus !== undefined) {
+          const tabTitle =
+            openTabsRef.current.find((t) => t.sessionId === ev.session_id)?.title ||
+            "Session";
+          // Always suppress notifications when the user is actively focused on this tab;
+          // for other tabs, honor `onlyWhenUnfocused` via the native window focus check.
+          const onlyWhenUnfocused = isActiveTab ? true : prefs.onlyWhenUnfocused;
+          if (newlyWaiting && prefs.onWaiting) {
             void api.sendNotification(
               "bob · Input needed",
               `${tabTitle} is waiting for approval or input`,
-              true
+              { urgent: true, sound: prefs.sound, onlyWhenUnfocused }
             );
-          } else if (ev.status === "failed" && prevStatus !== "failed") {
+          } else if (newlyFailed && prefs.onFailed) {
             void api.sendNotification(
               "bob · Session failed",
               `${tabTitle}: ${ev.error || "Turn failed"}`,
-              true
+              { urgent: true, sound: prefs.sound, onlyWhenUnfocused }
             );
-          } else if (prevStatus === "working" && ev.status === "idle") {
-            void api.sendNotification(
-              "bob · Done",
-              `${tabTitle} finished responding`,
-              false
-            );
+          } else if (newlyDone && prefs.onDone) {
+            void api.sendNotification("bob · Done", `${tabTitle} finished responding`, {
+              urgent: false,
+              sound: prefs.sound,
+              onlyWhenUnfocused,
+            });
           }
         }
       })

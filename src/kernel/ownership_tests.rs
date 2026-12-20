@@ -215,7 +215,7 @@ fn v13_to_v14_migration_drops_workflow_tables_and_jobs() {
         .db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 14);
+    assert_eq!(version, crate::kernel::store::SCHEMA);
     for table in [
         "workflows",
         "workflow_nodes",

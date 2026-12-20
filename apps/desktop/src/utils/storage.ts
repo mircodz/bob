@@ -4,6 +4,72 @@ import { workspaceName } from "./format";
 
 export type ThemeMode = "light" | "dark";
 
+export interface NotificationPreferences {
+  enabled: boolean;
+  onlyWhenUnfocused: boolean;
+  sound: boolean;
+  onWaiting: boolean;
+  onFailed: boolean;
+  onDone: boolean;
+}
+
+export const DEFAULT_NOTIFICATION_PREFS: NotificationPreferences = {
+  enabled: true,
+  onlyWhenUnfocused: true,
+  sound: true,
+  onWaiting: true,
+  onFailed: true,
+  onDone: true,
+};
+
+const NOTIFICATION_PREFS_KEY = "bob-notifications-v1";
+
+export function readNotificationPreferences(): NotificationPreferences {
+  try {
+    const raw = localStorage.getItem(NOTIFICATION_PREFS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<NotificationPreferences>;
+      return {
+        enabled:
+          typeof parsed.enabled === "boolean"
+            ? parsed.enabled
+            : DEFAULT_NOTIFICATION_PREFS.enabled,
+        onlyWhenUnfocused:
+          typeof parsed.onlyWhenUnfocused === "boolean"
+            ? parsed.onlyWhenUnfocused
+            : DEFAULT_NOTIFICATION_PREFS.onlyWhenUnfocused,
+        sound:
+          typeof parsed.sound === "boolean"
+            ? parsed.sound
+            : DEFAULT_NOTIFICATION_PREFS.sound,
+        onWaiting:
+          typeof parsed.onWaiting === "boolean"
+            ? parsed.onWaiting
+            : DEFAULT_NOTIFICATION_PREFS.onWaiting,
+        onFailed:
+          typeof parsed.onFailed === "boolean"
+            ? parsed.onFailed
+            : DEFAULT_NOTIFICATION_PREFS.onFailed,
+        onDone:
+          typeof parsed.onDone === "boolean"
+            ? parsed.onDone
+            : DEFAULT_NOTIFICATION_PREFS.onDone,
+      };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return { ...DEFAULT_NOTIFICATION_PREFS };
+}
+
+export function writeNotificationPreferences(prefs: NotificationPreferences): void {
+  try {
+    localStorage.setItem(NOTIFICATION_PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export const SIDEBAR_MIN_WIDTH = 200;
 export const SIDEBAR_MAX_WIDTH = 440;
 export const SIDEBAR_DEFAULT_WIDTH = 276;

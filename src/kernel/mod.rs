@@ -19,6 +19,7 @@ mod history_projection;
 mod jobs;
 mod lifecycle;
 mod live;
+mod maintenance;
 mod model;
 mod ownership;
 #[cfg(test)]

@@ -52,6 +52,7 @@ uuid.workspace = true
 clap.workspace = true
 sha2.workspace = true
 dunce.workspace = true
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 rusqlite = { version = "0.32", features = ["bundled", "hooks"] }
 jsonschema = { version = "0.33", default-features = false }
 toml = "0.8"

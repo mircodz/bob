@@ -3,26 +3,15 @@ use super::*;
 use clap::error::ErrorKind;
 
 #[test]
-fn terminal_title_opt_out_is_explicit_and_works_with_resume() {
-    assert!(!Args::try_parse_from(["bob"]).unwrap().no_terminal_title);
-    for tail in [
-        vec!["--no-terminal-title"],
-        vec!["--resume", "--no-terminal-title"],
-        vec!["--resume", "saved", "--no-terminal-title"],
-        vec!["--continue", "--no-terminal-title"],
-        vec!["--inspect", "--no-terminal-title"],
-    ] {
-        let mut args = vec!["bob"];
-        args.extend(tail);
-        assert!(Args::try_parse_from(args).unwrap().no_terminal_title);
-    }
+fn help_banner_uses_bob_and_omits_removed_terminal_title_flag() {
     let help = Args::try_parse_from(["bob", "--help"])
         .unwrap_err()
         .to_string();
     assert!(help.contains("Usage: bob"));
     assert!(!help.contains("bob-lab --"));
-    assert!(help.contains("--no-terminal-title"));
-    assert!(help.contains("automatic session title generation"));
+    assert!(!help.contains("--no-terminal-title"));
+    let err = Args::try_parse_from(["bob", "--no-terminal-title"]).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::UnknownArgument);
 }
 
 #[test]

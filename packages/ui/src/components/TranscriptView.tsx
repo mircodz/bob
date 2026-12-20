@@ -249,7 +249,7 @@ function itemSearchableText(item: DisplayItem): string {
     return item.entries
       .map((e) => {
         const t = e.tool;
-        if (!t) return e.text;
+        if (!t) return `${e.thinking ?? ""} ${e.text}`;
         const disp = formatToolTitle(t);
         return `${disp.verb} ${disp.target ?? ""} ${t.name} ${t.presentation?.summary ?? ""} ${e.text}`;
       })
@@ -268,7 +268,8 @@ function itemMatchesFilter(item: DisplayItem, filter: FindFilter): boolean {
   if (filter === "all") return true;
   if (filter === "errors") return isErrorItem(item);
   if (filter === "tools") {
-    if (item.kind === "tool_group" || item.kind === "turn_diff") return true;
+    if (item.kind === "turn_diff") return true;
+    if (item.kind === "tool_group") return item.entries.some((e) => Boolean(e.tool));
     return item.kind === "entry" && Boolean(item.entry.tool);
   }
   // "text"
@@ -285,6 +286,15 @@ function isRetryNotice(entry: Entry): boolean {
   return (
     /retrying in \d+s/i.test(entry.text) ||
     /transient provider failure/i.test(entry.text)
+  );
+}
+
+function isThinkingOnly(entry: Entry): boolean {
+  return (
+    entry.kind === "assistant" &&
+    !entry.text.trim() &&
+    !entry.is_preview &&
+    Boolean(entry.thinking?.trim())
   );
 }
 
@@ -465,6 +475,85 @@ const AgentAlertRow: React.FC<{
 });
 AgentAlertRow.displayName = "AgentAlertRow";
 
+const ThoughtCloudIcon: React.FC<{ className?: string }> = ({ className }) => (
+  <svg
+    className={className}
+    width={14}
+    height={14}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth={1.9}
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <path d="M7.5 15h9a3.5 3.5 0 0 0 1-6.85A5.2 5.2 0 0 0 7.6 7.3 3.85 3.85 0 0 0 7.5 15Z" />
+    <circle cx="7.5" cy="18.6" r="1.35" fill="currentColor" stroke="none" />
+    <circle cx="4.5" cy="21" r="0.95" fill="currentColor" stroke="none" />
+  </svg>
+);
+
+const ThinkingCard: React.FC<{
+  thinking: string;
+  nested?: boolean;
+  initialOpen?: boolean;
+  forceOpen?: boolean;
+  onOpenChange?: (open: boolean) => void;
+}> = React.memo(
+  ({
+    thinking,
+    nested = false,
+    initialOpen = false,
+    forceOpen = false,
+    onOpenChange,
+  }) => {
+    const [open, setOpen] = useState(initialOpen || forceOpen);
+
+    useEffect(() => {
+      if (forceOpen && !open) {
+        setOpen(true);
+        onOpenChange?.(true);
+      }
+    }, [forceOpen, onOpenChange, open]);
+
+    return (
+      <div className={`tool-row thinking-card ${nested ? "nested" : ""}`}>
+        <button
+          type="button"
+          className="tool-head"
+          onClick={() =>
+            setOpen((v) => {
+              const next = !v;
+              onOpenChange?.(next);
+              return next;
+            })
+          }
+          title={open ? "Hide reasoning" : "Show reasoning"}
+        >
+          <div className="tool-head-left">
+            <ThoughtCloudIcon className="thinking-icon" />
+            <span className="tool-verb thinking-verb">Thought</span>
+          </div>
+          {open ? (
+            <ChevronDown size={13} color="var(--text-3)" />
+          ) : (
+            <ChevronRight size={13} color="var(--text-3)" />
+          )}
+        </button>
+        {open && (
+          <div className="tool-body">
+            <div className="thinking-body">
+              <Markdown content={thinking} />
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+);
+ThinkingCard.displayName = "ThinkingCard";
+
 const ToolGroupRow: React.FC<{
   entries: Entry[];
   initialOpen?: boolean;
@@ -494,10 +583,18 @@ const ToolGroupRow: React.FC<{
             return next;
           })
         }
-        title="Click to expand grouped tool calls"
+        title={
+          summary.thoughtOnly
+            ? "Click to expand reasoning steps"
+            : "Click to expand grouped work steps"
+        }
       >
         <div className="tool-head-left">
-          <span className="tool-bullet done" />
+          {summary.thoughtOnly ? (
+            <ThoughtCloudIcon className="thinking-icon" />
+          ) : (
+            <span className="tool-bullet done" />
+          )}
           <span className="tool-verb" style={{ color: "var(--text-2)", fontWeight: 500 }}>
             {summary.label}
           </span>
@@ -521,14 +618,22 @@ const ToolGroupRow: React.FC<{
         </div>
       </button>
       {open &&
-        entries.map((entry) => (
-          <ToolCard
-            key={entry.sequence}
-            entry={entry}
-            nested
-            onInspect={onInspect}
-          />
-        ))}
+        entries.map((entry) =>
+          entry.tool ? (
+            <ToolCard
+              key={entry.sequence}
+              entry={entry}
+              nested
+              onInspect={onInspect}
+            />
+          ) : entry.thinking?.trim() ? (
+            <ThinkingCard
+              key={entry.sequence}
+              thinking={entry.thinking}
+              nested
+            />
+          ) : null
+        )}
     </div>
   );
 });
@@ -632,45 +737,32 @@ const AssistantEntryRow: React.FC<{
     forceThinkingOpen = false,
     onThinkingOpenChange,
   }) => {
-    const [thinkingOpen, setThinkingOpen] = useState(
-      initialThinkingOpen || forceThinkingOpen
-    );
-
-    useEffect(() => {
-      if (forceThinkingOpen && !thinkingOpen) {
-        setThinkingOpen(true);
-        onThinkingOpenChange?.(true);
-      }
-    }, [forceThinkingOpen, onThinkingOpenChange, thinkingOpen]);
-
     const body = useFullEntryText(entry, threadId);
+    const hasThinking = Boolean(entry.thinking && entry.thinking.trim());
+    const hasBody = Boolean(body.trim());
+
+    if (hasThinking && !hasBody) {
+      return (
+        <ThinkingCard
+          thinking={entry.thinking!}
+          initialOpen={initialThinkingOpen}
+          forceOpen={forceThinkingOpen}
+          onOpenChange={onThinkingOpenChange}
+        />
+      );
+    }
 
     return (
       <div className="msg-assistant">
-        {entry.thinking && entry.thinking.trim() && (
-          <div className={`thinking-block ${thinkingOpen ? "open" : ""}`}>
-            <button
-              type="button"
-              className="thinking-toggle"
-              onClick={() =>
-                setThinkingOpen((v) => {
-                  const next = !v;
-                  onThinkingOpenChange?.(next);
-                  return next;
-                })
-              }
-            >
-              {thinkingOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-              <span>Thought</span>
-            </button>
-            {thinkingOpen && (
-              <div className="thinking-body">
-                <Markdown content={entry.thinking} />
-              </div>
-            )}
-          </div>
+        {hasThinking && (
+          <ThinkingCard
+            thinking={entry.thinking!}
+            initialOpen={initialThinkingOpen}
+            forceOpen={forceThinkingOpen}
+            onOpenChange={onThinkingOpenChange}
+          />
         )}
-        {body.trim() && <Markdown content={body} />}
+        {hasBody && <Markdown content={body} />}
       </div>
     );
   }
@@ -1388,8 +1480,21 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
 
       turnEntries.push(entry);
 
-      if (isCollapsibleTool(entry)) {
+      if (isCollapsibleTool(entry) || isThinkingOnly(entry)) {
         pendingReads.push(entry);
+        continue;
+      }
+      if (
+        pendingReads.length > 0 &&
+        entry.kind === "assistant" &&
+        entry.thinking?.trim()
+      ) {
+        // Fold the final thought into the preceding compacted work group so it
+        // stays inspectable inside the expanded group instead of rendering a
+        // separate standalone Thought card right above the reply.
+        pendingReads.push({ ...entry, text: "", is_preview: false });
+        flushReads();
+        out.push({ kind: "entry", entry: { ...entry, thinking: null } });
         continue;
       }
       flushReads();
@@ -2160,24 +2265,30 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
               Boolean(liveAttempt.error)) && (
               <div className="live-stream-body">
                 {liveAttempt.reasoning.length > 0 && (
-                  <div className={`thinking-block ${liveThinkingOpen ? "open" : ""}`}>
+                  <div className="tool-row thinking-card">
                     <button
                       type="button"
-                      className="thinking-toggle"
+                      className="tool-head"
                       onClick={() => setLiveThinkingOpen((v) => !v)}
+                      title={liveThinkingOpen ? "Hide reasoning" : "Show reasoning"}
                     >
+                      <div className="tool-head-left">
+                        <ThoughtCloudIcon className="thinking-icon thinking-live" />
+                        <span className="tool-verb thinking-verb">Thinking…</span>
+                      </div>
                       {liveThinkingOpen ? (
-                        <ChevronDown size={13} />
+                        <ChevronDown size={13} color="var(--text-3)" />
                       ) : (
-                        <ChevronRight size={13} />
+                        <ChevronRight size={13} color="var(--text-3)" />
                       )}
-                      <span>Thinking…</span>
                     </button>
                     {liveThinkingOpen && (
-                      <div className="thinking-body">
-                        <Markdown
-                          content={liveAttempt.reasoning.map((r) => r.text).join("\n\n")}
-                        />
+                      <div className="tool-body">
+                        <div className="thinking-body">
+                          <Markdown
+                            content={liveAttempt.reasoning.map((r) => r.text).join("\n\n")}
+                          />
+                        </div>
                       </div>
                     )}
                   </div>

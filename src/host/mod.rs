@@ -14,11 +14,12 @@ pub use dto::{
     BootstrapDto, ConfigFileDto, ConfigFileWriteResultDto, GitFileDto, GitStatusDto,
     HostDirEntryDto, HostDirListingDto, ImageAttachmentInput, LiveAttemptDto, LiveSnapshotDto,
     LspPresetDto, LspServerHealthDto, LspServerViewDto, LspSnapshotDto, LspStatusEventDto,
-    McpServerViewDto, McpSnapshotDto, MemoryItemDto, MemorySnapshotDto, OpenedSessionDto,
-    PreviewSessionDto, ProviderAuthEntryDto, ProviderAuthEventDto, ProviderAuthStatusDto,
-    ProviderLoginStartDto, PtySpawnDto, ReadonlyTickDto, ReasoningPreviewDto, SaveLspServerInput,
-    SaveMcpServerInput, SessionListDto, SessionStatusEventDto, TraceManifestDto,
-    WorkspaceDirEntryDto, WorkspaceFileDto, WorkspaceGroupDto,
+    McpPresetDto, McpServerViewDto, McpSnapshotDto, MemoryItemDto, MemorySnapshotDto,
+    OpenedSessionDto, PreviewSessionDto, ProviderAuthEntryDto, ProviderAuthEventDto,
+    ProviderAuthStatusDto, ProviderLoginStartDto, PtySpawnDto, ReadonlyTickDto,
+    ReasoningPreviewDto, SaveLspServerInput, SaveMcpServerInput, SessionListDto,
+    SessionStatusEventDto, TraceManifestDto, WorkspaceDirEntryDto, WorkspaceFileDto,
+    WorkspaceGroupDto,
 };
 pub use pty::{PtyEvent, PtyManager};
 pub use sessions::{

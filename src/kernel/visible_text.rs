@@ -1,5 +1,7 @@
 use crate::kernel::model::{ArtifactId, TextPage};
-use crate::kernel::store::MAX_ARTIFACT;
+use crate::kernel::store::{
+    artifact_blob, decode_chunk, has_blobs_schema, store_blob, MAX_ARTIFACT,
+};
 use crate::types::{ContentBlock, Message, Role};
 use anyhow::{ensure, Context};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -126,36 +128,50 @@ pub(crate) fn retain(
         Ok::<_, anyhow::Error>(total)
     })?;
     let artifact = ArtifactId::new();
-    db.execute(
-        "INSERT INTO artifacts(id,length) VALUES(?1,?2)",
-        params![artifact, total],
-    )?;
-    let mut buffer = Vec::with_capacity(CHUNK.min(total));
-    let mut ordinal = 0;
-    for block in &message.content {
-        let ContentBlock::Text { text } = block else {
-            continue;
-        };
-        let mut bytes = text.as_bytes();
-        while !bytes.is_empty() {
-            let count = bytes.len().min(CHUNK - buffer.len());
-            buffer.extend_from_slice(&bytes[..count]);
-            bytes = &bytes[count..];
-            if buffer.len() == CHUNK {
-                db.execute(
-                    "INSERT INTO chunks(artifact,ordinal,data) VALUES(?1,?2,?3)",
-                    params![artifact, ordinal, buffer],
-                )?;
-                buffer.clear();
-                ordinal += 1;
+    if has_blobs_schema(db)? {
+        let mut raw = Vec::with_capacity(total);
+        for block in &message.content {
+            if let ContentBlock::Text { text } = block {
+                raw.extend_from_slice(text.as_bytes());
             }
         }
-    }
-    if !buffer.is_empty() {
+        let hash = store_blob(db, &raw)?;
         db.execute(
-            "INSERT INTO chunks(artifact,ordinal,data) VALUES(?1,?2,?3)",
-            params![artifact, ordinal, buffer],
+            "INSERT INTO artifacts(id,length,blob) VALUES(?1,?2,?3)",
+            params![artifact, total, hash],
         )?;
+    } else {
+        db.execute(
+            "INSERT INTO artifacts(id,length) VALUES(?1,?2)",
+            params![artifact, total],
+        )?;
+        let mut buffer = Vec::with_capacity(CHUNK.min(total));
+        let mut ordinal = 0;
+        for block in &message.content {
+            let ContentBlock::Text { text } = block else {
+                continue;
+            };
+            let mut bytes = text.as_bytes();
+            while !bytes.is_empty() {
+                let count = bytes.len().min(CHUNK - buffer.len());
+                buffer.extend_from_slice(&bytes[..count]);
+                bytes = &bytes[count..];
+                if buffer.len() == CHUNK {
+                    db.execute(
+                        "INSERT INTO chunks(artifact,ordinal,data) VALUES(?1,?2,?3)",
+                        params![artifact, ordinal, buffer],
+                    )?;
+                    buffer.clear();
+                    ordinal += 1;
+                }
+            }
+        }
+        if !buffer.is_empty() {
+            db.execute(
+                "INSERT INTO chunks(artifact,ordinal,data) VALUES(?1,?2,?3)",
+                params![artifact, ordinal, buffer],
+            )?;
+        }
     }
     db.execute(
         "INSERT INTO assistant_visible_text(source,version,artifact,total_bytes) VALUES(?1,?2,?3,?4)",
@@ -193,36 +209,75 @@ fn read_range(
     }
     let first = start / CHUNK;
     let last = (end - 1) / CHUNK;
-    let mut statement = db.prepare(
-        "SELECT ordinal,length(data),typeof(data),CASE WHEN typeof(data)='blob' AND length(data)<=65536 THEN data END
-         FROM chunks WHERE artifact=?1 AND ordinal BETWEEN ?2 AND ?3 ORDER BY ordinal",
-    )?;
-    let mut rows = statement.query(params![artifact, first, last])?;
     let mut bytes = Vec::with_capacity(end - start);
-    for ordinal in first..=last {
-        let row = rows
-            .next()?
-            .context("visible text artifact chunk is missing")?;
-        let actual: i64 = row.get(0)?;
-        let size: i64 = row.get(1)?;
-        let kind: String = row.get(2)?;
-        let chunk_start = ordinal * CHUNK;
-        let expected = CHUNK.min(length - chunk_start);
-        ensure!(
-            actual == ordinal as i64,
-            "visible text artifact chunk is missing"
-        );
-        ensure!(
-            kind == "blob" && size == expected as i64,
-            "visible text artifact chunk has invalid length or type"
-        );
-        let blob = row
-            .get_ref(3)?
-            .as_blob()
-            .context("visible text artifact chunk is corrupt")?;
-        let from = start.saturating_sub(chunk_start);
-        let to = (end - chunk_start).min(expected);
-        bytes.extend_from_slice(&blob[from..to]);
+    if let Some(hash) = artifact_blob(db, artifact)? {
+        let mut statement = db.prepare(
+            "SELECT ordinal,codec,length(data),typeof(data),CASE WHEN typeof(data)='blob' AND length(data)<=65536 THEN data END
+             FROM blob_chunks WHERE hash=?1 AND ordinal BETWEEN ?2 AND ?3 ORDER BY ordinal",
+        )?;
+        let mut rows = statement.query(params![hash, first, last])?;
+        for ordinal in first..=last {
+            let row = rows
+                .next()?
+                .context("visible text artifact chunk is missing")?;
+            let actual: i64 = row.get(0)?;
+            let codec: i64 = row.get(1)?;
+            let size: i64 = row.get(2)?;
+            let kind: String = row.get(3)?;
+            let chunk_start = ordinal * CHUNK;
+            let expected = CHUNK.min(length - chunk_start);
+            ensure!(
+                actual == ordinal as i64,
+                "visible text artifact chunk is missing"
+            );
+            ensure!(
+                kind == "blob" && size >= 0 && size <= CHUNK as i64,
+                "visible text artifact chunk has invalid length or type"
+            );
+            let blob = row
+                .get_ref(4)?
+                .as_blob()
+                .context("visible text artifact chunk is corrupt")?;
+            let decoded = decode_chunk(codec, blob, CHUNK)?;
+            ensure!(
+                decoded.len() == expected,
+                "visible text artifact chunk has invalid length or type"
+            );
+            let from = start.saturating_sub(chunk_start);
+            let to = (end - chunk_start).min(expected);
+            bytes.extend_from_slice(&decoded[from..to]);
+        }
+    } else {
+        let mut statement = db.prepare(
+            "SELECT ordinal,length(data),typeof(data),CASE WHEN typeof(data)='blob' AND length(data)<=65536 THEN data END
+             FROM chunks WHERE artifact=?1 AND ordinal BETWEEN ?2 AND ?3 ORDER BY ordinal",
+        )?;
+        let mut rows = statement.query(params![artifact, first, last])?;
+        for ordinal in first..=last {
+            let row = rows
+                .next()?
+                .context("visible text artifact chunk is missing")?;
+            let actual: i64 = row.get(0)?;
+            let size: i64 = row.get(1)?;
+            let kind: String = row.get(2)?;
+            let chunk_start = ordinal * CHUNK;
+            let expected = CHUNK.min(length - chunk_start);
+            ensure!(
+                actual == ordinal as i64,
+                "visible text artifact chunk is missing"
+            );
+            ensure!(
+                kind == "blob" && size == expected as i64,
+                "visible text artifact chunk has invalid length or type"
+            );
+            let blob = row
+                .get_ref(3)?
+                .as_blob()
+                .context("visible text artifact chunk is corrupt")?;
+            let from = start.saturating_sub(chunk_start);
+            let to = (end - chunk_start).min(expected);
+            bytes.extend_from_slice(&blob[from..to]);
+        }
     }
     ensure!(
         bytes.len() == end - start,
@@ -365,11 +420,19 @@ fn extract(db: &Connection, source: &ArtifactId) -> anyhow::Result<String> {
         "legacy visible text extraction cannot hold a transaction"
     );
     let length = artifact_length(db, source)?;
-    let extra: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM chunks WHERE artifact=?1 AND (ordinal<0 OR ordinal>=?2))",
-        params![source, length.div_ceil(CHUNK)],
-        |r| r.get(0),
-    )?;
+    let extra: bool = if let Some(hash) = artifact_blob(db, source)? {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM blob_chunks WHERE hash=?1 AND (ordinal<0 OR ordinal>=?2))",
+            params![hash, length.div_ceil(CHUNK)],
+            |r| r.get(0),
+        )?
+    } else {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chunks WHERE artifact=?1 AND (ordinal<0 OR ordinal>=?2))",
+            params![source, length.div_ceil(CHUNK)],
+            |r| r.get(0),
+        )?
+    };
     ensure!(!extra, "visible text source has unexpected chunks");
     let bytes = read_range(db, source, length, 0, length)?;
     let message: VisibleMessage =

@@ -5,12 +5,11 @@ import { ActivityBar } from "./components/ActivityBar";
 import { ChildAttentionBar } from "./components/ChildAttentionBar";
 import { CommandPalette } from "./components/CommandPalette";
 import { Composer } from "./components/Composer";
-import { JobsModal } from "./components/JobsModal";
 import { MemoryView } from "./components/MemoryView";
 import { InspectorModal, NewSessionModal } from "./components/Modals";
 import { PromptDeck } from "./components/PromptDeck";
 import { ProviderOnboarding } from "./components/ProviderOnboarding";
-import { RightWorkbench } from "./components/RightWorkbench";
+import { RightWorkbench, type WorkbenchKind } from "./components/RightWorkbench";
 import { SessionBanners } from "./components/SessionBanners";
 import { SessionDiagnosticsView } from "./components/SessionDiagnosticsView";
 import { SessionsSidebar } from "./components/SessionsSidebar";
@@ -47,8 +46,6 @@ export const App: React.FC = () => {
   const [findFocusToken, setFindFocusToken] = useState(0);
   const [newSessionOpen, setNewSessionOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [jobsModalOpen, setJobsModalOpen] = useState(false);
-  const [jobsModalInitialId, setJobsModalInitialId] = useState<string | null>(null);
   const [inspector, setInspector] = useState<InspectorState | null>(null);
   const [remoteRunning, setRemoteRunning] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
@@ -73,7 +70,6 @@ export const App: React.FC = () => {
         draft: "",
         pendingImages: [],
         pendingTerminals: [],
-        pendingFiles: [],
       }),
       restoreDraftSnapshot: () => {},
       resetDraft: () => {},
@@ -97,12 +93,10 @@ export const App: React.FC = () => {
     },
     onAllTabsClosed: () => {
       setFindOpen(false);
-      setJobsModalOpen(false);
       bridgeRef.current.resetWorkbench();
     },
     onClearThreadOverlays: () => {
       setFindOpen(false);
-      setJobsModalOpen(false);
     },
     onUnwindDraft: (text) => bridgeRef.current.onUnwindDraft(text),
     onError: setBannerError,
@@ -146,7 +140,7 @@ export const App: React.FC = () => {
     composer.replaceDraftAndFocus(text, false);
   bridgeRef.current.insertSpokenText = composer.insertSpokenText;
 
-  const { setAgentsOpen } = workbench;
+  const { setAgentsOpen, openWorkbenchKind } = workbench;
 
   const handleOpenNewSession = useCallback(() => setNewSessionOpen(true), []);
   const handleOpenFind = useCallback(() => {
@@ -163,10 +157,12 @@ export const App: React.FC = () => {
     });
   }, []);
   const handleCloseFind = useCallback(() => setFindOpen(false), []);
-  const handleOpenJobs = useCallback((job?: JobSummary) => {
-    setJobsModalInitialId(job?.id ?? null);
-    setJobsModalOpen(true);
-  }, []);
+  const handleOpenJobs = useCallback(
+    (job?: JobSummary) => {
+      openWorkbenchKind("jobs", job?.id ?? undefined);
+    },
+    [openWorkbenchKind]
+  );
   const handleToggleNav = useCallback(
     (target: "stats" | "memories" | "diagnostics") => {
       setNav((prev) => (prev === target ? "sessions" : target));
@@ -176,6 +172,35 @@ export const App: React.FC = () => {
   const handleOpenSettings = useCallback((tab: SettingsTab) => {
     setSettingsTab(tab);
   }, []);
+  const activeWorkbenchKind: WorkbenchKind | null =
+    nav === "sessions" && workbench.agentsOpen
+      ? (workbench.workbenchTabs.find((t) => t.id === workbench.activeWorkbenchTabId) ??
+          workbench.workbenchTabs[0])?.kind ?? null
+      : null;
+
+  const handleToggleActivityWorkbench = useCallback(
+    (kind: WorkbenchKind) => {
+      if (nav === "sessions" && workbench.agentsOpen && activeWorkbenchKind === kind) {
+        workbench.setAgentsOpen(false);
+        return;
+      }
+      if (kind === "diffs") {
+        void workbench.refreshGitStatus();
+      }
+      if (kind === "terminal") {
+        const existing = workbench.workbenchTabs.find((t) => t.kind === "terminal");
+        if (existing) {
+          setNav("sessions");
+          workbench.setAgentsOpen(true);
+          workbench.setActiveWorkbenchTabId(existing.id);
+          return;
+        }
+      }
+      workbench.openWorkbenchKind(kind);
+    },
+    [activeWorkbenchKind, nav, workbench]
+  );
+
   const handleToggleAgents = useCallback(() => {
     setAgentsOpen((v) => !v);
   }, [setAgentsOpen]);
@@ -238,8 +263,6 @@ export const App: React.FC = () => {
     setSettingsTab,
     inspectorOpen: Boolean(inspector),
     onCloseInspector: handleCloseInspector,
-    jobsModalOpen,
-    setJobsModalOpen,
     newSessionOpen,
     setNewSessionOpen,
     onToggleSidebar: layout.toggleSidebar,
@@ -299,7 +322,10 @@ export const App: React.FC = () => {
         <ActivityBar
           nav={nav}
           sidebarOpen={layout.sidebarOpen}
+          activeWorkbenchKind={activeWorkbenchKind}
           hasWaitingTabs={sessionTabs.hasWaitingTabs}
+          activeAgentsCount={sessionTabs.activeAgentsCount}
+          waitingAgentsCount={sessionTabs.waitingAgentsCount}
           gitDirtyCount={workbench.gitStatus?.dirty ?? 0}
           hasWorkspace={Boolean(opened?.session.workspace)}
           runningJobsCount={sessionTabs.runningJobsCount}
@@ -316,13 +342,7 @@ export const App: React.FC = () => {
             }
           }}
           onNewSession={handleOpenNewSession}
-          onOpenGit={() => {
-            void workbench.refreshGitStatus();
-            workbench.openWorkbenchKind(
-              (workbench.gitStatus?.dirty ?? 0) > 0 ? "diffs" : "files"
-            );
-          }}
-          onOpenJobs={() => handleOpenJobs()}
+          onToggleWorkbench={handleToggleActivityWorkbench}
           onClickDiagnostics={() => handleToggleNav("diagnostics")}
           onClickStats={() => handleToggleNav("stats")}
           onClickMemories={() => handleToggleNav("memories")}
@@ -607,6 +627,10 @@ export const App: React.FC = () => {
             onAttachTerminal={
               sessionTabs.isLive ? composer.attachTerminalSnapshot : undefined
             }
+            sessionId={opened.session.id}
+            jobs={metadata?.jobs ?? []}
+            onRefreshJobs={() => sessionTabs.refreshActiveThread()}
+            onError={setBannerError}
           />
         )}
 
@@ -673,21 +697,6 @@ export const App: React.FC = () => {
               void sessionTabs.handleJumpToSequenceInThread(sid, tid, seq)
             }
             onClose={() => setPaletteOpen(false)}
-          />
-        )}
-
-        {jobsModalOpen && opened && (
-          <JobsModal
-            sessionId={opened.session.id}
-            jobs={metadata?.jobs ?? []}
-            mode={opened.mode}
-            initialJobId={jobsModalInitialId}
-            onRefresh={() => sessionTabs.refreshActiveThread()}
-            onError={(msg) => setBannerError(msg)}
-            onClose={() => {
-              setJobsModalOpen(false);
-              setJobsModalInitialId(null);
-            }}
           />
         )}
       </div>

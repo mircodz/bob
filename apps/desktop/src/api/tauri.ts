@@ -120,11 +120,25 @@ export interface McpServerViewDto {
   message: string | null;
 }
 
+export interface McpPresetDto {
+  name: string;
+  label: string;
+  description: string;
+  transport: "stdio" | "http";
+  command: string;
+  args: string[];
+  url: string | null;
+  command_available: boolean;
+  already_configured: boolean;
+  requires_setup: boolean;
+}
+
 export interface McpSnapshotDto {
   global_config_path: string;
   project_config_path: string | null;
   has_live_session: boolean;
   servers: McpServerViewDto[];
+  presets?: McpPresetDto[];
 }
 
 export interface SaveMcpServerInput {
@@ -178,6 +192,7 @@ export interface LspPresetDto {
   command_available: boolean;
   detected_in_workspace: boolean;
   already_configured: boolean;
+  note?: string | null;
 }
 
 export interface LspSnapshotDto {
@@ -254,6 +269,20 @@ function resolveHostForSession(
 
 function resolveHostForSidebar(explicitHostId?: string | null): string | null {
   return normalizeHostId(explicitHostId ?? activeSidebarHostId);
+}
+
+export type NotificationStatus =
+  | "authorized"
+  | "denied"
+  | "not_determined"
+  | "fallback"
+  | "supported";
+
+export interface SendNotificationOptions {
+  urgent?: boolean;
+  sound?: boolean;
+  onlyWhenUnfocused?: boolean;
+  force?: boolean;
 }
 
 export const api = {
@@ -393,6 +422,16 @@ export const api = {
       hostId: resolveHostForSession(null, hostId),
       threadId,
       sequence,
+    }),
+
+  getToolInput: (
+    operationId: string,
+    sessionId?: string | null,
+    hostId?: string | null
+  ) =>
+    invoke<unknown>("get_tool_input", {
+      hostId: resolveHostForSession(sessionId, hostId),
+      operationId,
     }),
 
   getToolOutput: (operationId: string, hostId?: string | null) =>
@@ -944,8 +983,26 @@ export const api = {
       handler(event.payload)
     ),
 
-  sendNotification: (title: string, body: string, urgent = false) =>
-    invoke<void>("send_notification", { title, body, urgent }),
+  getNotificationStatus: () => invoke<NotificationStatus>("get_notification_status"),
+
+  openNotificationSettings: () => invoke<void>("open_notification_settings"),
+
+  sendNotification: (
+    title: string,
+    body: string,
+    options: boolean | SendNotificationOptions = false
+  ) => {
+    const opts: SendNotificationOptions =
+      typeof options === "boolean" ? { urgent: options } : options;
+    return invoke<boolean>("send_notification", {
+      title,
+      body,
+      urgent: opts.urgent ?? false,
+      sound: opts.sound ?? true,
+      onlyWhenUnfocused: opts.onlyWhenUnfocused ?? false,
+      force: opts.force ?? false,
+    });
+  },
 
   ptySpawn: (
     id: string,

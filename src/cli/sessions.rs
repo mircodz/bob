@@ -154,11 +154,7 @@ async fn read_page(
     .context("session catalog reader stopped")?
 }
 
-pub async fn pick_session(
-    database: &Path,
-    workspace: &Path,
-    terminal_titles: bool,
-) -> Result<SessionSelection> {
+pub async fn pick_session(database: &Path, workspace: &Path) -> Result<SessionSelection> {
     if !database.try_exists()? {
         return Ok(SessionSelection::New);
     }
@@ -186,7 +182,6 @@ pub async fn pick_session(
             lists,
             Scope::Local,
             "Bob · Resume session",
-            terminal_titles,
         )
         .await?
         {
@@ -200,7 +195,6 @@ pub async fn pick_remote_session(
     session: std::sync::Arc<bob_p2p::P2pSession>,
     workspace: Option<&str>,
     machine_name: &str,
-    terminal_titles: bool,
 ) -> Result<Option<SessionId>> {
     let source = PageSource::Remote(session);
     let initial_scope = if workspace.is_some() {
@@ -224,15 +218,7 @@ pub async fn pick_remote_session(
     let mut lists = [SessionList::default(), SessionList::default()];
     lists[initial_scope.index()].accept(0, Ok(page));
     let title = format!("Bob · @{machine_name} · Resume session");
-    run_picker(
-        source,
-        &workspace_path,
-        lists,
-        initial_scope,
-        &title,
-        terminal_titles,
-    )
-    .await
+    run_picker(source, &workspace_path, lists, initial_scope, &title).await
 }
 
 #[derive(Default)]
@@ -357,11 +343,10 @@ async fn run_picker(
     mut lists: [SessionList; 2],
     initial_scope: Scope,
     title: &str,
-    terminal_titles: bool,
 ) -> Result<Option<SessionId>> {
     use ratatui::Terminal;
 
-    let mut restore = crate::tui::TerminalGuard::activate_with_titles(terminal_titles)?;
+    let mut restore = crate::tui::TerminalGuard::activate_with_titles(true)?;
     let mut terminal = Terminal::new(crate::tui::output())?;
     restore.set_title(terminal.backend_mut(), title);
     let mut events = restore.events();

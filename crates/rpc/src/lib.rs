@@ -222,6 +222,11 @@ pub enum RpcRequest {
         session_id: Option<String>,
         job_id: String,
     },
+    BackgroundThread {
+        #[serde(default)]
+        session_id: Option<String>,
+        thread_id: String,
+    },
     DecideApproval {
         #[serde(default)]
         session_id: Option<String>,

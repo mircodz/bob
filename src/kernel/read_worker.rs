@@ -1,8 +1,8 @@
 use crate::kernel::{
     ApprovalOptions, ArtifactId, AttachmentData, CommandId, ContextSnapshot, ControlSnapshot,
     Executor, JobId, JobSummary, MetadataSnapshot, ModelCatalogEntry, OperationId, QueueSnapshot,
-    QueuedInput, SessionId, SessionPage, SessionQuery, SessionSnapshot, TextPage, ThreadId,
-    ToolDescriptor, UsageSnapshot, View,
+    QueuedInput, RequestSpec, SessionId, SessionPage, SessionQuery, SessionSnapshot, TextPage,
+    ThreadId, ToolDescriptor, UsageSnapshot, View,
 };
 use anyhow::{ensure, Context};
 use rusqlite::{params, Connection, OpenFlags};
@@ -65,6 +65,7 @@ enum Input {
         usize,
         oneshot::Sender<anyhow::Result<String>>,
     ),
+    RequestManifest(ArtifactId, oneshot::Sender<anyhow::Result<RequestSpec>>),
     Attachment(ArtifactId, oneshot::Sender<anyhow::Result<AttachmentData>>),
     Jobs(SessionId, oneshot::Sender<anyhow::Result<Vec<JobSummary>>>),
     Queue(ThreadId, oneshot::Sender<anyhow::Result<Vec<QueuedInput>>>),
@@ -176,6 +177,10 @@ impl Reader {
                     Input::Artifact(id, offset, limit, reply) => {
                         if reply.is_closed() { continue; }
                         let _ = reply.send(store.artifact_page(&id, offset, limit));
+                    }
+                    Input::RequestManifest(id, reply) => {
+                        if reply.is_closed() { continue; }
+                        let _ = reply.send(crate::kernel::store::load_request_manifest(&store.db, &id));
                     }
                     Input::Attachment(id, reply) => {
                         if reply.is_closed() { continue; }
@@ -390,6 +395,12 @@ impl Reader {
     ) -> anyhow::Result<String> {
         let (tx, rx) = oneshot::channel();
         self.tx.send(Input::Artifact(id, offset, limit, tx)).await?;
+        rx.await?
+    }
+
+    pub(crate) async fn request_manifest(&self, id: ArtifactId) -> anyhow::Result<RequestSpec> {
+        let (tx, rx) = oneshot::channel();
+        self.tx.send(Input::RequestManifest(id, tx)).await?;
         rx.await?
     }
 

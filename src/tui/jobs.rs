@@ -116,15 +116,18 @@ impl super::Pane {
     }
 }
 
-pub(super) fn panel_lines(jobs: &[JobSummary], width: usize) -> Vec<Line<'static>> {
-    let jobs: Vec<_> = jobs
-        .iter()
+pub(super) fn running_shell_jobs(jobs: &[JobSummary]) -> Vec<&JobSummary> {
+    jobs.iter()
         .filter(|job| {
             job.kind == JobKind::Shell
                 && job.background
                 && matches!(job.state, JobState::Running | JobState::Stopping)
         })
-        .collect();
+        .collect()
+}
+
+pub(super) fn panel_lines(jobs: &[JobSummary], width: usize) -> Vec<Line<'static>> {
+    let jobs = running_shell_jobs(jobs);
     if jobs.is_empty() || width == 0 {
         return Vec::new();
     }

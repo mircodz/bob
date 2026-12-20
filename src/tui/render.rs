@@ -153,7 +153,6 @@ fn thinking_rows_with_indent(
     let identity = AnchorId::Thinking(sequence);
     let hit = HitAction::Thinking(sequence);
     let dim = text().fg(Palette::DIM());
-    let italic = dim.add_modifier(Modifier::ITALIC);
     let row = |line: usize, offset: usize, content: Line<'static>| Row {
         anchor: Anchor {
             identity: identity.clone(),
@@ -178,10 +177,20 @@ fn thinking_rows_with_indent(
     }
     let body_indent = " ".repeat(indent as usize + 2);
     let body_width = width.saturating_sub(BAND_INSET * 2 + indent + 4).max(1) as usize;
-    for (line, source) in safe(thinking).lines().enumerate() {
-        for (offset, mut content) in
-            prose_wrap(&Line::styled(source.to_owned(), italic), body_width)
-        {
+    for (line, rendered) in markdown::markdown(thinking).into_iter().enumerate() {
+        let styled = Line::from(
+            rendered
+                .spans
+                .into_iter()
+                .map(|mut span| {
+                    if span.style.fg.is_none() || span.style.fg == Some(Palette::TEXT()) {
+                        span.style = span.style.fg(Palette::DIM()).add_modifier(Modifier::ITALIC);
+                    }
+                    span
+                })
+                .collect::<Vec<_>>(),
+        );
+        for (offset, mut content) in prose_wrap(&styled, body_width) {
             content.spans.insert(0, Span::raw(body_indent.clone()));
             rows.push(row(line + 1, offset, content));
         }
@@ -395,7 +404,7 @@ fn append_notice(rows: &mut Vec<Row>, notice: &state::Notice, width: u16) {
             id: notice.id,
             sequence: notice.sequence,
         },
-        safe(&clipped(&notice.text, 2000))
+        safe(&notice.text)
             .lines()
             .map(|line| Line::styled(line.to_owned(), text()))
             .chain(std::iter::once(Line::default()))
@@ -949,8 +958,11 @@ fn entry_rows_with_attempt(
                     .filter(|n| !n.trim().is_empty())
                     .map(|n| safe(n).split_whitespace().collect::<Vec<_>>().join(" "))
                     .unwrap_or_default();
+                let is_task_job = entry.text.starts_with("Task job ");
                 let mut lines = vec![header(
-                    if label.is_empty() {
+                    if is_task_job && label.is_empty() {
+                        "Task batch".into()
+                    } else if label.is_empty() {
                         "Agent report".into()
                     } else {
                         verb.into()
@@ -958,10 +970,24 @@ fn entry_rows_with_attempt(
                     op_state,
                     label,
                 )];
-                lines.extend(markdown::markdown(body).into_iter().map(|mut line| {
-                    line.spans.insert(0, Span::raw("  "));
-                    line
-                }));
+                let cleaned = body
+                    .split("\nUse job_output with id=")
+                    .next()
+                    .unwrap_or(body)
+                    .trim();
+                let formatted = if is_task_job {
+                    output_style::format_task_job_markdown(cleaned)
+                } else {
+                    None
+                };
+                lines.extend(
+                    markdown::markdown(formatted.as_deref().unwrap_or(cleaned))
+                        .into_iter()
+                        .map(|mut line| {
+                            line.spans.insert(0, Span::raw("  "));
+                            line
+                        }),
+                );
                 lines
             } else if let Some(sender) = &entry.sender {
                 let name = sender
@@ -1195,12 +1221,30 @@ fn entry_rows_with_attempt(
             Style::default().fg(Palette::DIM()),
         ));
     }
+    let row_hit = if kind == EntryKind::AgentStarted {
+        entry
+            .text
+            .rsplit_once('(')
+            .and_then(|(_, rest)| rest.strip_suffix(')'))
+            .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+            .and_then(|id| {
+                pane.view
+                    .as_ref()?
+                    .threads
+                    .iter()
+                    .find(|t| t.id.0 == id)
+                    .map(|t| HitAction::Thread(t.id.clone()))
+            })
+            .unwrap_or(HitAction::Entry(entry.sequence))
+    } else {
+        HitAction::Entry(entry.sequence)
+    };
     append(
         &mut rows,
         entry.sequence,
         lines,
         band,
-        HitAction::Entry(entry.sequence),
+        row_hit.clone(),
         width,
     );
     append(
@@ -1208,7 +1252,7 @@ fn entry_rows_with_attempt(
         entry.sequence,
         vec![Line::default()],
         false,
-        HitAction::Entry(entry.sequence),
+        row_hit,
         width,
     );
     rows
@@ -1327,6 +1371,15 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
     let job_lines = app
         .pane()
         .map(|pane| jobs::panel_lines(&pane.jobs, panel_width))
+        .unwrap_or_default();
+    let running_job_ids: Vec<bob::kernel::JobId> = app
+        .pane()
+        .map(|pane| {
+            jobs::running_shell_jobs(&pane.jobs)
+                .into_iter()
+                .map(|job| job.id.clone())
+                .collect()
+        })
         .unwrap_or_default();
     let queue_lines = app
         .pane()
@@ -1478,14 +1531,25 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
                 {
                     Some(cache) => cache,
                     None => {
+                        let job_meta = match &inspector.target {
+                            InspectionTarget::Job(id) => {
+                                pane.jobs.iter().find(|job| &job.id == id).cloned()
+                            }
+                            _ => None,
+                        };
                         let mut lines = vec![
                             Line::styled(safe(&inspector.title), bold()),
                             Line::styled(
-                                if matches!(
+                                if matches!(inspector.target, InspectionTarget::Job(_)) {
+                                    format!(
+                                        "Bytes {}–{} of {} · ↑/↓ scroll · n/p pages · r refresh · Esc closes",
+                                        inspector.offset,
+                                        inspector.offset + inspector.text.len(),
+                                        inspector.total
+                                    )
+                                } else if matches!(
                                     inspector.target,
-                                    InspectionTarget::Entry(_)
-                                        | InspectionTarget::ToolOutput(_)
-                                        | InspectionTarget::Job(_)
+                                    InspectionTarget::Entry(_) | InspectionTarget::ToolOutput(_)
                                 ) {
                                     format!(
                                         "Bytes {}–{} of {} · ↑/↓ scroll · n/p pages · Esc closes",
@@ -1502,32 +1566,75 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
                                 },
                                 Style::default().fg(Palette::DIM()),
                             ),
-                            Line::default(),
                         ];
-                        let style = match &inspector.target {
-                            InspectionTarget::ToolOutput(id) => pane
-                                .view
-                                .as_ref()
-                                .and_then(|view| {
-                                    view.entries.iter().find_map(|entry| {
-                                        entry.tool.as_ref().filter(|tool| &tool.id == id)
+                        if let Some(job) = &job_meta {
+                            if job.kind == bob::kernel::JobKind::Shell {
+                                let mut cmd_spans =
+                                    vec![Span::styled("$ ", Style::default().fg(Palette::DIM()))];
+                                cmd_spans.extend(bob::ui::highlight::highlight_line(
+                                    &safe(&job.title),
+                                    "sh",
+                                ));
+                                lines.push(Line::from(cmd_spans));
+                            } else {
+                                lines.push(Line::styled(
+                                    safe(&job.title),
+                                    Style::default().fg(Palette::DIM()),
+                                ));
+                            }
+                        }
+                        lines.push(Line::default());
+                        let (style, rendered_text): (
+                            Option<output_style::Kind>,
+                            std::borrow::Cow<'_, str>,
+                        ) = match &inspector.target {
+                            InspectionTarget::ToolOutput(id) => (
+                                pane.view
+                                    .as_ref()
+                                    .and_then(|view| {
+                                        view.entries.iter().find_map(|entry| {
+                                            entry.tool.as_ref().filter(|tool| &tool.id == id)
+                                        })
                                     })
-                                })
-                                .map(|tool| {
-                                    output_style::kind(
-                                        &tool.name,
-                                        &tool.input_preview,
-                                        &inspector.text,
+                                    .map(|tool| {
+                                        output_style::kind(
+                                            &tool.name,
+                                            &tool.input_preview,
+                                            &inspector.text,
+                                        )
+                                    }),
+                                std::borrow::Cow::Borrowed(inspector.text.as_str()),
+                            ),
+                            InspectionTarget::Job(_) => match job_meta.as_ref().map(|j| j.kind) {
+                                Some(bob::kernel::JobKind::Task) => {
+                                    let formatted =
+                                        output_style::format_task_job_markdown(&inspector.text);
+                                    (
+                                        Some(output_style::Kind::Markdown),
+                                        formatted.map_or(
+                                            std::borrow::Cow::Borrowed(inspector.text.as_str()),
+                                            std::borrow::Cow::Owned,
+                                        ),
                                     )
-                                }),
-                            _ => None,
+                                }
+                                Some(bob::kernel::JobKind::Shell) => (
+                                    Some(output_style::kind(
+                                        "bash",
+                                        &serde_json::Value::Null,
+                                        &inspector.text,
+                                    )),
+                                    std::borrow::Cow::Borrowed(inspector.text.as_str()),
+                                ),
+                                _ => (None, std::borrow::Cow::Borrowed(inspector.text.as_str())),
+                            },
+                            _ => (None, std::borrow::Cow::Borrowed(inspector.text.as_str())),
                         };
                         match style.filter(|_| !inspector.pending) {
                             Some(style) => {
-                                lines.extend(output_style::lines(&style, &inspector.text))
+                                lines.extend(output_style::lines(&style, rendered_text.as_ref()))
                             }
                             None => lines.extend(
-                                safe(&inspector.text)
+                                safe(rendered_text.as_ref())
                                     .lines()
                                     .map(|line| Line::styled(line.to_owned(), text())),
                             ),
@@ -1753,18 +1860,24 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
         );
     }
     if jobs_height > 0 {
+        let jobs_y = prompt_bottom + todos_height;
         frame.render_widget(
             Paragraph::new(job_lines).style(text()),
             inset(
-                Rect::new(
-                    main.x,
-                    prompt_bottom + todos_height,
-                    main.width,
-                    jobs_height,
-                ),
+                Rect::new(main.x, jobs_y, main.width, jobs_height),
                 BAND_INSET,
             ),
         );
+        for (idx, job_id) in running_job_ids
+            .into_iter()
+            .take(jobs_height.saturating_sub(1) as usize)
+            .enumerate()
+        {
+            hits.push(Hit {
+                area: Rect::new(main.x, jobs_y + 1 + idx as u16, main.width, 1),
+                action: HitAction::Job(job_id),
+            });
+        }
     }
     if queue_height > 0 {
         frame.render_widget(
@@ -2111,15 +2224,17 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
                     text().fg(Palette::ACCENT()),
                 ));
             } else if let Some(context) = app.pane().and_then(|pane| pane.context.as_ref()) {
+                let pct = context.budget.estimated_input_tokens.saturating_mul(100)
+                    / context.budget.context_window.max(1);
+                let color = if pct >= 85 {
+                    Palette::ERROR()
+                } else if pct >= 65 {
+                    Palette::WARN()
+                } else {
+                    Palette::DIM()
+                };
                 spans.push(separator());
-                spans.push(Span::styled(
-                    format!(
-                        "ctx {}%",
-                        context.budget.estimated_input_tokens.saturating_mul(100)
-                            / context.budget.context_window.max(1)
-                    ),
-                    text().fg(Palette::DIM()),
-                ));
+                spans.push(Span::styled(format!("ctx {pct}%"), text().fg(color)));
             }
             if let Some((model_label, effort_label)) = status_model_badge(app) {
                 spans.push(separator());
@@ -2154,6 +2269,26 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
                     Health::Indexing(None) => ("◐", name, Palette::WARN()),
                     Health::Ready => ("●", name, Palette::OK()),
                     Health::Failed(_) => ("●", name, Palette::ERROR()),
+                };
+                tail_spans.push(separator());
+                tail_spans.push(Span::styled(
+                    format!("{glyph} {}", safe(&label)),
+                    text().fg(color),
+                ));
+            }
+        } else if let Some(handle) = &app.handle {
+            for server in handle.remote_lsp_statuses() {
+                let (glyph, label, color) = match server.state.as_str() {
+                    "starting" => ("○", server.name, Palette::DIM()),
+                    "indexing" => match server.progress {
+                        Some(percent) => {
+                            ("◐", format!("{} {percent}%", server.name), Palette::WARN())
+                        }
+                        None => ("◐", server.name, Palette::WARN()),
+                    },
+                    "ready" => ("●", server.name, Palette::OK()),
+                    "failed" => ("●", server.name, Palette::ERROR()),
+                    _ => continue,
                 };
                 tail_spans.push(separator());
                 tail_spans.push(Span::styled(
@@ -2533,13 +2668,18 @@ fn status_model_badge(app: &App) -> Option<(String, Option<&'static str>)> {
         .filter(|m| !m.is_empty())
         .or(app.model.as_deref())
         .filter(|m| !m.is_empty())?;
-    let single_provider = app.provider.as_ref().and_then(|provider| {
-        let models = provider.models();
+    let single_provider = {
+        let local_models = app.provider.as_ref().map(|provider| provider.models());
+        let models: &[bob::kernel::ModelInfo] = match local_models.as_deref() {
+            Some(models) if !models.is_empty() => models,
+            _ => &app.remote_models,
+        };
         let mut iter = models.iter().map(|m| m.id.split_once(':'));
-        let (first, _) = iter.next()??;
-        (!first.is_empty() && iter.all(|pair| matches!(pair, Some((p, _)) if p == first)))
-            .then(|| first.to_owned())
-    });
+        iter.next().flatten().and_then(|(first, _)| {
+            (!first.is_empty() && iter.all(|pair| matches!(pair, Some((p, _)) if p == first)))
+                .then(|| first.to_owned())
+        })
+    };
     let display = single_provider
         .as_deref()
         .and_then(|prefix| raw_model.strip_prefix(prefix)?.strip_prefix(':'))

@@ -98,6 +98,7 @@ impl SessionHost {
                         root: p.root,
                         command_available: p.installed,
                         detected_in_workspace: p.detected_in_workspace,
+                        note: p.note,
                     })
                     .collect()
             } else {

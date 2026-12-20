@@ -1,4 +1,4 @@
-use crate::host::dto::{McpServerViewDto, McpSnapshotDto, SaveMcpServerInput};
+use crate::host::dto::{McpPresetDto, McpServerViewDto, McpSnapshotDto, SaveMcpServerInput};
 use crate::host::sessions::{LiveSessionInfo, SessionHost};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
@@ -51,6 +51,7 @@ impl SessionHost {
                 .map(|s| (s.name.clone(), s))
                 .collect();
 
+            let configured_names: HashSet<String> = merged.iter().map(|s| s.name.clone()).collect();
             let servers = merged
                 .into_iter()
                 .map(|cfg| {
@@ -92,11 +93,14 @@ impl SessionHost {
                 })
                 .collect();
 
+            let presets = build_mcp_presets(&configured_names);
+
             Ok(McpSnapshotDto {
                 global_config_path: global_path.display().to_string(),
                 project_config_path: project_path.map(|p| p.display().to_string()),
                 has_live_session,
                 servers,
+                presets,
             })
         })
         .await
@@ -280,4 +284,96 @@ impl SessionHost {
         }
         Ok(())
     }
+}
+
+fn build_mcp_presets(configured_names: &HashSet<String>) -> Vec<McpPresetDto> {
+    struct Spec {
+        name: &'static str,
+        label: &'static str,
+        description: &'static str,
+        transport: &'static str,
+        command: &'static str,
+        args: &'static [&'static str],
+        url: Option<&'static str>,
+        requires_setup: bool,
+    }
+    const SPECS: &[Spec] = &[
+        Spec {
+            name: "playwright",
+            label: "Playwright Browser",
+            description: "Control Chromium for UI testing, screenshots, console & network logs",
+            transport: "stdio",
+            command: "npx",
+            args: &["-y", "@playwright/mcp@latest"],
+            url: None,
+            requires_setup: false,
+        },
+        Spec {
+            name: "chrome-devtools",
+            label: "Chrome DevTools",
+            description: "Inspect live Chrome tabs, DOM, console, performance & network",
+            transport: "stdio",
+            command: "npx",
+            args: &["-y", "chrome-devtools-mcp@latest"],
+            url: None,
+            requires_setup: false,
+        },
+        Spec {
+            name: "context7",
+            label: "Context7 Docs",
+            description: "Fetch up-to-date library and framework documentation on demand",
+            transport: "stdio",
+            command: "npx",
+            args: &["-y", "@upstash/context7-mcp"],
+            url: None,
+            requires_setup: false,
+        },
+        Spec {
+            name: "github",
+            label: "GitHub",
+            description: "Repositories, pull requests, issues, code search & Actions",
+            transport: "http",
+            command: "",
+            args: &[],
+            url: Some("https://api.githubcopilot.com/mcp/"),
+            requires_setup: true,
+        },
+        Spec {
+            name: "postgres",
+            label: "PostgreSQL",
+            description: "Read-only schema inspection and SQL queries",
+            transport: "stdio",
+            command: "npx",
+            args: &[
+                "-y",
+                "@modelcontextprotocol/server-postgres",
+                "postgresql://localhost/mydb",
+            ],
+            url: None,
+            requires_setup: true,
+        },
+    ];
+
+    SPECS
+        .iter()
+        .map(|spec| {
+            let command_available = if spec.transport == "http" {
+                true
+            } else {
+                crate::core::lsp::is_command_available(spec.command)
+            };
+            McpPresetDto {
+                name: spec.name.to_string(),
+                label: spec.label.to_string(),
+                description: spec.description.to_string(),
+                transport: spec.transport.to_string(),
+                command: spec.command.to_string(),
+                args: spec.args.iter().map(|s| (*s).to_string()).collect(),
+                url: spec.url.map(str::to_string),
+                command_available,
+                already_configured: configured_names.contains(spec.name),
+                requires_setup: spec.requires_setup,
+            }
+        })
+        .collect()
 }

@@ -151,6 +151,37 @@ mod tests {
     }
 
     #[test]
+    fn multiline_up_down_and_line_editing_preserve_history_at_edges() {
+        let mut draft = Draft::default();
+        draft.insert("earlier");
+        draft.clear();
+        draft.insert("alpha beta\ngamma\ndelta epsilon");
+        // Cursor is at end of line 3; Up moves to line 2 end (clamped), Up moves to line 1 col 5, Up hits history.
+        draft.key(key(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(&draft.text[draft.cursor..], "\ndelta epsilon");
+        draft.key(key(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(&draft.text[..draft.cursor], "alpha");
+        draft.key(key(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(draft.text, "earlier");
+        draft.key(key(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(draft.text, "alpha beta\ngamma\ndelta epsilon");
+        // Home / End and Ctrl+A / Ctrl+E stay on the current line.
+        draft.key(key(KeyCode::Home, KeyModifiers::NONE));
+        assert_eq!(&draft.text[draft.cursor..], "delta epsilon");
+        draft.key(key(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert_eq!(draft.cursor, draft.text.len());
+        // Move to middle of line 2 and verify Ctrl+K and Ctrl+U operate line-locally.
+        draft.key(key(KeyCode::Up, KeyModifiers::NONE));
+        draft.key(key(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        draft.key(key(KeyCode::Right, KeyModifiers::NONE));
+        draft.key(key(KeyCode::Right, KeyModifiers::NONE));
+        draft.key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert_eq!(draft.text, "alpha beta\nga\ndelta epsilon");
+        draft.key(key(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(draft.text, "alpha beta\n\ndelta epsilon");
+    }
+
+    #[test]
     fn multiline_paste_is_compact_but_resolves_and_survives_history() {
         let mut draft = Draft::default();
         draft.insert("before ");

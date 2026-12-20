@@ -301,6 +301,24 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
 }
 
 fn run_desktop() -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut bundles = vec![std::path::PathBuf::from("/Applications/bob.app")];
+        if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+            bundles.push(home.join("Applications/bob.app"));
+        }
+        if let Some(bundle) = bundles.into_iter().find(|path| path.is_dir()) {
+            std::process::Command::new("open")
+                .arg(&bundle)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .with_context(|| format!("launch {}", bundle.display()))?;
+            return Ok(());
+        }
+    }
+
     let executable = std::env::current_exe().context("locate the running bob")?;
     let directory = executable
         .parent()

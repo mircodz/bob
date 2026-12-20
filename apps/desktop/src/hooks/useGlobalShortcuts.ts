@@ -48,8 +48,6 @@ interface UseGlobalShortcutsParams {
   setSettingsTab: React.Dispatch<React.SetStateAction<SettingsTab | null>>;
   inspectorOpen: boolean;
   onCloseInspector: () => void;
-  jobsModalOpen: boolean;
-  setJobsModalOpen: React.Dispatch<React.SetStateAction<boolean>>;
   newSessionOpen: boolean;
   setNewSessionOpen: React.Dispatch<React.SetStateAction<boolean>>;
   onToggleSidebar: () => void;
@@ -76,8 +74,6 @@ export function useGlobalShortcuts({
   setSettingsTab,
   inspectorOpen,
   onCloseInspector,
-  jobsModalOpen,
-  setJobsModalOpen,
   newSessionOpen,
   setNewSessionOpen,
   onToggleSidebar,
@@ -173,10 +169,11 @@ export function useGlobalShortcuts({
       }
       if (!inTerminal && (e.metaKey || e.ctrlKey) && !e.altKey && key === "v") {
         const active = document.activeElement;
-        const inComposer = active === textareaRef.current;
+        const inComposer = textareaRef.current?.containsElement(active) ?? false;
         const inOtherInput =
           active instanceof HTMLInputElement ||
-          (active instanceof HTMLTextAreaElement && !inComposer);
+          (active instanceof HTMLTextAreaElement && !inComposer) ||
+          (active instanceof HTMLElement && active.isContentEditable && !inComposer);
         if (!inOtherInput && openedRef.current?.mode === "live") {
           // Inside the composer, let the OS native paste shortcut (Cmd+V on macOS,
           // Ctrl+V on Windows/Linux) flow to <textarea onPaste> so plain-text undo works.
@@ -221,9 +218,6 @@ export function useGlobalShortcuts({
         } else if (inspectorOpen) {
           e.preventDefault();
           onCloseInspector();
-        } else if (jobsModalOpen) {
-          e.preventDefault();
-          setJobsModalOpen(false);
         } else if (newSessionOpen) {
           e.preventDefault();
           setNewSessionOpen(false);
@@ -249,7 +243,8 @@ export function useGlobalShortcuts({
       }
       if (
         active instanceof HTMLInputElement ||
-        active instanceof HTMLTextAreaElement
+        active instanceof HTMLTextAreaElement ||
+        (active instanceof HTMLElement && active.isContentEditable)
       ) {
         return;
       }
@@ -286,7 +281,6 @@ export function useGlobalShortcuts({
     inspectorOpen,
     isLive,
     isThreadBusy,
-    jobsModalOpen,
     nav,
     newSessionOpen,
     onAddImageFiles,
@@ -309,7 +303,6 @@ export function useGlobalShortcuts({
     selectedThreadId,
     setAgentsOpen,
     setFindOpen,
-    setJobsModalOpen,
     setNewSessionOpen,
     setPaletteOpen,
     setPolicyMenuOpen,

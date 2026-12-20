@@ -493,6 +493,22 @@ impl DesktopState {
         )?)
     }
 
+    pub async fn get_tool_input(
+        &self,
+        host_id: Option<String>,
+        operation_id: String,
+    ) -> Result<Value> {
+        if let Some(rid) = remote_host(host_id.as_deref()) {
+            return self
+                .machines
+                .rpc(rid, RpcRequest::GetToolInput { operation_id })
+                .await;
+        }
+        Ok(serde_json::to_value(
+            self.host.get_tool_input(operation_id).await?,
+        )?)
+    }
+
     pub async fn get_tool_output(
         &self,
         host_id: Option<String>,

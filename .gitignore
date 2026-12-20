@@ -4,6 +4,7 @@
 
 # Local conversation state / sessions (private transcripts, churns constantly)
 /.bob/
+.bob.config.toml.lock
 
 # IDE / editor
 *.xcuserstate

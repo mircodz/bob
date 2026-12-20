@@ -1259,19 +1259,30 @@ pub(super) fn tool_with_input_state(
             let limit = if expanded { EXPANDED_OUTPUT } else { PREVIEW };
             let lead = if shell { "  │ " } else { "    " };
             if !source.trim_end().is_empty() {
-                let lines = if !shell {
-                    diff(
-                        &source,
-                        matches!(
-                            tool.name.as_str(),
-                            "edit_file" | "multi_edit" | "write_file" | "create_file"
-                        )
-                        .then(|| arg(input, "path")),
+                let cut = if !failed && !shell && expanded && tool.name == "read_file" {
+                    let trimmed = source.trim_end();
+                    let kind = super::output_style::kind("read_file", input, trimmed);
+                    push_wrapped_counted(
+                        rows,
+                        entry,
+                        super::output_style::lines(&kind, trimmed),
+                        lead,
+                        body_width,
+                        limit,
                     )
-                } else {
-                    None
-                };
-                let cut = if let Some(lines) = lines {
+                } else if let Some(lines) = (!shell)
+                    .then(|| {
+                        diff(
+                            &source,
+                            matches!(
+                                tool.name.as_str(),
+                                "edit_file" | "multi_edit" | "write_file" | "create_file"
+                            )
+                            .then(|| arg(input, "path")),
+                        )
+                    })
+                    .flatten()
+                {
                     push_wrapped_counted(rows, entry, lines, lead, body_width, limit)
                 } else {
                     push_wrapped_counted(
