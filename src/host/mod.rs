@@ -8,6 +8,7 @@ pub mod memory;
 pub mod pty;
 pub mod sessions;
 pub mod workspace;
+pub mod worktree;
 
 pub use auth::{build_provider_auth_status, open_external_url};
 pub use dto::{

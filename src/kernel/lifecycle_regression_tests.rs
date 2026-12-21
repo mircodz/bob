@@ -241,6 +241,7 @@ async fn same_schedule_batch_stop_prevents_child_prepare_execute_and_model_start
                 role: "collaborator",
                 subagent_type: None,
                 model: None,
+                reasoning: None,
                 read_only: false,
                 blocking: false,
                 schema: None,

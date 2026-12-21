@@ -66,12 +66,225 @@ pub(crate) fn stop_child(
     change(tx, Some(target), "agent_stopping", &target.0)?;
     Ok(())
 }
+pub(crate) const SCHEMA_REPAIR_PREFIX: &str = "Structured output repair requested:";
+const MAX_OUTPUT_SCHEMA_BYTES: usize = 32 * 1024;
+
+pub(crate) fn is_read_only_subtype(subtype: Option<&str>) -> bool {
+    subtype
+        .and_then(crate::kernel::child_prompts::specialty)
+        .is_some_and(|spec| spec.read_only)
+}
+
+pub(crate) fn parse_reasoning(
+    value: &Value,
+) -> anyhow::Result<Option<crate::types::ReasoningEffort>> {
+    match value {
+        Value::Null => Ok(None),
+        Value::String(text) => crate::types::ReasoningEffort::parse(text)
+            .map(Some)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "invalid reasoning effort '{text}'; expected off, low, medium, high, or max"
+                )
+            }),
+        _ => anyhow::bail!("reasoning must be a string"),
+    }
+}
+
+fn resolve_child_model(
+    requested: &str,
+    parent_model: &str,
+    models: &[ModelInfo],
+) -> anyhow::Result<String> {
+    let trimmed = requested.trim();
+    ensure!(!trimmed.is_empty(), "model cannot be empty");
+    if models.iter().any(|m| m.id == trimmed) {
+        return Ok(trimmed.to_owned());
+    }
+    if !trimmed.contains(':') {
+        if let Some((provider, _)) = parent_model.split_once(':') {
+            let qualified = format!("{provider}:{trimmed}");
+            if models.iter().any(|m| m.id == qualified) {
+                return Ok(qualified);
+            }
+        }
+    }
+    let sample: Vec<&str> = models.iter().take(12).map(|m| m.id.as_str()).collect();
+    if sample.is_empty() {
+        anyhow::bail!("unsupported model {trimmed}; no advertised models available");
+    }
+    anyhow::bail!(
+        "unsupported model {trimmed}; select an advertised model (e.g. {})",
+        sample.join(", ")
+    );
+}
+
+fn strip_outer_markdown_fence(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    let rest = trimmed.strip_prefix("```")?;
+    let newline = rest.find('\n')?;
+    let lang = rest[..newline].trim();
+    if !lang.is_empty() && !lang.eq_ignore_ascii_case("json") {
+        return None;
+    }
+    let body = &rest[newline + 1..];
+    let inner = body.trim_end().strip_suffix("```")?;
+    Some(inner.trim())
+}
+
+fn extract_last_fenced_json_block(text: &str) -> Option<&str> {
+    let mut best = None;
+    let mut cursor = text;
+    while let Some(start) = cursor.find("```") {
+        let after_open = &cursor[start + 3..];
+        let Some(nl) = after_open.find('\n') else {
+            break;
+        };
+        let lang = after_open[..nl].trim();
+        let body = &after_open[nl + 1..];
+        let Some(close) = body.find("```") else {
+            break;
+        };
+        if lang.is_empty() || lang.eq_ignore_ascii_case("json") {
+            let candidate = body[..close].trim();
+            if !candidate.is_empty() {
+                best = Some(candidate);
+            }
+        }
+        cursor = &body[close + 3..];
+    }
+    best
+}
+
+fn extract_outer_json_slice(text: &str) -> Option<&str> {
+    let obj = text.find('{').zip(text.rfind('}')).filter(|(a, b)| a < b);
+    let arr = text.find('[').zip(text.rfind(']')).filter(|(a, b)| a < b);
+    let (start, end) = match (obj, arr) {
+        (Some(o), Some(a)) => {
+            if o.0 <= a.0 {
+                o
+            } else {
+                a
+            }
+        }
+        (Some(o), None) => o,
+        (None, Some(a)) => a,
+        (None, None) => return None,
+    };
+    Some(text[start..=end].trim())
+}
+
+/// Parses and validates a structured-output child response against `schema_raw`.
+/// Accepts raw JSON, outer markdown code fences, or a fenced/delimited JSON payload
+/// and returns clean, fence-free canonical JSON on success.
+pub(crate) fn extract_and_validate_json(schema_raw: &str, text: &str) -> anyhow::Result<String> {
+    let schema: Value = serde_json::from_str(schema_raw)?;
+    let validator = crate::types::CompiledSchema::compile(&schema).map_err(anyhow::Error::msg)?;
+
+    let trimmed = text.trim();
+    let mut candidates: Vec<&str> = Vec::with_capacity(4);
+    if !trimmed.is_empty() {
+        candidates.push(trimmed);
+    }
+    if let Some(unwrapped) = strip_outer_markdown_fence(trimmed) {
+        candidates.push(unwrapped);
+    }
+    if let Some(fenced) = extract_last_fenced_json_block(trimmed) {
+        if !candidates.contains(&fenced) {
+            candidates.push(fenced);
+        }
+    }
+    if let Some(slice) = extract_outer_json_slice(trimmed) {
+        if !candidates.contains(&slice) {
+            candidates.push(slice);
+        }
+    }
+
+    let mut last_validation_error: Option<anyhow::Error> = None;
+    let mut last_parse_error: Option<anyhow::Error> = None;
+    for candidate in candidates {
+        match serde_json::from_str::<Value>(candidate) {
+            Ok(value) => match validator.validate(&value) {
+                Ok(()) => return Ok(candidate.to_owned()),
+                Err(err) => last_validation_error = Some(anyhow::Error::msg(err)),
+            },
+            Err(err) => {
+                if last_parse_error.is_none() {
+                    last_parse_error =
+                        Some(anyhow::Error::new(err).context("final answer is not JSON"));
+                }
+            }
+        }
+    }
+
+    Err(last_validation_error
+        .or(last_parse_error)
+        .unwrap_or_else(|| anyhow::anyhow!("final answer is empty; expected JSON")))
+}
+
+/// Returns a 1-shot repair notice and user prompt when a structured-output child finishes
+/// with non-conforming output, has remaining request budget, and has not yet retried in
+/// this run.
+pub(crate) fn schema_repair_prompt(
+    tx: &Transaction<'_>,
+    thread: &ThreadId,
+    run: &RunId,
+    text: &str,
+) -> anyhow::Result<Option<(String, String)>> {
+    let schema: Option<String> = tx
+        .query_row(
+            "SELECT output_schema FROM agents WHERE thread=?1",
+            [thread],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(schema_raw) = schema else {
+        return Ok(None);
+    };
+    let Err(error) = extract_and_validate_json(&schema_raw, text) else {
+        return Ok(None);
+    };
+
+    let (requests, profile_raw): (i64, String) = tx.query_row(
+        "SELECT r.requests, t.profile FROM runs r JOIN threads t ON t.id=r.thread WHERE r.id=?1",
+        [run],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let profile: Profile = decode(profile_raw)?;
+    if requests >= i64::from(profile.max_requests) {
+        return Ok(None);
+    }
+
+    let repaired_before: bool = tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM entries e
+            JOIN operations o ON o.id = e.operation
+            WHERE e.thread=?1 AND o.run=?2 AND e.kind='recovery' AND e.text LIKE ?3
+         )",
+        params![thread, run, format!("{SCHEMA_REPAIR_PREFIX}%")],
+        |r| r.get(0),
+    )?;
+    if repaired_before {
+        return Ok(None);
+    }
+
+    let err_line = format!("{error:#}");
+    let notice = format!("{SCHEMA_REPAIR_PREFIX} {err_line}");
+    let prompt = format!(
+        "Your previous response did not conform to the required output_schema ({err_line}). \
+         Reply ONLY with a single valid JSON value conforming to this JSON Schema, with no markdown fences and no surrounding prose:\n{schema_raw}"
+    );
+    Ok(Some((notice, prompt)))
+}
+
 pub(crate) struct Child<'a> {
     pub name: &'a str,
     pub prompt: &'a str,
     pub role: &'a str,
     pub subagent_type: Option<&'a str>,
     pub model: Option<&'a str>,
+    pub reasoning: Option<crate::types::ReasoningEffort>,
     pub read_only: bool,
     pub blocking: bool,
     pub schema: Option<&'a Value>,
@@ -98,17 +311,45 @@ pub(crate) fn launch(
         !child.name.trim().is_empty() && child.name.chars().count() <= MAX_NAME_CHARS,
         "child name must contain 1..{MAX_NAME_CHARS} characters"
     );
+    ensure!(
+        child
+            .subagent_type
+            .is_none_or(|name| crate::kernel::child_prompts::specialty(name).is_some()),
+        "unknown subagent_type {}",
+        child.subagent_type.unwrap_or_default()
+    );
     let mut profile = base.clone();
     if let Some(model) = child.model {
+        let resolved = resolve_child_model(model, &base.model, models)?;
         ensure!(
-            child.role != "explore" || model == base.model,
+            child.role != "explore" || resolved == base.model,
             "explore must use the parent model"
         );
-        profile.model = model.into();
+        profile.model = resolved;
+    }
+    if let Some(reasoning) = child.reasoning {
+        profile.reasoning = reasoning;
     }
     profile.read_only |=
-        child.read_only || child.role == "explore" || child.subagent_type == Some("reviewer");
+        child.read_only || child.role == "explore" || is_read_only_subtype(child.subagent_type);
     validate_profile(&profile, models)?;
+    let encoded_schema = match child.schema {
+        Some(schema) => {
+            ensure!(
+                schema.is_object(),
+                "output_schema must be a JSON Schema object"
+            );
+            let encoded = encode(schema)?;
+            ensure!(
+                encoded.len() <= MAX_OUTPUT_SCHEMA_BYTES,
+                "output_schema exceeds {MAX_OUTPUT_SCHEMA_BYTES} byte limit"
+            );
+            crate::types::CompiledSchema::compile(schema)
+                .map_err(|err| anyhow::anyhow!("invalid output_schema: {err}"))?;
+            Some(encoded)
+        }
+        None => None,
+    };
     let thread = ThreadId::new();
     tx.execute(
         "INSERT INTO threads(id,session,parent_run,name,profile) VALUES(?1,?2,?3,?4,?5)",
@@ -121,7 +362,7 @@ pub(crate) fn launch(
             child.role,
             child.blocking,
             operation,
-            child.schema.map(encode).transpose()?,
+            encoded_schema,
             child.subagent_type
         ],
     )?;
@@ -148,12 +389,13 @@ pub(crate) fn launch(
     )?;
     Ok(thread)
 }
+/// Returns the failure report if schema validation overturned a completion.
 pub(crate) fn settle(
     tx: &Transaction<'_>,
     thread: &ThreadId,
     state: &str,
     text: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<String>> {
     let agent: Option<(Option<String>, String, Option<String>)> = tx
         .query_row(
             "SELECT output_schema,state,outcome FROM agents WHERE thread=?1",
@@ -162,10 +404,10 @@ pub(crate) fn settle(
         )
         .optional()?;
     let Some((schema, previous, outcome)) = agent else {
-        return Ok(());
+        return Ok(None);
     };
     if !matches!(previous.as_str(), "queued" | "running") && outcome.is_some() {
-        return Ok(());
+        return Ok(None);
     }
     let uncertain: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM operations WHERE thread=?1 AND state='unknown')",
@@ -182,32 +424,26 @@ pub(crate) fn settle(
     };
     let validation = if state == "completed" {
         schema
-            .map(|schema| -> anyhow::Result<()> {
-                let schema: Value = decode(schema)?;
-                let value: Value =
-                    serde_json::from_str(text).context("final answer is not JSON")?;
-                let validator =
-                    crate::types::CompiledSchema::compile(&schema).map_err(anyhow::Error::msg)?;
-                validator.validate(&value).map_err(anyhow::Error::msg)?;
-                Ok(())
-            })
+            .map(|schema| extract_and_validate_json(&schema, text))
             .transpose()
     } else {
         Ok(None)
     };
-    let (state, text) = match validation {
-        Ok(_) => (state, text.to_owned()),
-        Err(error) => (
-            "failed",
-            format!("Structured output validation failed: {error:#}\nActual output:\n{text}"),
-        ),
-    };
-    let output = artifact(tx, &crate::kernel::jobs::bounded(text))?;
+    let invalid = validation.is_err();
+    let text = crate::kernel::jobs::bounded(match validation {
+        Ok(Some(canonical_json)) => canonical_json,
+        Ok(None) => text.to_owned(),
+        Err(error) => {
+            format!("Structured output validation failed: {error:#}\nActual output:\n{text}")
+        }
+    });
+    let state = if invalid { "failed" } else { state };
+    let output = artifact(tx, &text)?;
     tx.execute(
         "UPDATE agents SET state=?2,outcome=?3 WHERE thread=?1",
         params![thread, state, output],
     )?;
-    Ok(())
+    Ok(invalid.then_some(text))
 }
 /// Why a stopped or failed agent ended, followed by the last thing it said,
 /// so its parent keeps whatever it found.
@@ -479,16 +715,18 @@ pub(crate) fn launch_group(
         !tasks.is_empty() && tasks.len() <= 32,
         "task batch must have 1..32 entries"
     );
+    let batch_reasoning = parse_reasoning(&input["reasoning"])?;
     for task in &tasks {
         let subtype = task["subagent_type"].as_str().unwrap_or("general-purpose");
         ensure!(
-            matches!(subtype, "general-purpose" | "reviewer"),
+            crate::kernel::child_prompts::specialty(subtype).is_some(),
             "unknown subagent_type {subtype}"
         );
         let raw_description = task["description"]
             .as_str()
             .context("description required")?;
         let label = normalize_description(raw_description);
+        let task_reasoning = parse_reasoning(&task["reasoning"])?.or(batch_reasoning);
         launch(
             tx,
             operation,
@@ -502,7 +740,9 @@ pub(crate) fn launch_group(
                 role: if name == "explore" { "explore" } else { "task" },
                 subagent_type: Some(subtype),
                 model: task["model"].as_str().or(input["model"].as_str()),
-                read_only: input["read_only"].as_bool().unwrap_or(false) || subtype == "reviewer",
+                reasoning: task_reasoning,
+                read_only: input["read_only"].as_bool().unwrap_or(false)
+                    || is_read_only_subtype(Some(subtype)),
                 blocking: false,
                 schema: None,
             },
@@ -648,10 +888,19 @@ pub(crate) fn tools() -> Vec<ToolDescriptor> {
             "description": format!("A short 3-5 word title shown in the agents sidebar, like \"Trace auth flow\" or \"Review parser tests\". {purpose}")
         })
     };
-    let task = json!({"type":"object","properties":{"description":title(MAX_DESCRIPTION_CHARS, "The instructions go in prompt."),"prompt":text,"subagent_type":{"type":"string","enum":["general-purpose","reviewer"]},"model":{"type":"string"}},"required":["description","prompt"],"additionalProperties":false});
+    let reasoning = json!({
+        "type": "string",
+        "enum": ["off", "low", "medium", "high", "max"],
+        "description": "Omit to inherit the parent's reasoning effort; set only when a task specifically needs lower or higher effort."
+    });
+    let subagent_type = json!({
+        "type": "string",
+        "enum": crate::kernel::child_prompts::specialty_names()
+    });
+    let task = json!({"type":"object","properties":{"description":title(MAX_DESCRIPTION_CHARS, "The instructions go in prompt."),"prompt":text,"subagent_type":subagent_type,"model":{"type":"string"},"reasoning":reasoning},"required":["description","prompt"],"additionalProperties":false});
     [
-        ("task","Run independent tasks with atomic admission, no delegation, and all sibling outcomes retained.",json!({"tasks":{"type":"array","minItems":1,"maxItems":32,"items":task},"background":{"type":"boolean"},"read_only":{"type":"boolean"},"model":{"type":"string"}}),vec!["tasks"]),
+        ("task","Run independent tasks with atomic admission, no delegation, and all sibling outcomes retained.",json!({"tasks":{"type":"array","minItems":1,"maxItems":32,"items":task},"background":{"type":"boolean"},"read_only":{"type":"boolean"},"model":{"type":"string"},"reasoning":reasoning}),vec!["tasks"]),
         ("explore","Investigate a self-contained repository question with same-model read-only tools; cannot execute shell, edit, or delegate.",json!({"query":text,"description":title(MAX_DESCRIPTION_CHARS, "The question goes in query.")}),vec!["query","description"]),
-        ("spawn_agent","Launch a named collaborator in the background. It receives a fresh task context. Its report arrives automatically when it finishes; read_agent reads it or waits for it, send_message steers it or resumes it after it stops, and stop_agent stops it.",json!({"name":title(MAX_NAME_CHARS, "It also addresses the agent in send_message, read_agent and stop_agent; the instructions go in task."),"task":text,"subagent_type":{"type":"string","enum":["general-purpose","reviewer"]},"model":{"type":"string"},"read_only":{"type":"boolean"}}),vec!["name","task"]),
+        ("spawn_agent","Launch a named collaborator in the background. It receives a fresh task context. Its report arrives automatically when it finishes; read_agent reads it or waits for it, send_message steers it or resumes it after it stops, and stop_agent stops it.",json!({"name":title(MAX_NAME_CHARS, "It also addresses the agent in send_message, read_agent and stop_agent; the instructions go in task."),"task":text,"subagent_type":subagent_type,"model":{"type":"string"},"reasoning":reasoning,"read_only":{"type":"boolean"}}),vec!["name","task"]),
     ].into_iter().map(|(name,description,properties,required)|ToolDescriptor{spec:crate::types::ToolSpec{name:name.into(),description:description.into(),input_schema:json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})},effect:EffectClass::Read}).collect()
 }

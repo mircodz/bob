@@ -560,6 +560,7 @@ fn seed_child(store: &mut Store, root: &Receipt, models: &[ModelInfo]) -> (RunId
             role: "collaborator",
             subagent_type: None,
             model: None,
+            reasoning: None,
             read_only: false,
             blocking: false,
             schema: None,
@@ -1087,4 +1088,352 @@ async fn failed_root_turn_keeps_its_agents_for_the_next_message() {
     })
     .await;
     handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn task_reviewer_panel_qualifies_models_and_applies_reasoning_overrides() {
+    let (dir, store, root, _) = fixture();
+    let models = vec![
+        ModelInfo {
+            id: "copilot:claude-opus-4.6".into(),
+            context_window: 200_000,
+        },
+        ModelInfo {
+            id: "copilot:gpt-5.4".into(),
+            context_window: 200_000,
+        },
+        ModelInfo {
+            id: "copilot:gemini-2.5-pro".into(),
+            context_window: 1_000_000,
+        },
+    ];
+    store
+        .db
+        .execute(
+            "UPDATE threads SET profile=json_set(profile,'$.model','copilot:claude-opus-4.6') WHERE id=?1",
+            [&root.thread],
+        )
+        .unwrap();
+    drop(store);
+    let path = dir.0.join("lab.db");
+    let (handle, mut requests) = gated(models, &path).await;
+    begin(&handle, &root).await;
+
+    requests.next("root-owned-fixture").await.finish(tool_call(
+        "task",
+        json!({
+            "reasoning": "max",
+            "tasks": [
+                {
+                    "description": "Bug review GPT",
+                    "prompt": "bug-review-panel-fixture",
+                    "subagent_type": "reviewer",
+                    "model": "gpt-5.4",
+                    "reasoning": "high"
+                },
+                {
+                    "description": "Security review Gemini",
+                    "prompt": "sec-review-panel-fixture",
+                    "subagent_type": "reviewer",
+                    "model": "copilot:gemini-2.5-pro"
+                }
+            ]
+        }),
+    ));
+
+    let bug_req = requests.next("bug-review-panel-fixture").await;
+    assert_eq!(bug_req.spec.model.id, "copilot:gpt-5.4");
+    assert_eq!(bug_req.spec.reasoning, crate::types::ReasoningEffort::High);
+    assert!(bug_req
+        .spec
+        .system
+        .contains("# Specialty: read-only code reviewer"));
+
+    let sec_req = requests.next("sec-review-panel-fixture").await;
+    assert_eq!(sec_req.spec.model.id, "copilot:gemini-2.5-pro");
+    assert_eq!(sec_req.spec.reasoning, crate::types::ReasoningEffort::Max);
+    assert!(sec_req
+        .spec
+        .system
+        .contains("# Specialty: read-only code reviewer"));
+
+    bug_req.finish(answer("No bugs found."));
+    sec_req.finish(answer("Missing auth check in handler.rs:42."));
+
+    let root_collect = requests.next("root-owned-fixture").await;
+    assert!(root_collect.contains(r#""status":"success""#));
+    assert!(root_collect.contains("No bugs found."));
+    assert!(root_collect.contains("Missing auth check in handler.rs:42."));
+    root_collect.finish(answer("synthesized review panel"));
+
+    wait_view(&handle, &root.thread, |view| {
+        view.threads
+            .iter()
+            .all(|thread| thread.state == ThreadState::Completed)
+    })
+    .await;
+    handle.shutdown().await.unwrap();
+
+    let db = readonly_db(&path);
+    let read_only_count: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM agents a JOIN threads t ON t.id=a.thread WHERE json_extract(t.profile,'$.read_only')=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(read_only_count, 2);
+}
+
+#[tokio::test]
+async fn kernel_structured_output_strips_fences_and_repairs_once_then_fails_cleanly() {
+    let (dir, mut store, root, models) = fixture();
+    let parent_run = RunId::new();
+    let launch_op = OperationId::new();
+    let profile: Profile = decode(
+        store
+            .db
+            .query_row(
+                "SELECT profile FROM threads WHERE id=?1",
+                [&root.thread],
+                |r| r.get(0),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO runs(id,thread,state) VALUES(?1,?2,'completed')",
+            params![&parent_run, &root.thread],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO operations(id,run,thread,name,kind,input,state) VALUES(?1,?2,?3,'spawn_agent','tool','{}','done')",
+            params![&launch_op, &parent_run, &root.thread],
+        )
+        .unwrap();
+
+    let review_schema = crate::kernel::review::review_verdict_schema();
+    let simple_schema = json!({
+        "type": "object",
+        "properties": { "ok": { "type": "boolean" } },
+        "required": ["ok"],
+        "additionalProperties": false
+    });
+    let invalid_schema = json!({ "type": "not-a-valid-json-schema-type" });
+
+    let (fenced_child, repaired_child, failing_child) = {
+        let tx = store.db.transaction().unwrap();
+        assert!(crate::kernel::delegation::launch(
+            &tx,
+            &launch_op,
+            &parent_run,
+            &root.thread,
+            &profile,
+            &models,
+            crate::kernel::delegation::Child {
+                name: "invalid-schema-child",
+                prompt: "never-runs",
+                role: "collaborator",
+                subagent_type: Some("reviewer"),
+                model: None,
+                reasoning: None,
+                read_only: true,
+                blocking: false,
+                schema: Some(&invalid_schema),
+            },
+        )
+        .is_err());
+
+        let c1 = crate::kernel::delegation::launch(
+            &tx,
+            &launch_op,
+            &parent_run,
+            &root.thread,
+            &profile,
+            &models,
+            crate::kernel::delegation::Child {
+                name: "fenced-reviewer",
+                prompt: "fenced-reviewer-fixture",
+                role: "collaborator",
+                subagent_type: Some("reviewer"),
+                model: None,
+                reasoning: Some(crate::types::ReasoningEffort::High),
+                read_only: true,
+                blocking: false,
+                schema: Some(&review_schema),
+            },
+        )
+        .unwrap();
+        let c2 = crate::kernel::delegation::launch(
+            &tx,
+            &launch_op,
+            &parent_run,
+            &root.thread,
+            &profile,
+            &models,
+            crate::kernel::delegation::Child {
+                name: "repaired-reviewer",
+                prompt: "repaired-reviewer-fixture",
+                role: "collaborator",
+                subagent_type: Some("reviewer"),
+                model: None,
+                reasoning: None,
+                read_only: true,
+                blocking: false,
+                schema: Some(&simple_schema),
+            },
+        )
+        .unwrap();
+        let c3 = crate::kernel::delegation::launch(
+            &tx,
+            &launch_op,
+            &parent_run,
+            &root.thread,
+            &profile,
+            &models,
+            crate::kernel::delegation::Child {
+                name: "failing-reviewer",
+                prompt: "failing-reviewer-fixture",
+                role: "collaborator",
+                subagent_type: Some("reviewer"),
+                model: None,
+                reasoning: None,
+                read_only: true,
+                blocking: false,
+                schema: Some(&simple_schema),
+            },
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        (c1, c2, c3)
+    };
+    drop(store);
+
+    let path = dir.0.join("lab.db");
+    let (handle, mut requests) = gated(models, &path).await;
+    handle
+        .activate_session(
+            root.session.clone(),
+            vec![
+                resume(&fenced_child),
+                resume(&repaired_child),
+                resume(&failing_child),
+            ],
+        )
+        .await
+        .unwrap();
+
+    // Child 1 returns markdown-fenced ReviewVerdict JSON -> fences stripped cleanly.
+    let r1 = requests.next("fenced-reviewer-fixture").await;
+    assert!(r1.spec.system.contains("# Required structured output"));
+    assert_eq!(r1.spec.reasoning, crate::types::ReasoningEffort::High);
+    r1.finish(answer(
+        "```json\n{\"verdict\":\"approve\",\"summary\":\"Clean diff.\",\"findings\":[]}\n```",
+    ));
+
+    // Child 2 returns prose first -> automatic 1-shot repair turn -> valid JSON succeeds.
+    let r2 = requests.next("repaired-reviewer-fixture").await;
+    r2.finish(answer("Everything looks fine!"));
+    let r2_repair = requests.next("repaired-reviewer-fixture").await;
+    assert!(r2_repair.contains("did not conform to the required output_schema"));
+    r2_repair.finish(answer(r#"{"ok":true}"#));
+
+    // Child 3 returns invalid output twice -> fails cleanly after 1 repair retry (2 requests total).
+    let r3 = requests.next("failing-reviewer-fixture").await;
+    r3.finish(answer("not json"));
+    let r3_repair = requests.next("failing-reviewer-fixture").await;
+    assert!(r3_repair.contains("did not conform to the required output_schema"));
+    r3_repair.finish(answer(r#"{"ok":"still-not-bool"}"#));
+
+    wait_view(&handle, &root.thread, |view| {
+        view.threads
+            .iter()
+            .any(|t| t.id == fenced_child && t.state == ThreadState::Completed)
+            && view
+                .threads
+                .iter()
+                .any(|t| t.id == repaired_child && t.state == ThreadState::Completed)
+            && view
+                .threads
+                .iter()
+                .any(|t| t.id == failing_child && t.state == ThreadState::Failed)
+    })
+    .await;
+    handle.shutdown().await.unwrap();
+
+    let db = readonly_db(&path);
+    let outcome1: String = db
+        .query_row(
+            "SELECT outcome FROM agents WHERE thread=?1",
+            [&fenced_child],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let text1 = crate::kernel::store::full_artifact(&db, &ArtifactId(outcome1)).unwrap();
+    assert!(!text1.contains("```"));
+    let parsed1 = crate::kernel::review::parse_review_verdict(&text1).unwrap();
+    assert_eq!(parsed1.verdict, crate::kernel::review::VerdictKind::Approve);
+
+    let outcome2: String = db
+        .query_row(
+            "SELECT outcome FROM agents WHERE thread=?1",
+            [&repaired_child],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let text2 = crate::kernel::store::full_artifact(&db, &ArtifactId(outcome2)).unwrap();
+    assert_eq!(text2, r#"{"ok":true}"#);
+
+    let (state3, run_state, reqs3, outcome3): (String, String, i64, String) = db
+        .query_row(
+            "SELECT a.state, r.state, r.requests, a.outcome FROM agents a JOIN runs r ON r.thread=a.thread WHERE a.thread=?1 AND r.outcome=a.outcome",
+            [&failing_child],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(state3, "failed");
+    assert_eq!(run_state, state3);
+    assert_eq!(reqs3, 2);
+    let text3 = crate::kernel::store::full_artifact(&db, &ArtifactId(outcome3)).unwrap();
+    assert!(text3.contains("Structured output validation failed"));
+}
+
+#[tokio::test]
+async fn delegation_rejects_unknown_model_with_advertised_suggestions() {
+    let (dir, store, root, models) = fixture();
+    drop(store);
+    let path = dir.0.join("lab.db");
+    let (handle, mut requests) = gated(models, &path).await;
+    begin(&handle, &root).await;
+
+    requests.next("root-owned-fixture").await.finish(tool_call(
+        "spawn_agent",
+        json!({
+            "name": "bad-model",
+            "task": "never-runs",
+            "model": "unknown-model-xyz"
+        }),
+    ));
+    let after_bad_model = requests.next("root-owned-fixture").await;
+    assert!(after_bad_model.contains("unsupported model unknown-model-xyz"));
+    assert!(after_bad_model.contains("e.g. test"));
+    after_bad_model.finish(answer("done"));
+
+    wait_view(&handle, &root.thread, |view| {
+        view.threads
+            .iter()
+            .all(|thread| thread.state == ThreadState::Completed)
+    })
+    .await;
+    handle.shutdown().await.unwrap();
+
+    let db = readonly_db(&path);
+    let child_count: i64 = db
+        .query_row("SELECT COUNT(*) FROM agents", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(child_count, 0);
 }

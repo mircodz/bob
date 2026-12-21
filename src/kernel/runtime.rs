@@ -2308,7 +2308,31 @@ impl Actor {
                             )?;
                             change(&tx, Some(&thread), "joining_agents", &run.0)?;
                         } else if !crate::kernel::lifecycle::actionable(&tx, &run)? {
-                            settle_run(&tx, &run, "completed", &message.text())?;
+                            let answer_text = message.text();
+                            if let Some((notice, repair_prompt)) =
+                                crate::kernel::delegation::schema_repair_prompt(
+                                    &tx,
+                                    &thread,
+                                    &run,
+                                    &answer_text,
+                                )?
+                            {
+                                let repair_message = Message::user_text(repair_prompt);
+                                entry(
+                                    &tx,
+                                    &thread,
+                                    "recovery",
+                                    &notice,
+                                    EntryData {
+                                        message: Some(&repair_message),
+                                        operation: Some(opid),
+                                        ..Default::default()
+                                    },
+                                )?;
+                                change(&tx, Some(&thread), "schema_repair", &run.0)?;
+                            } else {
+                                settle_run(&tx, &run, "completed", &answer_text)?;
+                            }
                         }
                     }
                 } else if active && !retry {
@@ -2503,6 +2527,9 @@ impl Actor {
                         .as_str()
                         .or(op.input["prompt"].as_str())
                         .context("task required")?;
+                    let subagent_type = op.input["subagent_type"].as_str();
+                    let reasoning =
+                        crate::kernel::delegation::parse_reasoning(&op.input["reasoning"])?;
                     let child = crate::kernel::delegation::launch(
                         &tx,
                         &op.id,
@@ -2514,10 +2541,11 @@ impl Actor {
                             name,
                             prompt,
                             role: "collaborator",
-                            subagent_type: op.input["subagent_type"].as_str(),
+                            subagent_type,
                             model: op.input["model"].as_str(),
+                            reasoning,
                             read_only: op.input["read_only"].as_bool().unwrap_or(false)
-                                || op.input["subagent_type"] == "reviewer",
+                                || crate::kernel::delegation::is_read_only_subtype(subagent_type),
                             blocking: op.name == "launch_agent",
                             schema: None,
                         },

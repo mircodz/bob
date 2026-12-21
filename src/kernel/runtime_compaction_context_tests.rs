@@ -236,6 +236,7 @@ async fn child_assignment_and_human_parent_peer_steering_survive_compaction() {
             role: "collaborator",
             subagent_type: None,
             model: None,
+            reasoning: None,
             read_only: true,
             blocking: false,
             schema: None,

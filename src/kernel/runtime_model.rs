@@ -90,7 +90,9 @@ fn system_prompt_for(
             subagent_type.as_deref(),
         );
         if let Some(schema) = schema {
-            instructions.push_str(&format!("\nYour final answer MUST be one JSON value conforming to this schema, without markdown fences: {schema}"));
+            instructions.push_str(&format!(
+                "\n\n# Required structured output\nYour final answer MUST be a single valid JSON value conforming to this JSON Schema, with no markdown fences and no surrounding prose:\n{schema}"
+            ));
         }
         instructions
     };

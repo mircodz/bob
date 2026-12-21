@@ -50,9 +50,38 @@ Complete this bounded delegated deliverable directly. Do not delegate: do not la
 const OTHER_CHILD: &str = r#"# Role: delegated child
 Complete only the supplied task under your exposed tools and permissions. Do not delegate or assume root authority. Do not infer a specialized review assignment from an unspecified role or a read-only restriction. Report missing scope or capabilities rather than inventing an assignment."#;
 
-const REVIEWER: &str = r#"# Specialty: read-only reviewer
-Review the assigned code or changes for concrete bugs and regressions. Do not modify files or run shell commands. Read the relevant implementation and callers to verify each finding rather than guessing from a diff in isolation. Report only actionable issues supported by evidence, not speculative findings, style preferences, or unrelated refactors.
-For each finding, give severity, precise file:line location, the triggering conditions, and concrete impact; explain the evidence that connects the code to the failure. Distinguish verified behavior from uncertainty and state limits of verification. Do not present an unverified hypothesis as a confirmed bug. Prioritize findings by severity; if no supported findings remain, say so and note material coverage gaps without inventing issues. Your review does not authorize fixes or remove inherited read-only restrictions."#;
+const REVIEWER: &str = r#"# Specialty: read-only code reviewer
+Review the assigned code or changes thoroughly for concrete bugs, regressions, edge cases, contract mismatches, and correctness issues. Do not modify files or run shell commands. Read the relevant implementation, types, tests, and callers to verify each finding rather than guessing from a diff in isolation. Report only actionable issues supported by code evidence, not speculative findings, personal style preferences, or unrelated refactors.
+For each finding, give severity, precise file:line location, the triggering conditions, concrete impact, and a minimal fix direction; explain the evidence connecting the code to the failure. Distinguish verified behavior from uncertainty and state limits of verification. Do not present an unverified hypothesis as a confirmed bug. Prioritize findings by severity; if no supported findings remain, say so plainly and note any material coverage gaps without inventing issues. Your review does not authorize fixes or remove inherited read-only restrictions."#;
+
+/// Declarative specification for a built-in (or future config-defined) agent specialty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SpecialtySpec {
+    pub name: &'static str,
+    pub read_only: bool,
+    pub prompt: Option<&'static str>,
+}
+
+pub(crate) const BUILTIN_SPECIALTIES: &[SpecialtySpec] = &[
+    SpecialtySpec {
+        name: "general-purpose",
+        read_only: false,
+        prompt: None,
+    },
+    SpecialtySpec {
+        name: "reviewer",
+        read_only: true,
+        prompt: Some(REVIEWER),
+    },
+];
+
+pub(crate) fn specialty(name: &str) -> Option<&'static SpecialtySpec> {
+    BUILTIN_SPECIALTIES.iter().find(|spec| spec.name == name)
+}
+
+pub(crate) fn specialty_names() -> Vec<&'static str> {
+    BUILTIN_SPECIALTIES.iter().map(|spec| spec.name).collect()
+}
 
 pub(crate) fn root_guidance() -> &'static str {
     ROOT_COORDINATION_GUIDANCE
@@ -78,9 +107,11 @@ pub(crate) fn instructions(base: &str, role: &str, subagent_type: Option<&str>) 
     prompt.push_str(ARCHIVE_RECALL_GUIDANCE);
     prompt.push_str("\n\n");
     prompt.push_str(role_guidance);
-    if role != "explore" && subagent_type == Some("reviewer") {
-        prompt.push_str("\n\n");
-        prompt.push_str(REVIEWER);
+    if role != "explore" {
+        if let Some(overlay) = subagent_type.and_then(specialty).and_then(|s| s.prompt) {
+            prompt.push_str("\n\n");
+            prompt.push_str(overlay);
+        }
     }
     prompt
 }

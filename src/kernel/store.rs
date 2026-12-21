@@ -1942,6 +1942,11 @@ pub(crate) fn settle_run(
             "owned agent work or accepted coordination remains unsettled"
         );
     }
+    let failure = crate::kernel::delegation::settle(tx, &thread, state, text)?;
+    let (state, text) = match failure.as_deref() {
+        Some(report) => ("failed", report),
+        None => (state, text),
+    };
     let changed = tx.execute(
         "UPDATE runs SET state=?1 WHERE id=?2 AND state IN ('active','interrupted','stopping')",
         params![state, run],
@@ -1950,7 +1955,6 @@ pub(crate) fn settle_run(
         return Ok(());
     }
     crate::kernel::jobs::settle_turn(tx, run, state, text)?;
-    crate::kernel::delegation::settle(tx, &thread, state, text)?;
     tx.execute("UPDATE runs SET outcome=(SELECT outcome FROM agents WHERE thread=?2) WHERE id=?1 AND outcome IS NULL", params![run,thread])?;
     tx.execute("UPDATE submissions SET state='settled' WHERE run=?1", [run])?;
     tx.execute(
