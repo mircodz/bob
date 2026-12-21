@@ -1573,6 +1573,116 @@ export function useSessionTabs({
     [applyOpenedForTab, hostNameFor, refreshSessionsList, saveActiveTabState]
   );
 
+  const handleForkSession = useCallback(
+    async (sessionId?: string) => {
+      const targetId = sessionId ?? openedRef.current?.session.id;
+      if (!targetId) return;
+      saveActiveTabState();
+      const existingTab = openTabsRef.current.find((t) => t.sessionId === targetId);
+      const targetHost = existingTab?.hostId ?? sidebarHostIdRef.current;
+      const targetHostName = existingTab?.hostName ?? hostNameFor(targetHost);
+      try {
+        const res = await api.forkSession(targetId, targetHost);
+        registerSessionHost(res.session.id, targetHost);
+        setActiveSessionHost(targetHost);
+        applyOpenedForTab(res, false, targetHost, targetHostName);
+        refreshSessionsList({ hostId: targetHost });
+      } catch (e) {
+        callbacksRef.current.onError(String(e));
+      }
+    },
+    [applyOpenedForTab, hostNameFor, refreshSessionsList, saveActiveTabState]
+  );
+
+  const handleRenameSession = useCallback(
+    async (sessionId: string, title: string) => {
+      const existingTab = openTabsRef.current.find((t) => t.sessionId === sessionId);
+      const targetHost = existingTab?.hostId ?? sidebarHostIdRef.current;
+      const renamed = await api.renameSession(sessionId, title, targetHost);
+
+      setSessions((prev) =>
+        prev.map((s) => (s.id === sessionId ? { ...s, title: renamed } : s))
+      );
+      setOpenTabs((prev) => {
+        const next = prev.map((t) =>
+          t.sessionId === sessionId ? { ...t, title: renamed } : t
+        );
+        openTabsRef.current = next;
+        return next;
+      });
+      const cached = tabStateRef.current.get(sessionId);
+      if (cached) {
+        tabStateRef.current.set(sessionId, {
+          ...cached,
+          opened: {
+            ...cached.opened,
+            session: { ...cached.opened.session, title: renamed },
+          },
+        });
+      }
+      setOpened((prev) =>
+        prev && prev.session.id === sessionId
+          ? { ...prev, session: { ...prev.session, title: renamed } }
+          : prev
+      );
+      return renamed;
+    },
+    []
+  );
+
+  const handleDeleteSession = useCallback(
+    async (sessionId: string) => {
+      const existingTab = openTabsRef.current.find((t) => t.sessionId === sessionId);
+      const targetHost = existingTab?.hostId ?? sidebarHostIdRef.current;
+      await api.deleteSession(sessionId, targetHost);
+
+      setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+
+      const prevTabs = openTabsRef.current;
+      const idx = prevTabs.findIndex((t) => t.sessionId === sessionId);
+      if (idx >= 0) {
+        const remaining = prevTabs.filter((t) => t.sessionId !== sessionId);
+        openTabsRef.current = remaining;
+        setOpenTabs(remaining);
+        tabStateRef.current.delete(sessionId);
+        tabStatusRef.current.delete(sessionId);
+        tabWaitingCountRef.current.delete(sessionId);
+        setLspBySession((prev) => {
+          if (!(sessionId in prev)) return prev;
+          const next = { ...prev };
+          delete next[sessionId];
+          return next;
+        });
+
+        if (activeTabIdRef.current === sessionId) {
+          activeTabIdRef.current = null;
+          const nextTab = remaining[Math.min(idx, remaining.length - 1)] ?? null;
+          if (nextTab) {
+            void openSession(nextTab.sessionId);
+          } else {
+            setActiveTabId(null);
+            setOpened(null);
+            setSelectedThreadId("");
+            setView(null);
+            setOlderEntries([]);
+            setNewerEntries([]);
+            setHasMoreBefore(false);
+            setHasMoreAfter(false);
+            setHighlightSequence(null);
+            setMetadata(null);
+            setLive(null);
+            callbacksRef.current.draftAdapter.resetDraft();
+            callbacksRef.current.onAllTabsClosed();
+            lastSeqRef.current = -1;
+          }
+        }
+      }
+
+      refreshSessionsList({ hostId: targetHost });
+    },
+    [openSession, refreshSessionsList]
+  );
+
   const handleOnboardingComplete = useCallback(
     (status: ProviderAuthStatusDto) => {
       setAuthStatus(status);
@@ -1793,6 +1903,9 @@ export function useSessionTabs({
     handleModelChange,
     handleSelectPolicyOption,
     handleCreateSession,
+    handleForkSession,
+    handleRenameSession,
+    handleDeleteSession,
     handleOnboardingComplete,
     handleClearThread,
     handleUnwindThread,

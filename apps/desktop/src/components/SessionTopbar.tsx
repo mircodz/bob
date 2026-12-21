@@ -5,7 +5,6 @@ import {
   GitBranch,
   Layers,
   Loader2,
-  Minimize2,
   Search,
   Server,
   Zap,
@@ -27,7 +26,6 @@ interface SessionTopbarProps {
   onOpenFiles: () => void;
   onOpenDiffs: () => void;
   onOpenLspSettings: () => void;
-  onCompact: () => void;
   onToggleFind: () => void;
 }
 
@@ -43,7 +41,6 @@ export const SessionTopbar: React.FC<SessionTopbarProps> = ({
   onOpenFiles,
   onOpenDiffs,
   onOpenLspSettings,
-  onCompact,
   onToggleFind,
 }) => {
   const lspSummary = summarizeLspServers(lspServers);
@@ -145,18 +142,6 @@ export const SessionTopbar: React.FC<SessionTopbarProps> = ({
               />
             </div>
           </div>
-        )}
-
-        {opened.mode === "live" && (
-          <button
-            type="button"
-            className="btn-ghost"
-            title="Compact context"
-            onClick={onCompact}
-          >
-            <Minimize2 size={13} />
-            Compact
-          </button>
         )}
 
         <button

@@ -216,7 +216,7 @@ fn rewrite_manifest_batch(
 
 /// Computes the transitive closure of every live `artifacts.id` referenced by any
 /// foreign-key column or JSON-embedded artifact pointer across the database.
-fn collect_live_artifacts(db: &Connection) -> anyhow::Result<HashSet<String>> {
+pub(crate) fn collect_live_artifacts(db: &Connection) -> anyhow::Result<HashSet<String>> {
     let mut live = HashSet::new();
     let mut message_candidates = Vec::new();
     let mut manifest_candidates = Vec::new();

@@ -51,6 +51,122 @@ function stateBadge(state: JobSummary["state"]): { label: string; cls: string } 
   }
 }
 
+interface ShellStreamSegment {
+  stream: "stdout" | "stderr";
+  text: string;
+}
+
+interface ParsedShellOutput {
+  structured: boolean;
+  segments: ShellStreamSegment[];
+  stdout: string;
+  stderr: string;
+  exitCode: number | null;
+  outcome: string | null;
+  signal: string | null;
+}
+
+function parseShellJobOutput(raw: string): ParsedShellOutput | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+
+  // 1. Finished shell JSON payload from native_worker.
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      const stdoutObj =
+        parsed.stdout && typeof parsed.stdout === "object"
+          ? (parsed.stdout as Record<string, unknown>)
+          : null;
+      const stderrObj =
+        parsed.stderr && typeof parsed.stderr === "object"
+          ? (parsed.stderr as Record<string, unknown>)
+          : null;
+      if (stdoutObj || stderrObj) {
+        const stdout = typeof stdoutObj?.text === "string" ? stdoutObj.text : "";
+        const stderr = typeof stderrObj?.text === "string" ? stderrObj.text : "";
+        const segments: ShellStreamSegment[] = [];
+        if (stdout) segments.push({ stream: "stdout", text: stdout });
+        if (stderr) segments.push({ stream: "stderr", text: stderr });
+        return {
+          structured: true,
+          segments,
+          stdout,
+          stderr,
+          exitCode: typeof parsed.exit_code === "number" ? parsed.exit_code : null,
+          outcome: typeof parsed.outcome === "string" ? parsed.outcome : null,
+          signal: typeof parsed.signal === "string" ? parsed.signal : null,
+        };
+      }
+    } catch {
+      // Fall through to spooled stream parser.
+    }
+  }
+
+  // 2. Live spooled frames prefixed with "stdout:\n" or "stderr:\n".
+  if (raw.startsWith("stdout:\n") || raw.startsWith("stderr:\n")) {
+    const marker = /(stdout|stderr):\n/g;
+    const matches: { stream: "stdout" | "stderr"; start: number; contentStart: number }[] = [];
+    let match: RegExpExecArray | null;
+    while ((match = marker.exec(raw)) !== null) {
+      matches.push({
+        stream: match[1] as "stdout" | "stderr",
+        start: match.index,
+        contentStart: match.index + match[0].length,
+      });
+    }
+    if (matches.length > 0) {
+      const segments: ShellStreamSegment[] = [];
+      let stdout = "";
+      let stderr = "";
+      for (let i = 0; i < matches.length; i++) {
+        const cur = matches[i];
+        const end = i + 1 < matches.length ? matches[i + 1].start : raw.length;
+        const chunk = raw.slice(cur.contentStart, end);
+        if (!chunk) continue;
+        if (cur.stream === "stdout") stdout += chunk;
+        else stderr += chunk;
+        const prev = segments[segments.length - 1];
+        if (prev && prev.stream === cur.stream) {
+          prev.text += chunk;
+        } else {
+          segments.push({ stream: cur.stream, text: chunk });
+        }
+      }
+      return {
+        structured: true,
+        segments,
+        stdout,
+        stderr,
+        exitCode: null,
+        outcome: null,
+        signal: null,
+      };
+    }
+  }
+
+  // Case 3: Finished shell job rendered as `<stdout>\nstderr:\n<stderr>` (no leading `stdout:` prefix).
+  const stderrSep = raw.indexOf("\nstderr:\n");
+  if (stderrSep !== -1) {
+    const stdout = raw.slice(0, stderrSep + 1);
+    const stderr = raw.slice(stderrSep + "\nstderr:\n".length);
+    const segments: ShellStreamSegment[] = [];
+    if (stdout) segments.push({ stream: "stdout", text: stdout });
+    if (stderr) segments.push({ stream: "stderr", text: stderr });
+    return {
+      structured: true,
+      segments,
+      stdout,
+      stderr,
+      exitCode: null,
+      outcome: null,
+      signal: null,
+    };
+  }
+
+  return null;
+}
+
 interface JobCommandDisplay {
   kind: "shell" | "markdown" | "json" | "text";
   command: string;
@@ -168,6 +284,7 @@ export const JobsPane: React.FC<JobsPaneProps> = ({
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [copiedOut, setCopiedOut] = useState(false);
   const [showRawOutput, setShowRawOutput] = useState(false);
+  const [streamView, setStreamView] = useState<"combined" | "stdout" | "stderr">("combined");
 
   const selectedJob = useMemo(
     () =>
@@ -266,6 +383,7 @@ export const JobsPane: React.FC<JobsPaneProps> = ({
     setCopiedCmd(false);
     setCopiedOut(false);
     setShowRawOutput(false);
+    setStreamView("combined");
     void loadOutput(selectedJobRef.current, false);
   }, [loadOutput, selectedJobId, selectedJobState]);
 
@@ -312,6 +430,11 @@ export const JobsPane: React.FC<JobsPaneProps> = ({
     return formatToolBody("task", output, selectedJob?.state === "failed");
   }, [isMarkdownJobOutput, output, selectedJob?.state]);
 
+  const shellOutput = useMemo(() => {
+    if (selectedJob?.kind !== "shell" || !output) return null;
+    return parseShellJobOutput(output);
+  }, [output, selectedJob?.kind]);
+
   const handleCopyCommand = useCallback(() => {
     if (!commandDisplay?.command) return;
     void navigator.clipboard.writeText(commandDisplay.command).then(() => {
@@ -321,16 +444,24 @@ export const JobsPane: React.FC<JobsPaneProps> = ({
   }, [commandDisplay]);
 
   const handleCopyOutput = useCallback(() => {
-    const text =
-      isMarkdownJobOutput && !showRawOutput && formattedTaskOutput
-        ? formattedTaskOutput
-        : output;
+    let text = output;
+    if (isMarkdownJobOutput && !showRawOutput && formattedTaskOutput) {
+      text = formattedTaskOutput;
+    } else if (shellOutput?.structured) {
+      if (streamView === "stdout") {
+        text = shellOutput.stdout;
+      } else if (streamView === "stderr") {
+        text = shellOutput.stderr;
+      } else {
+        text = shellOutput.segments.map((s) => s.text).join("");
+      }
+    }
     if (!text) return;
     void navigator.clipboard.writeText(text).then(() => {
       setCopiedOut(true);
       window.setTimeout(() => setCopiedOut(false), 1400);
     });
-  }, [formattedTaskOutput, isMarkdownJobOutput, output, showRawOutput]);
+  }, [formattedTaskOutput, isMarkdownJobOutput, output, shellOutput, showRawOutput, streamView]);
 
   return (
     <div className={`jobs-pane ${fullscreen ? "fullscreen" : ""}`}>
@@ -532,6 +663,15 @@ export const JobsPane: React.FC<JobsPaneProps> = ({
                 <div className="jobs-section-head">
                   <div className="jobs-section-head-left">
                     <span className="jobs-section-label">Output</span>
+                    {shellOutput?.exitCode != null && (
+                      <span
+                        className={`badge mono ${
+                          shellOutput.exitCode === 0 ? "badge-live" : "badge-danger"
+                        }`}
+                      >
+                        exit {shellOutput.exitCode}
+                      </span>
+                    )}
                     {isJobActive(selectedJob.state) && (
                       <span className="jobs-live-pill">
                         <span className="jobs-live-dot" />
@@ -540,6 +680,34 @@ export const JobsPane: React.FC<JobsPaneProps> = ({
                     )}
                   </div>
                   <div className="jobs-section-head-right">
+                    {shellOutput?.structured && (
+                      <div className="jobs-filter-pills jobs-stream-pills" role="tablist" aria-label="Output stream">
+                        <button
+                          type="button"
+                          className={`jobs-filter-pill ${streamView === "combined" ? "active" : ""}`}
+                          onClick={() => setStreamView("combined")}
+                        >
+                          All
+                        </button>
+                        <button
+                          type="button"
+                          className={`jobs-filter-pill mono ${streamView === "stdout" ? "active" : ""}`}
+                          disabled={!shellOutput.stdout}
+                          onClick={() => setStreamView("stdout")}
+                        >
+                          stdout
+                        </button>
+                        <button
+                          type="button"
+                          className={`jobs-filter-pill mono ${streamView === "stderr" ? "active" : ""}`}
+                          disabled={!shellOutput.stderr}
+                          onClick={() => setStreamView("stderr")}
+                        >
+                          {shellOutput.stderr && <span className="jobs-stderr-dot" />}
+                          stderr
+                        </button>
+                      </div>
+                    )}
                     {isMarkdownJobOutput && output && (
                       <button
                         type="button"
@@ -582,6 +750,39 @@ export const JobsPane: React.FC<JobsPaneProps> = ({
                       <div className="tool-markdown-body">
                         <Markdown content={formattedTaskOutput || output} />
                       </div>
+                    ) : shellOutput?.structured ? (
+                      streamView === "stdout" ? (
+                        shellOutput.stdout ? (
+                          <pre className="tool-output-pre">{shellOutput.stdout}</pre>
+                        ) : (
+                          <div className="jobs-empty-output">(No stdout)</div>
+                        )
+                      ) : streamView === "stderr" ? (
+                        shellOutput.stderr ? (
+                          <pre className="tool-output-pre jobs-stderr-text">
+                            {shellOutput.stderr}
+                          </pre>
+                        ) : (
+                          <div className="jobs-empty-output">(No stderr)</div>
+                        )
+                      ) : shellOutput.segments.length > 0 ? (
+                        <pre className="tool-output-pre">
+                          {shellOutput.segments.map((seg, idx) => (
+                            <span
+                              key={idx}
+                              className={seg.stream === "stderr" ? "jobs-stderr-text" : undefined}
+                            >
+                              {seg.text}
+                            </span>
+                          ))}
+                        </pre>
+                      ) : (
+                        <div className="jobs-empty-output">
+                          {isJobActive(selectedJob.state)
+                            ? "Waiting for output…"
+                            : "(No output captured)"}
+                        </div>
+                      )
                     ) : (
                       <pre className="tool-output-pre">{output}</pre>
                     )

@@ -1,5 +1,5 @@
-import React, { useState } from "react";
-import { ArrowUp, Folder, FolderGit2, FolderOpen, Home, Loader2, Plus, Server, X } from "lucide-react";
+import React, { useEffect, useRef, useState } from "react";
+import { ArrowUp, Folder, FolderGit2, FolderOpen, Home, Loader2, Pencil, Plus, Server, Trash2, X } from "lucide-react";
 import { api, type HostDirListingDto } from "../api/tauri";
 import type { ReasoningEffort } from "../types/bob";
 import { workspaceName } from "../utils/format";
@@ -338,6 +338,207 @@ export const InspectorModal: React.FC<{
           </div>
         )}
       </div>
+    </div>
+  );
+};
+
+export const DeleteSessionModal: React.FC<{
+  title: string;
+  onClose: () => void;
+  onConfirm: () => Promise<void>;
+}> = ({ title, onClose, onConfirm }) => {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !busy) {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [busy, onClose]);
+
+  const handleDelete = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await onConfirm();
+      onClose();
+    } catch (err) {
+      setError(String(err));
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="modal-backdrop" onClick={() => !busy && onClose()}>
+      <div
+        className="modal-card"
+        style={{ maxWidth: 420 }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+          <h2 className="modal-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <Trash2 size={15} color="var(--red-text)" />
+            Delete session?
+          </h2>
+          <button
+            type="button"
+            className="btn-ghost"
+            style={{ width: 26, height: 26, padding: 0 }}
+            disabled={busy}
+            onClick={onClose}
+            aria-label="Close"
+          >
+            <X size={14} />
+          </button>
+        </div>
+
+        <p style={{ margin: "10px 0 0", fontSize: 12.8, color: "var(--text-2)", lineHeight: 1.5 }}>
+          Permanently delete{" "}
+          <strong style={{ color: "var(--text)" }}>{title || "Untitled session"}</strong>{" "}
+          and its conversation history? This cannot be undone.
+        </p>
+
+        {error && (
+          <div className="banner-error" style={{ marginTop: 12, marginBottom: 0 }}>
+            <span>{error}</span>
+          </div>
+        )}
+
+        <div className="modal-actions" style={{ marginTop: 16 }}>
+          <button
+            type="button"
+            className="btn-secondary"
+            disabled={busy}
+            onClick={onClose}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="btn-danger"
+            disabled={busy}
+            onClick={() => void handleDelete()}
+          >
+            {busy ? <Loader2 size={13} className="spin" /> : <Trash2 size={13} />}
+            {busy ? "Deleting…" : "Delete"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export const RenameSessionModal: React.FC<{
+  initialTitle: string;
+  onClose: () => void;
+  onConfirm: (title: string) => Promise<void>;
+}> = ({ initialTitle, onClose, onConfirm }) => {
+  const [title, setTitle] = useState(initialTitle);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    inputRef.current?.focus();
+    inputRef.current?.select();
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !busy) {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [busy, onClose]);
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = title.trim();
+    if (!cleaned) {
+      setError("Session title cannot be empty.");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      await onConfirm(cleaned);
+      onClose();
+    } catch (err) {
+      setError(String(err));
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="modal-backdrop" onClick={() => !busy && onClose()}>
+      <form
+        className="modal-card"
+        style={{ maxWidth: 420 }}
+        onClick={(e) => e.stopPropagation()}
+        onSubmit={(e) => void submit(e)}
+      >
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+          <h2 className="modal-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <Pencil size={14} color="var(--text-2)" />
+            Rename session
+          </h2>
+          <button
+            type="button"
+            className="btn-ghost"
+            style={{ width: 26, height: 26, padding: 0 }}
+            disabled={busy}
+            onClick={onClose}
+            aria-label="Close"
+          >
+            <X size={14} />
+          </button>
+        </div>
+
+        <input
+          ref={inputRef}
+          type="text"
+          className="text-input"
+          style={{ marginTop: 12, width: "100%" }}
+          maxLength={120}
+          placeholder="Session title"
+          value={title}
+          disabled={busy}
+          onChange={(e) => setTitle(e.target.value)}
+        />
+
+        {error && (
+          <div className="banner-error" style={{ marginTop: 10, marginBottom: 0 }}>
+            <span>{error}</span>
+          </div>
+        )}
+
+        <div className="modal-actions" style={{ marginTop: 16 }}>
+          <button
+            type="button"
+            className="btn-secondary"
+            disabled={busy}
+            onClick={onClose}
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            className="btn-primary"
+            disabled={busy || !title.trim()}
+          >
+            {busy && <Loader2 size={13} className="spin" />}
+            {busy ? "Saving…" : "Save"}
+          </button>
+        </div>
+      </form>
     </div>
   );
 };

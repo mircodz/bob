@@ -95,6 +95,16 @@ pub enum RpcRequest {
     CloseSession {
         session_id: String,
     },
+    ForkSession {
+        session_id: String,
+    },
+    RenameSession {
+        session_id: String,
+        title: String,
+    },
+    DeleteSession {
+        session_id: String,
+    },
     CreateSession {
         workspace: String,
         #[serde(default)]

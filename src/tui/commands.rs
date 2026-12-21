@@ -11,6 +11,8 @@ use std::{path::PathBuf, sync::Arc};
 #[derive(Clone, Debug)]
 pub(super) enum Request {
     New,
+    Fork,
+    Rename(String),
     Clear,
     Unwind,
     Copy,
@@ -187,6 +189,11 @@ pub(super) fn route(
         .map_or((text.trim(), ""), |(verb, arg)| (verb, arg.trim()));
     let request = match verb {
         "/new" => Request::New,
+        "/fork" => Request::Fork,
+        "/rename" => {
+            anyhow::ensure!(!arg.is_empty(), "Usage: /rename <new session title>");
+            Request::Rename(arg.to_owned())
+        }
         "/clear" => Request::Clear,
         "/unwind" => Request::Unwind,
         "/copy" => Request::Copy,
@@ -365,6 +372,17 @@ pub(super) async fn execute_with_defaults_tui(
             let session = handle.session(thread.session.clone()).await?;
             let receipt = handle.create_new_session(&session).await?;
             return Ok(Outcome::Session(receipt));
+        }
+        Request::Fork => {
+            let forked = handle.fork_session(&thread.session).await?;
+            return Ok(Outcome::Notice(format!(
+                "Forked session {} (\"{}\") — resume with `bob --resume {}` or open it in Desktop",
+                forked.id.0, forked.title, forked.id.0
+            )));
+        }
+        Request::Rename(title) => {
+            let renamed = handle.rename_session(&thread.session, &title).await?;
+            return Ok(Outcome::Notice(format!("Renamed session to \"{renamed}\"")));
         }
         Request::Clear => {
             let context = handle.context(thread.id.clone()).await?;

@@ -64,6 +64,8 @@ interface UseCommandRegistryParams {
     handleClearThread: () => Promise<void>;
     handleUnwindThread: () => Promise<void>;
     handleCompactThread: () => Promise<void>;
+    handleForkSession: (sessionId?: string) => Promise<void>;
+    handleRenameSession: (sessionId: string, title: string) => Promise<string>;
     handleModeChange: (mode: PermissionMode) => Promise<void>;
     handleToggleYolo: () => Promise<void>;
     handleModelChange: (model: string, reasoning?: ReasoningEffort) => Promise<void>;
@@ -85,6 +87,8 @@ interface UseCommandRegistryParams {
   remoteRunning: boolean;
   voiceActiveModel: string | null | undefined;
   onOpenNewSession: () => void;
+  onRequestRenameSession: (sessionId: string, title: string) => void;
+  onRequestDeleteSession: (sessionId: string, title: string) => void;
   onOpenFind: () => void;
   onOpenJobs: (job?: JobSummary) => void;
   onToggleNav: (target: "stats" | "memories" | "diagnostics") => void;
@@ -101,6 +105,8 @@ export function useCommandRegistry({
   remoteRunning,
   voiceActiveModel,
   onOpenNewSession,
+  onRequestRenameSession,
+  onRequestDeleteSession,
   onOpenFind,
   onOpenJobs,
   onToggleNav,
@@ -127,6 +133,8 @@ export function useCommandRegistry({
     handleClearThread: onClearThread,
     handleUnwindThread: onUnwindThread,
     handleCompactThread: onCompactThread,
+    handleForkSession: onForkSession,
+    handleRenameSession: onRenameSession,
     handleModeChange: onModeChange,
     handleToggleYolo: onToggleYolo,
     handleModelChange: onModelChange,
@@ -176,6 +184,58 @@ export function useCommandRegistry({
         shortcut: `${modKey}N`,
         keywords: ["create", "workspace"],
         run: onOpenNewSession,
+      },
+      {
+        id: "fork",
+        slash: "/fork",
+        label: "Fork Session",
+        description: "Branch this conversation into an independent session",
+        category: "Session",
+        disabled: !opened,
+        keywords: ["branch", "clone", "copy", "duplicate"],
+        run: () => onForkSession(),
+      },
+      {
+        id: "rename",
+        slash: "/rename",
+        argHint: "[title]",
+        label: "Rename Session",
+        description: "Change the title of the current session",
+        category: "Session",
+        disabled: !opened,
+        keywords: ["title", "label", "name", "rename"],
+        run: async (arg) => {
+          if (!opened) return;
+          const inlineTitle = arg?.trim();
+          if (inlineTitle) {
+            try {
+              await onRenameSession(opened.session.id, inlineTitle);
+            } catch (e) {
+              onError(String(e));
+            }
+          } else {
+            onRequestRenameSession(
+              opened.session.id,
+              opened.session.title || "Untitled session"
+            );
+          }
+        },
+      },
+      {
+        id: "delete-session",
+        label: "Delete Current Session",
+        description: "Permanently delete the active session and its history",
+        category: "Session",
+        disabled: !opened,
+        keywords: ["remove", "trash", "delete"],
+        run: () => {
+          if (opened) {
+            onRequestDeleteSession(
+              opened.session.id,
+              opened.session.title || "Untitled session"
+            );
+          }
+        },
       },
       {
         id: "clear",
@@ -619,6 +679,7 @@ export function useCommandRegistry({
     onCloseTab,
     onCompactThread,
     onError,
+    onForkSession,
     onModeChange,
     onModelChange,
     onOpenFind,
@@ -627,7 +688,10 @@ export function useCommandRegistry({
     onOpenSettings,
     onOpenWorkbenchKind,
     onRefreshGitStatus,
+    onRenameSession,
     onReplaceDraftAndFocus,
+    onRequestDeleteSession,
+    onRequestRenameSession,
     onSetThemeExplicit,
     onToggleAgents,
     onToggleNav,

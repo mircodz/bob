@@ -71,6 +71,7 @@ async fn shutdown_retains_worker_and_owner_past_reply_deadline_until_unknown_com
     let worker = actor.workers[&operation].task.abort_handle();
     let (tx, rx) = mpsc::channel(128);
     let handle = Handle {
+        database: path.clone(),
         tx,
         live: actor.live.subscribe(),
         reader: crate::kernel::read_worker::Reader::open(&path, actor.shared_error.clone(), None)
@@ -180,6 +181,7 @@ async fn shutdown_joins_a_closed_reply_and_propagates_actor_failure() {
             Ok(())
         });
         let handle = Handle {
+            database: dir.0.join("lab.db"),
             tx,
             live,
             reader: crate::kernel::read_worker::Reader::open(

@@ -55,6 +55,16 @@ pub(crate) fn fallback(text: &str) -> String {
     }
 }
 
+pub(crate) fn sanitize_user_title(raw: &str) -> anyhow::Result<String> {
+    let clean: String = raw
+        .chars()
+        .map(|c| if unsafe_character(c) { ' ' } else { c })
+        .collect();
+    let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    anyhow::ensure!(!clean.is_empty(), "session title cannot be empty");
+    Ok(clean.chars().take(120).collect())
+}
+
 pub(crate) fn validated(completion: &Completion) -> Option<String> {
     if completion.stop_reason != StopReason::EndTurn || completion.message.role != Role::Assistant {
         return None;

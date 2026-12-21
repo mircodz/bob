@@ -749,6 +749,47 @@ impl TuiHandle {
         }
     }
 
+    pub(super) async fn fork_session(&self, session: &SessionId) -> Result<SessionSnapshot> {
+        match self {
+            Self::Local(handle) => {
+                let db = handle.database_path().to_path_buf();
+                let sid = session.clone();
+                tokio::task::spawn_blocking(move || bob::kernel::fork_session(&db, &sid))
+                    .await
+                    .context("fork session task failed")?
+            }
+            Self::Remote(remote) => {
+                let opened: OpenedSessionDto = remote
+                    .call(RpcRequest::ForkSession {
+                        session_id: session.0.clone(),
+                    })
+                    .await?;
+                Ok(opened.session)
+            }
+        }
+    }
+
+    pub(super) async fn rename_session(&self, session: &SessionId, title: &str) -> Result<String> {
+        match self {
+            Self::Local(handle) => {
+                let db = handle.database_path().to_path_buf();
+                let sid = session.clone();
+                let title = title.to_owned();
+                tokio::task::spawn_blocking(move || bob::kernel::rename_session(&db, &sid, &title))
+                    .await
+                    .context("rename session task failed")?
+            }
+            Self::Remote(remote) => {
+                remote
+                    .call(RpcRequest::RenameSession {
+                        session_id: session.0.clone(),
+                        title: title.to_owned(),
+                    })
+                    .await
+            }
+        }
+    }
+
     pub(super) async fn remote_memories(
         &self,
         workspace: Option<String>,

@@ -439,11 +439,13 @@ mod tests {
         let mut draft = Draft::default();
         draft.insert("/");
         completion.refresh(&draft, &[], &[]);
-        assert_eq!(completion.items.len(), 24);
+        assert_eq!(completion.items.len(), 26);
         assert_eq!(completion.items[0].label, "/new");
-        assert_eq!(completion.items[2].label, "/unwind");
-        assert_eq!(completion.items[5].label, "/stats");
-        assert_eq!(completion.items[23].label, "/exit");
+        assert_eq!(completion.items[1].label, "/fork");
+        assert_eq!(completion.items[2].label, "/rename");
+        assert_eq!(completion.items[4].label, "/unwind");
+        assert_eq!(completion.items[7].label, "/stats");
+        assert_eq!(completion.items[25].label, "/exit");
         draft.insert("co");
         completion.refresh(&draft, &[], &[]);
         assert_eq!(

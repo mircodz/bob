@@ -1,5 +1,10 @@
 pub const COMMANDS: &[(&str, &str)] = &[
     ("/new", "start a fresh session (new conversation)"),
+    (
+        "/fork",
+        "fork this conversation into an independent session",
+    ),
+    ("/rename", "rename the current session"),
     ("/clear", "clear the conversation context (agent forgets)"),
     (
         "/unwind",

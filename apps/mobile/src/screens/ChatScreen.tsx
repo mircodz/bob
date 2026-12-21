@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronRight,
   GitBranch,
+  GitFork,
   ImagePlus,
   Loader2,
   Moon,
@@ -62,6 +63,7 @@ interface ChatScreenProps {
   theme: "dark" | "light";
   onToggleTheme: () => void;
   onBack: () => void;
+  onOpenForkedSession: (opened: OpenedSessionDto) => void;
   onReconnect: () => Promise<void>;
 }
 
@@ -90,6 +92,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   theme,
   onToggleTheme,
   onBack,
+  onOpenForkedSession,
   onReconnect,
 }) => {
   const [mode, setMode] = useState<"live" | "read_only" | "connecting">(
@@ -1289,6 +1292,22 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                   >
                     <Play size={17} />
                     Resume thread
+                  </button>
+                  <button
+                    type="button"
+                    className="mobile-menu-item"
+                    onClick={async () => {
+                      setMenuOpen(false);
+                      try {
+                        const forked = await remoteApi.forkSession(sessionId);
+                        onOpenForkedSession(forked);
+                      } catch (err) {
+                        setError(String(err));
+                      }
+                    }}
+                  >
+                    <GitFork size={17} />
+                    Fork session
                   </button>
                   <button
                     type="button"

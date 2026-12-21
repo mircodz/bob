@@ -6,7 +6,12 @@ import { ChildAttentionBar } from "./components/ChildAttentionBar";
 import { CommandPalette } from "./components/CommandPalette";
 import { Composer } from "./components/Composer";
 import { MemoryView } from "./components/MemoryView";
-import { InspectorModal, NewSessionModal } from "./components/Modals";
+import {
+  DeleteSessionModal,
+  InspectorModal,
+  NewSessionModal,
+  RenameSessionModal,
+} from "./components/Modals";
 import { PromptDeck } from "./components/PromptDeck";
 import { ProviderOnboarding } from "./components/ProviderOnboarding";
 import { RightWorkbench, type WorkbenchKind } from "./components/RightWorkbench";
@@ -45,6 +50,14 @@ export const App: React.FC = () => {
   const [findOpen, setFindOpen] = useState(false);
   const [findFocusToken, setFindFocusToken] = useState(0);
   const [newSessionOpen, setNewSessionOpen] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<{
+    sessionId: string;
+    title: string;
+  } | null>(null);
+  const [renameTarget, setRenameTarget] = useState<{
+    sessionId: string;
+    title: string;
+  } | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [inspector, setInspector] = useState<InspectorState | null>(null);
   const [remoteRunning, setRemoteRunning] = useState(false);
@@ -218,6 +231,20 @@ export const App: React.FC = () => {
   );
   const handleCloseInspector = useCallback(() => setInspector(null), []);
 
+  const handleRequestRenameSession = useCallback(
+    (sessionId: string, title: string) => {
+      setRenameTarget({ sessionId, title });
+    },
+    []
+  );
+
+  const handleRequestDeleteSession = useCallback(
+    (sessionId: string, title: string) => {
+      setDeleteTarget({ sessionId, title });
+    },
+    []
+  );
+
   const commands = useCommandRegistry({
     composer,
     sessionTabs,
@@ -226,6 +253,8 @@ export const App: React.FC = () => {
     remoteRunning,
     voiceActiveModel: voice.voiceStatus?.active_model,
     onOpenNewSession: handleOpenNewSession,
+    onRequestRenameSession: handleRequestRenameSession,
+    onRequestDeleteSession: handleRequestDeleteSession,
     onOpenFind: handleOpenFind,
     onOpenJobs: handleOpenJobs,
     onToggleNav: handleToggleNav,
@@ -376,6 +405,9 @@ export const App: React.FC = () => {
             }
             onToggleWorkspaceGroup={layout.toggleWorkspaceGroup}
             onOpenSession={(sid) => void sessionTabs.openSession(sid)}
+            onForkSession={(sid) => void sessionTabs.handleForkSession(sid)}
+            onRequestRenameSession={handleRequestRenameSession}
+            onRequestDeleteSession={handleRequestDeleteSession}
             onStartResize={layout.startSidebarResize}
             onResetWidth={layout.resetSidebarWidth}
           />
@@ -450,7 +482,6 @@ export const App: React.FC = () => {
                     workbench.openWorkbenchKind("diffs");
                   }}
                   onOpenLspSettings={() => setSettingsTab("lsp")}
-                  onCompact={() => void sessionTabs.handleCompactThread()}
                   onToggleFind={handleToggleFind}
                 />
               )}
@@ -642,6 +673,24 @@ export const App: React.FC = () => {
             recentWorkspaces={bootstrap?.workspaces || []}
             onClose={() => setNewSessionOpen(false)}
             onCreate={sessionTabs.handleCreateSession}
+          />
+        )}
+
+        {renameTarget && (
+          <RenameSessionModal
+            initialTitle={renameTarget.title}
+            onClose={() => setRenameTarget(null)}
+            onConfirm={async (title) => {
+              await sessionTabs.handleRenameSession(renameTarget.sessionId, title);
+            }}
+          />
+        )}
+
+        {deleteTarget && (
+          <DeleteSessionModal
+            title={deleteTarget.title}
+            onClose={() => setDeleteTarget(null)}
+            onConfirm={() => sessionTabs.handleDeleteSession(deleteTarget.sessionId)}
           />
         )}
 

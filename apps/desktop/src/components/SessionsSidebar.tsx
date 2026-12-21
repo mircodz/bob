@@ -6,12 +6,16 @@ import {
   Folder,
   FolderOpen,
   GitBranch,
+  GitFork,
   Laptop,
   Loader2,
+  MoreHorizontal,
+  Pencil,
   Plus,
   RefreshCw,
   Search,
   Server,
+  Trash2,
   X,
 } from "lucide-react";
 import type { MachineStatusDto } from "../api/tauri";
@@ -42,6 +46,9 @@ interface SessionsSidebarProps {
   onLoadMore: (appendBefore: number) => void;
   onToggleWorkspaceGroup: (groupKey: string) => void;
   onOpenSession: (sessionId: string) => void;
+  onForkSession: (sessionId: string) => void;
+  onRequestRenameSession: (sessionId: string, title: string) => void;
+  onRequestDeleteSession: (sessionId: string, title: string) => void;
   onStartResize: (e: React.MouseEvent) => void;
   onResetWidth: () => void;
 }
@@ -68,11 +75,21 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({
   onLoadMore,
   onToggleWorkspaceGroup,
   onOpenSession,
+  onForkSession,
+  onRequestRenameSession,
+  onRequestDeleteSession,
   onStartResize,
   onResetWidth,
 }) => {
   const [menuOpen, setMenuOpen] = useState(false);
   const switcherRef = useRef<HTMLDivElement | null>(null);
+  const [sessionMenu, setSessionMenu] = useState<{
+    sessionId: string;
+    title: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const sessionMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -84,6 +101,43 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({
     document.addEventListener("mousedown", onDocDown);
     return () => document.removeEventListener("mousedown", onDocDown);
   }, [menuOpen]);
+
+  useEffect(() => {
+    if (!sessionMenu) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (
+        sessionMenuRef.current &&
+        !sessionMenuRef.current.contains(e.target as Node)
+      ) {
+        setSessionMenu(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setSessionMenu(null);
+    };
+    const onScroll = () => setSessionMenu(null);
+    document.addEventListener("mousedown", onDocDown);
+    document.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", onScroll);
+    return () => {
+      document.removeEventListener("mousedown", onDocDown);
+      document.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", onScroll);
+    };
+  }, [sessionMenu]);
+
+  const openSessionMenuAt = (
+    sessionId: string,
+    title: string,
+    rawX: number,
+    rawY: number
+  ) => {
+    const menuWidth = 172;
+    const menuHeight = 116;
+    const x = Math.max(8, Math.min(rawX, window.innerWidth - menuWidth - 8));
+    const y = Math.max(8, Math.min(rawY, window.innerHeight - menuHeight - 8));
+    setSessionMenu({ sessionId, title, x, y });
+  };
 
   const activeMachine =
     activeHostId === "local"
@@ -314,59 +368,93 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({
                     const subLabel = meta?.is_worktree
                       ? meta.branch || meta.workspace_label
                       : meta?.workspace_label || null;
+                    const displayTitle = s.title || s.preview || "Untitled session";
+                    const rowMenuOpen = sessionMenu?.sessionId === s.id;
                     return (
-                      <button
+                      <div
                         key={s.id}
-                        type="button"
-                        className={`session-item ${selected ? "selected" : ""}`}
-                        onClick={() => onOpenSession(s.id)}
-                        title={s.workspace}
+                        className={`session-item-wrap ${rowMenuOpen ? "menu-open" : ""}`}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          openSessionMenuAt(s.id, displayTitle, e.clientX, e.clientY);
+                        }}
                       >
-                        <div className="session-item-top">
-                          <span className="session-title">
-                            {s.title || s.preview || "Untitled session"}
-                          </span>
-                          <span className="session-item-trail">
-                            {tab ? (
-                              <span
-                                className={`tab-status-dot ${
-                                  tab.status === "working"
-                                    ? "working"
-                                    : tab.status === "waiting"
-                                      ? "waiting"
-                                      : tab.status === "failed"
-                                        ? "failed"
-                                        : tab.unread
-                                          ? "unread"
-                                          : "open"
-                                }`}
-                                title={`Open in tab (${tab.status})`}
-                              />
-                            ) : (
-                              isActiveElsewhere && (
-                                <span
-                                  className="live-dot"
-                                  title="Active in another bob process (opens in Live Inspect)"
-                                />
-                              )
-                            )}
-                            <span className="session-time mono">
-                              {formatRelativeTime(s.updated_at)}
+                        <button
+                          type="button"
+                          className={`session-item ${selected ? "selected" : ""}`}
+                          onClick={() => onOpenSession(s.id)}
+                          title={s.workspace}
+                        >
+                          <div className="session-item-top">
+                            <span className="session-title">
+                              {displayTitle}
                             </span>
-                          </span>
-                        </div>
-                        {subLabel && (
-                          <div className="session-sub-row">
-                            <span
-                              className="session-sub-badge"
-                              title={meta?.workspace_label || subLabel}
-                            >
-                              {meta?.is_worktree && <GitBranch size={9} />}
-                              {subLabel}
+                            <span className="session-item-trail">
+                              {tab ? (
+                                <span
+                                  className={`tab-status-dot ${
+                                    tab.status === "working"
+                                      ? "working"
+                                      : tab.status === "waiting"
+                                        ? "waiting"
+                                        : tab.status === "failed"
+                                          ? "failed"
+                                          : tab.unread
+                                            ? "unread"
+                                            : "open"
+                                  }`}
+                                  title={`Open in tab (${tab.status})`}
+                                />
+                              ) : (
+                                isActiveElsewhere && (
+                                  <span
+                                    className="live-dot"
+                                    title="Active in another bob process (opens in Live Inspect)"
+                                  />
+                                )
+                              )}
+                              <span className="session-time mono">
+                                {formatRelativeTime(s.updated_at)}
+                              </span>
                             </span>
                           </div>
-                        )}
-                      </button>
+                          {subLabel && (
+                            <div className="session-sub-row">
+                              <span
+                                className="session-sub-badge"
+                                title={meta?.workspace_label || subLabel}
+                              >
+                                {meta?.is_worktree && <GitBranch size={9} />}
+                                {subLabel}
+                              </span>
+                            </div>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          className="session-more-btn"
+                          aria-label={`Actions for ${displayTitle}`}
+                          aria-haspopup="menu"
+                          aria-expanded={rowMenuOpen}
+                          title="Session actions"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (rowMenuOpen) {
+                              setSessionMenu(null);
+                              return;
+                            }
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            openSessionMenuAt(
+                              s.id,
+                              displayTitle,
+                              rect.right - 168,
+                              rect.bottom + 4
+                            );
+                          }}
+                        >
+                          <MoreHorizontal size={13} />
+                        </button>
+                      </div>
                     );
                   })}
                 </div>
@@ -377,6 +465,55 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({
 
         {!loadingSessions && groupedSessions.length === 0 && (
           <div className="rail-empty-note">No matching sessions</div>
+        )}
+
+        {sessionMenu && (
+          <div
+            ref={sessionMenuRef}
+            className="session-context-menu"
+            role="menu"
+            style={{ left: sessionMenu.x, top: sessionMenu.y }}
+          >
+            <button
+              type="button"
+              role="menuitem"
+              className="session-context-item"
+              onClick={() => {
+                const { sessionId, title } = sessionMenu;
+                setSessionMenu(null);
+                onRequestRenameSession(sessionId, title);
+              }}
+            >
+              <Pencil size={13} color="var(--text-2)" />
+              Rename
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="session-context-item"
+              onClick={() => {
+                const sid = sessionMenu.sessionId;
+                setSessionMenu(null);
+                onForkSession(sid);
+              }}
+            >
+              <GitFork size={13} color="var(--text-2)" />
+              Fork session
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="session-context-item danger"
+              onClick={() => {
+                const { sessionId, title } = sessionMenu;
+                setSessionMenu(null);
+                onRequestDeleteSession(sessionId, title);
+              }}
+            >
+              <Trash2 size={13} />
+              Delete session
+            </button>
+          </div>
         )}
 
         {nextBefore !== null && !loadingSessions && (

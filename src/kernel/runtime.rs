@@ -57,6 +57,7 @@ pub(crate) const RUNNABLE_SQL: &str = "SELECT EXISTS(SELECT 1 FROM runs r JOIN t
 pub struct Runtime;
 #[derive(Clone)]
 pub struct Handle {
+    database: std::path::PathBuf,
     tx: mpsc::Sender<Input>,
     live: watch::Receiver<Arc<LiveSnapshot>>,
     reader: crate::kernel::read_worker::Reader,
@@ -202,6 +203,7 @@ impl Runtime {
         )
         .await?;
         Ok(Handle {
+            database: reader_path,
             tx,
             live,
             reader,
@@ -211,6 +213,10 @@ impl Runtime {
 }
 
 impl Handle {
+    pub fn database_path(&self) -> &Path {
+        &self.database
+    }
+
     pub async fn activate_session(
         &self,
         session: SessionId,

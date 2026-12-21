@@ -1661,6 +1661,1021 @@ pub fn prune_empty_sessions(
     Ok(pruned)
 }
 
+fn collect_session_candidate_artifacts(
+    db: &Connection,
+    session: &SessionId,
+) -> anyhow::Result<std::collections::HashSet<String>> {
+    use crate::types::{ContentBlock, Message};
+    use serde_json::Value;
+    use std::collections::HashSet;
+
+    let mut candidates = HashSet::new();
+    let mut message_candidates = Vec::new();
+    let mut manifest_candidates = Vec::new();
+    let mut checkpoint_candidates = Vec::new();
+
+    let queries: [(&str, bool, bool); 10] = [
+        (
+            "SELECT e.model FROM entries e JOIN threads t ON t.id=e.thread WHERE t.session=?1 AND e.model IS NOT NULL",
+            true,
+            false,
+        ),
+        (
+            "SELECT e.result FROM entries e JOIN threads t ON t.id=e.thread WHERE t.session=?1 AND e.result IS NOT NULL",
+            false,
+            false,
+        ),
+        (
+            "SELECT o.result FROM operations o JOIN threads t ON t.id=o.thread WHERE t.session=?1 AND o.result IS NOT NULL",
+            false,
+            false,
+        ),
+        (
+            "SELECT o.display_result FROM operations o JOIN threads t ON t.id=o.thread WHERE t.session=?1 AND o.display_result IS NOT NULL",
+            false,
+            false,
+        ),
+        (
+            "SELECT w.model FROM working w JOIN threads t ON t.id=w.thread WHERE t.session=?1 AND w.model IS NOT NULL",
+            true,
+            false,
+        ),
+        (
+            "SELECT r.outcome FROM runs r JOIN threads t ON t.id=r.thread WHERE t.session=?1 AND r.outcome IS NOT NULL",
+            false,
+            false,
+        ),
+        (
+            "SELECT a.outcome FROM agents a JOIN threads t ON t.id=a.thread WHERE t.session=?1 AND a.outcome IS NOT NULL",
+            false,
+            false,
+        ),
+        (
+            "SELECT j.result FROM jobs j WHERE (j.session=?1 OR j.thread IN (SELECT id FROM threads WHERE session=?1)) AND j.result IS NOT NULL",
+            false,
+            false,
+        ),
+        (
+            "SELECT c.manifest FROM checkpoints c JOIN threads t ON t.id=c.thread WHERE t.session=?1 AND c.manifest IS NOT NULL",
+            false,
+            true,
+        ),
+        (
+            "SELECT CASE WHEN json_valid(o.input) THEN json_extract(o.input,'$.manifest') END FROM operations o JOIN threads t ON t.id=o.thread WHERE t.session=?1",
+            false,
+            false,
+        ),
+    ];
+    for (idx, (sql, is_message, is_checkpoint)) in queries.iter().enumerate() {
+        let mut stmt = db.prepare(sql)?;
+        let rows = stmt.query_map([session], |r| r.get::<_, Option<String>>(0))?;
+        for row in rows {
+            if let Some(id) = row? {
+                if id.is_empty() {
+                    continue;
+                }
+                candidates.insert(id.clone());
+                if *is_message {
+                    message_candidates.push(id.clone());
+                }
+                if *is_checkpoint {
+                    checkpoint_candidates.push(id.clone());
+                }
+                if idx == 9 {
+                    manifest_candidates.push(id);
+                }
+            }
+        }
+    }
+
+    {
+        let mut stmt = db.prepare(
+            "SELECT CASE WHEN o.prepared IS NOT NULL AND json_valid(o.prepared) THEN json_extract(o.prepared,'$.manifest') END
+             FROM operations o JOIN threads t ON t.id=o.thread WHERE t.session=?1",
+        )?;
+        let rows = stmt.query_map([session], |r| r.get::<_, Option<String>>(0))?;
+        for row in rows {
+            if let Some(id) = row? {
+                if !id.is_empty() {
+                    candidates.insert(id.clone());
+                    manifest_candidates.push(id);
+                }
+            }
+        }
+    }
+
+    if crate::kernel::attachments::has_table(db)? {
+        let mut stmt = db.prepare(
+            "SELECT sa.artifact FROM submission_attachments sa
+             JOIN submissions s ON s.id=sa.submission
+             JOIN threads t ON t.id=s.thread
+             WHERE t.session=?1",
+        )?;
+        let rows = stmt.query_map([session], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            candidates.insert(row?);
+        }
+    }
+
+    for id in checkpoint_candidates {
+        if let Ok(raw) = full_artifact(db, &ArtifactId(id)) {
+            if let Ok(ids) = serde_json::from_str::<Vec<String>>(&raw) {
+                for msg_id in ids {
+                    candidates.insert(msg_id.clone());
+                    message_candidates.push(msg_id);
+                }
+            }
+        }
+    }
+
+    for id in manifest_candidates {
+        if let Ok(raw) = full_artifact(db, &ArtifactId(id)) {
+            if let Ok(compact) = serde_json::from_str::<CompactRequestManifest>(&raw) {
+                if compact.format == COMPACT_MANIFEST_FORMAT {
+                    candidates.insert(compact.system_artifact.0);
+                    candidates.insert(compact.tools_artifact.0);
+                    for msg_id in compact.message_artifacts {
+                        candidates.insert(msg_id.0.clone());
+                        message_candidates.push(msg_id.0);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut visited = HashSet::new();
+    while let Some(id) = message_candidates.pop() {
+        if !visited.insert(id.clone()) {
+            continue;
+        }
+        let Ok(raw) = full_artifact(db, &ArtifactId(id)) else {
+            continue;
+        };
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            if let Some(output) = val.get("output").and_then(|v| v.as_str()) {
+                candidates.insert(output.to_owned());
+            }
+        }
+        if let Ok(message) = serde_json::from_str::<Message>(&raw) {
+            for block in message.content {
+                if let ContentBlock::Image {
+                    artifact: Some(art_id),
+                    ..
+                } = block
+                {
+                    candidates.insert(art_id);
+                }
+            }
+        }
+    }
+
+    Ok(candidates)
+}
+
+fn delete_session_in_store(store: &mut Store, session: &SessionId) -> anyhow::Result<bool> {
+    let tx = store
+        .db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)",
+        [session],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Ok(false);
+    }
+
+    let candidate_artifacts = collect_session_candidate_artifacts(&tx, session)?;
+    let has_blobs = has_blobs_schema(&tx)?;
+
+    tx.execute(
+        "DELETE FROM job_spool WHERE job IN (SELECT id FROM jobs WHERE session=?1 OR thread IN (SELECT id FROM threads WHERE session=?1))",
+        [session],
+    )?;
+    tx.execute(
+        "DELETE FROM task_groups WHERE operation IN (SELECT id FROM operations WHERE thread IN (SELECT id FROM threads WHERE session=?1)) OR job IN (SELECT id FROM jobs WHERE session=?1)",
+        [session],
+    )?;
+    tx.execute(
+        "DELETE FROM jobs WHERE session=?1 OR thread IN (SELECT id FROM threads WHERE session=?1)",
+        [session],
+    )?;
+    tx.execute(
+        "DELETE FROM coordination WHERE source IN (SELECT id FROM threads WHERE session=?1) OR destination IN (SELECT id FROM threads WHERE session=?1)",
+        [session],
+    )?;
+    tx.execute(
+        "DELETE FROM agents WHERE thread IN (SELECT id FROM threads WHERE session=?1) OR operation IN (SELECT id FROM operations WHERE thread IN (SELECT id FROM threads WHERE session=?1))",
+        [session],
+    )?;
+    if crate::kernel::attachments::has_table(&tx)? {
+        tx.execute(
+            "DELETE FROM submission_attachments WHERE submission IN (SELECT id FROM submissions WHERE thread IN (SELECT id FROM threads WHERE session=?1))",
+            [session],
+        )?;
+    }
+    tx.execute(
+        "DELETE FROM effect_claims WHERE session=?1 OR operation IN (SELECT id FROM operations WHERE thread IN (SELECT id FROM threads WHERE session=?1))",
+        [session],
+    )?;
+    tx.execute(
+        "DELETE FROM decisions WHERE operation IN (SELECT id FROM operations WHERE thread IN (SELECT id FROM threads WHERE session=?1))",
+        [session],
+    )?;
+    tx.execute(
+        "DELETE FROM human_controls WHERE operation IN (SELECT id FROM operations WHERE thread IN (SELECT id FROM threads WHERE session=?1))",
+        [session],
+    )?;
+    tx.execute(
+        "DELETE FROM usage WHERE operation IN (SELECT id FROM operations WHERE thread IN (SELECT id FROM threads WHERE session=?1)) OR thread IN (SELECT id FROM threads WHERE session=?1)",
+        [session],
+    )?;
+    tx.execute(
+        "DELETE FROM checkpoints WHERE thread IN (SELECT id FROM threads WHERE session=?1)",
+        [session],
+    )?;
+    tx.execute(
+        "DELETE FROM entries WHERE thread IN (SELECT id FROM threads WHERE session=?1)",
+        [session],
+    )?;
+    tx.execute(
+        "DELETE FROM working WHERE thread IN (SELECT id FROM threads WHERE session=?1)",
+        [session],
+    )?;
+    tx.execute(
+        "DELETE FROM operations WHERE thread IN (SELECT id FROM threads WHERE session=?1)",
+        [session],
+    )?;
+    tx.execute(
+        "DELETE FROM submissions WHERE thread IN (SELECT id FROM threads WHERE session=?1)",
+        [session],
+    )?;
+    tx.execute(
+        "DELETE FROM runs WHERE thread IN (SELECT id FROM threads WHERE session=?1)",
+        [session],
+    )?;
+    tx.execute(
+        "DELETE FROM model_context WHERE thread IN (SELECT id FROM threads WHERE session=?1)",
+        [session],
+    )?;
+    tx.execute(
+        "DELETE FROM compactions WHERE thread IN (SELECT id FROM threads WHERE session=?1)",
+        [session],
+    )?;
+    tx.execute(
+        "DELETE FROM todos WHERE thread IN (SELECT id FROM threads WHERE session=?1)",
+        [session],
+    )?;
+    tx.execute(
+        "DELETE FROM contexts WHERE thread IN (SELECT id FROM threads WHERE session=?1)",
+        [session],
+    )?;
+    if crate::kernel::titles::has_schema(&tx)? {
+        tx.execute("DELETE FROM session_titles WHERE session=?1", [session])?;
+    }
+    tx.execute(
+        "DELETE FROM changes WHERE reference=?1 OR thread IN (SELECT id FROM threads WHERE session=?1)",
+        [session],
+    )?;
+    tx.execute("DELETE FROM session_owners WHERE session=?1", [session])?;
+    tx.execute("DELETE FROM session_changes WHERE session=?1", [session])?;
+    tx.execute("DELETE FROM threads WHERE session=?1", [session])?;
+    let deleted = tx.execute("DELETE FROM sessions WHERE id=?1", [session])? > 0;
+
+    if deleted && !candidate_artifacts.is_empty() {
+        let live = crate::kernel::maintenance::collect_live_artifacts(&tx)?;
+        let mut candidate_blobs = std::collections::HashSet::new();
+        for id in candidate_artifacts {
+            if live.contains(&id) {
+                continue;
+            }
+            if has_blobs {
+                if let Ok(Some(Some(hash))) = tx
+                    .query_row("SELECT blob FROM artifacts WHERE id=?1", [&id], |r| {
+                        r.get::<_, Option<String>>(0)
+                    })
+                    .optional()
+                {
+                    candidate_blobs.insert(hash);
+                }
+            }
+            tx.execute("DELETE FROM chunks WHERE artifact=?1", [&id])?;
+            tx.execute("DELETE FROM artifacts WHERE id=?1", [&id])?;
+        }
+        if has_blobs {
+            for hash in candidate_blobs {
+                let referenced: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM artifacts WHERE blob=?1)",
+                    [&hash],
+                    |r| r.get(0),
+                )?;
+                if !referenced {
+                    tx.execute("DELETE FROM blob_chunks WHERE hash=?1", [&hash])?;
+                    tx.execute("DELETE FROM blobs WHERE hash=?1", [&hash])?;
+                }
+            }
+        }
+    }
+
+    tx.commit()?;
+    Ok(deleted)
+}
+
+/// Permanently deletes `session` and all of its threads, runs, operations, jobs, and
+/// unshared artifacts/blobs from `database`. Refuses to delete a session that is
+/// currently claimed by a live process.
+pub fn delete_session(database: &Path, session: &SessionId) -> anyhow::Result<bool> {
+    if !database.is_file() {
+        return Ok(false);
+    }
+    let path = crate::kernel::ownership::canonical_database_path(database)?;
+    let claim = crate::kernel::SessionClaim::acquire(&path, session.clone()).map_err(|_| {
+        anyhow::anyhow!(
+            "session {} is currently open in another bob process; close it there before deleting",
+            session.0
+        )
+    })?;
+    let mut store = Store::open(&path)?;
+    let deleted = delete_session_in_store(&mut store, session)?;
+    drop(store);
+    drop(claim);
+    if deleted {
+        let _ = std::fs::remove_file(crate::kernel::ownership::session_lock_path(&path, session));
+    }
+    Ok(deleted)
+}
+
+fn forked_title(base: &str) -> String {
+    let trimmed = base.trim();
+    if trimmed.is_empty() {
+        "Untitled session (fork)".into()
+    } else if trimmed.ends_with(" (fork)") {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed} (fork)")
+    }
+}
+
+fn remap_thread_ids(text: &str, thread_map: &std::collections::HashMap<String, String>) -> String {
+    if thread_map.is_empty() || text.len() < 36 {
+        return text.to_owned();
+    }
+    let mut out = text.to_owned();
+    for (old_id, new_id) in thread_map {
+        if out.contains(old_id.as_str()) {
+            out = out.replace(old_id.as_str(), new_id.as_str());
+        }
+    }
+    out
+}
+
+fn fork_session_in_store(store: &mut Store, source: &SessionId) -> anyhow::Result<SessionSnapshot> {
+    use std::collections::HashMap;
+
+    let tx = store
+        .db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let (workspace, policy, permissions): (String, String, String) = tx
+        .query_row(
+            "SELECT workspace,policy,permissions FROM sessions WHERE id=?1",
+            [source],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .ok_or_else(|| anyhow::anyhow!("session {} not found", source.0))?;
+
+    // Load the entire thread tree (root + all subagents and nested descendants) in creation order.
+    let src_threads: Vec<(String, Option<String>, String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id,parent_run,name,profile FROM threads WHERE session=?1 ORDER BY rowid",
+        )?;
+        let rows = stmt.query_map([source], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    let src_root = src_threads
+        .iter()
+        .find(|(_, parent_run, _, _)| parent_run.is_none())
+        .map(|(id, _, _, _)| ThreadId(id.clone()))
+        .ok_or_else(|| anyhow::anyhow!("root thread missing for session {}", source.0))?;
+
+    let (src_title, _) = crate::kernel::titles::effective(&tx, source, &src_root)?;
+    let new_title = forked_title(&src_title);
+
+    let root_epoch: i64 = tx
+        .query_row(
+            "SELECT epoch FROM contexts WHERE thread=?1",
+            [&src_root],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+
+    // Pre-allocate fresh IDs for every thread and every run so `threads.parent_run`
+    // and cross-thread coordination references remap cleanly.
+    let mut thread_map: HashMap<String, String> = HashMap::with_capacity(src_threads.len());
+    for (old_tid, _, _, _) in &src_threads {
+        thread_map.insert(old_tid.clone(), ThreadId::new().0);
+    }
+
+    let src_runs: Vec<_> = {
+        let mut stmt = tx.prepare(
+            "SELECT r.id,r.thread,r.state,r.requests,r.retry_count,r.output_override,r.compact_only,r.epoch,r.failure,r.outcome
+             FROM runs r JOIN threads t ON t.id=r.thread
+             WHERE t.session=?1
+             ORDER BY r.ordinal",
+        )?;
+        let rows = stmt.query_map([source], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, i64>(7)?,
+                r.get::<_, Option<String>>(8)?,
+                r.get::<_, Option<String>>(9)?,
+            ))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    let mut run_map: HashMap<String, String> = HashMap::with_capacity(src_runs.len());
+    for (old_run_id, ..) in &src_runs {
+        run_map.insert(old_run_id.clone(), RunId::new().0);
+    }
+
+    let new_session = SessionId::new();
+    let new_root = ThreadId(thread_map[&src_root.0].clone());
+
+    tx.execute(
+        "INSERT INTO sessions(id,workspace,policy,revision,permissions) VALUES(?1,?2,?3,0,?4)",
+        params![new_session, workspace, policy, permissions],
+    )?;
+
+    // Insert threads with parent_run = NULL first, then insert runs, then wire parent_run
+    // so arbitrary nesting order never violates run foreign-key ordering.
+    for (old_tid, _, name, profile) in &src_threads {
+        let new_tid = &thread_map[old_tid];
+        tx.execute(
+            "INSERT INTO threads(id,session,parent_run,name,profile,held,profile_revision) VALUES(?1,?2,NULL,?3,?4,0,0)",
+            params![new_tid, new_session, name, profile],
+        )?;
+    }
+
+    if crate::kernel::titles::has_schema(&tx)? {
+        tx.execute(
+            "INSERT INTO session_titles(session,thread,title,state,input,model,epoch,profile_revision,dispatched)
+             VALUES(?1,?2,?3,'generated','','',?4,0,1)",
+            params![new_session, new_root, new_title, root_epoch],
+        )?;
+    }
+
+    // Clone runs across all threads (coercing any in-flight run to completed so the fork starts idle).
+    for (
+        old_id,
+        old_thread,
+        state,
+        requests,
+        retry_count,
+        output_override,
+        compact_only,
+        epoch,
+        failure,
+        outcome,
+    ) in src_runs
+    {
+        let Some(new_tid) = thread_map.get(&old_thread) else {
+            continue;
+        };
+        let new_id = &run_map[&old_id];
+        let clean_state = match state.as_str() {
+            "completed" | "failed" | "cancelled" => state.as_str(),
+            _ => "completed",
+        };
+        tx.execute(
+            "INSERT INTO runs(id,thread,state,requests,retry_count,retry_at,output_override,compact_only,epoch,failure,outcome)
+             VALUES(?1,?2,?3,?4,?5,0,?6,?7,?8,?9,?10)",
+            params![
+                new_id,
+                new_tid,
+                clean_state,
+                requests,
+                retry_count,
+                output_override,
+                compact_only,
+                epoch,
+                failure,
+                outcome
+            ],
+        )?;
+        tx.execute(
+            "UPDATE runs SET epoch=?1 WHERE id=?2",
+            params![epoch, new_id],
+        )?;
+    }
+
+    for (old_tid, old_parent_run, _, _) in &src_threads {
+        if let Some(new_parent_run) = old_parent_run
+            .as_deref()
+            .and_then(|run_id| run_map.get(run_id))
+        {
+            let new_tid = &thread_map[old_tid];
+            tx.execute(
+                "UPDATE threads SET parent_run=?1 WHERE id=?2",
+                params![new_parent_run, new_tid],
+            )?;
+        }
+    }
+
+    // Clone submissions across all threads (terminal or referenced by entries/coordination).
+    let mut sub_map: HashMap<String, String> = HashMap::new();
+    let has_attachments = crate::kernel::attachments::has_table(&tx)?;
+    {
+        let mut stmt = tx.prepare(
+            "SELECT s.id,s.thread,s.source,s.sender,s.text,s.state,s.run,s.owner_run
+             FROM submissions s JOIN threads t ON t.id=s.thread
+             WHERE t.session=?1
+               AND (s.state IN ('settled','cancelled','recalled')
+                    OR s.id IN (SELECT e.submission FROM entries e JOIN threads et ON et.id=e.thread WHERE et.session=?1 AND e.submission IS NOT NULL)
+                    OR s.id IN (SELECT c.submission FROM coordination c JOIN threads ct ON ct.id=c.destination WHERE ct.session=?1 AND c.submission IS NOT NULL))
+             ORDER BY s.rowid",
+        )?;
+        let rows: Vec<_> = stmt
+            .query_map([source], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                ))
+            })?
+            .collect::<Result<_, _>>()?;
+        for (old_id, old_thread, source_kind, sender, text, state, run, owner_run) in rows {
+            let Some(new_tid) = thread_map.get(&old_thread) else {
+                continue;
+            };
+            let new_id = CommandId::new().0;
+            let clean_state = match state.as_str() {
+                "settled" | "cancelled" | "recalled" => state.as_str(),
+                _ => "settled",
+            };
+            let new_sender = sender.and_then(|s| thread_map.get(&s).cloned());
+            let new_run = run.and_then(|r| run_map.get(&r).cloned());
+            let new_owner_run = owner_run.and_then(|r| run_map.get(&r).cloned());
+            let new_text = remap_thread_ids(&text, &thread_map);
+            tx.execute(
+                "INSERT INTO submissions(id,thread,source,sender,text,state,run,owner_run)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![
+                    new_id,
+                    new_tid,
+                    source_kind,
+                    new_sender,
+                    new_text,
+                    clean_state,
+                    new_run,
+                    new_owner_run
+                ],
+            )?;
+            if has_attachments {
+                let mut att_stmt = tx.prepare(
+                    "SELECT ordinal,artifact,media_type,filename,byte_length
+                     FROM submission_attachments WHERE submission=?1 ORDER BY ordinal",
+                )?;
+                let atts: Vec<_> = att_stmt
+                    .query_map([&old_id], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                            r.get::<_, i64>(4)?,
+                        ))
+                    })?
+                    .collect::<Result<_, _>>()?;
+                for (ordinal, artifact_id, media_type, filename, byte_length) in atts {
+                    tx.execute(
+                        "INSERT INTO submission_attachments(submission,ordinal,artifact,media_type,filename,byte_length)
+                         VALUES(?1,?2,?3,?4,?5,?6)",
+                        params![new_id, ordinal, artifact_id, media_type, filename, byte_length],
+                    )?;
+                }
+            }
+            sub_map.insert(old_id, new_id);
+        }
+    }
+
+    // Clone operations across all threads (stripping prepared/live approvals and coercing
+    // any non-terminal state to cancelled).
+    let mut op_map: HashMap<String, String> = HashMap::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT o.id,o.run,o.thread,o.name,o.kind,o.call_id,o.input,o.state,o.result,o.display_result,o.presentation,o.effect_write,o.epoch,o.profile_revision,o.created_at,o.started_at,o.first_output_at,o.finished_at
+             FROM operations o JOIN threads t ON t.id=o.thread
+             WHERE t.session=?1
+             ORDER BY o.rowid",
+        )?;
+        let rows: Vec<_> = stmt
+            .query_map([source], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                    r.get::<_, Option<String>>(9)?,
+                    r.get::<_, Option<String>>(10)?,
+                    r.get::<_, i64>(11)?,
+                    r.get::<_, i64>(12)?,
+                    r.get::<_, i64>(13)?,
+                    r.get::<_, Option<i64>>(14)?,
+                    r.get::<_, Option<i64>>(15)?,
+                    r.get::<_, Option<i64>>(16)?,
+                    r.get::<_, Option<i64>>(17)?,
+                ))
+            })?
+            .collect::<Result<_, _>>()?;
+        for (
+            old_id,
+            old_run,
+            old_thread,
+            name,
+            kind,
+            call_id,
+            input,
+            state,
+            result,
+            display_result,
+            presentation,
+            effect_write,
+            epoch,
+            profile_revision,
+            created_at,
+            started_at,
+            first_output_at,
+            finished_at,
+        ) in rows
+        {
+            let (Some(new_run), Some(new_tid)) =
+                (run_map.get(&old_run), thread_map.get(&old_thread))
+            else {
+                continue;
+            };
+            let new_id = OperationId::new().0;
+            let clean_state = match state.as_str() {
+                "done" | "failed" | "cancelled" | "interrupted" | "unknown" => state.as_str(),
+                _ => "cancelled",
+            };
+            let remapped_input = remap_thread_ids(&input, &thread_map);
+            tx.execute(
+                "INSERT INTO operations(id,run,thread,name,kind,call_id,input,state,prepared,authorizations,policy_revision,result,display_result,presentation,effect_write,epoch,profile_revision)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,NULL,'[]',0,?9,?10,?11,?12,?13,?14)",
+                params![
+                    new_id,
+                    new_run,
+                    new_tid,
+                    name,
+                    kind,
+                    call_id,
+                    remapped_input,
+                    clean_state,
+                    result,
+                    display_result,
+                    presentation,
+                    effect_write,
+                    epoch,
+                    profile_revision
+                ],
+            )?;
+            tx.execute(
+                "UPDATE operations SET epoch=?1,profile_revision=?2,created_at=?3,started_at=?4,first_output_at=?5,finished_at=?6 WHERE id=?7",
+                params![
+                    epoch,
+                    profile_revision,
+                    created_at,
+                    started_at,
+                    first_output_at,
+                    finished_at,
+                    new_id
+                ],
+            )?;
+            op_map.insert(old_id, new_id);
+        }
+    }
+
+    // Clone subagent metadata rows so every child thread appears in the Agents sidebar
+    // with its role, outcome, and terminal state intact (never re-triggering active runs).
+    {
+        let mut stmt = tx.prepare(
+            "SELECT a.thread,a.role,a.blocking,a.operation,a.outcome,a.state,a.output_schema,a.subagent_type
+             FROM agents a JOIN threads t ON t.id=a.thread
+             WHERE t.session=?1",
+        )?;
+        let rows: Vec<_> = stmt
+            .query_map([source], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                ))
+            })?
+            .collect::<Result<_, _>>()?;
+        for (old_tid, role, blocking, operation, outcome, state, output_schema, subagent_type) in
+            rows
+        {
+            let Some(new_tid) = thread_map.get(&old_tid) else {
+                continue;
+            };
+            let new_op = operation.and_then(|o| op_map.get(&o).cloned());
+            let clean_state = match state.as_str() {
+                "completed" | "failed" | "cancelled" | "unknown" => state.as_str(),
+                _ => "cancelled",
+            };
+            tx.execute(
+                "INSERT INTO agents(thread,role,blocking,operation,outcome,state,output_schema,reported,subagent_type)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,1,?8)",
+                params![
+                    new_tid,
+                    role,
+                    blocking,
+                    new_op,
+                    outcome,
+                    clean_state,
+                    output_schema,
+                    subagent_type
+                ],
+            )?;
+        }
+    }
+
+    // Clone inter-agent coordination rows (preserving coordination.id == submissions.id join).
+    {
+        let mut stmt = tx.prepare(
+            "SELECT c.id,c.source,c.destination,c.submission,c.operation,c.kind,c.text
+             FROM coordination c
+             JOIN threads src ON src.id=c.source
+             JOIN threads dst ON dst.id=c.destination
+             WHERE src.session=?1 AND dst.session=?1
+             ORDER BY c.rowid",
+        )?;
+        let rows: Vec<_> = stmt
+            .query_map([source], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                ))
+            })?
+            .collect::<Result<_, _>>()?;
+        for (old_id, old_src, old_dst, old_sub, old_op, kind, text) in rows {
+            let (Some(new_src), Some(new_dst)) =
+                (thread_map.get(&old_src), thread_map.get(&old_dst))
+            else {
+                continue;
+            };
+            let new_sub = old_sub.as_deref().and_then(|s| sub_map.get(s)).cloned();
+            let new_op = old_op.as_deref().and_then(|o| op_map.get(o)).cloned();
+            let new_id = sub_map
+                .get(&old_id)
+                .cloned()
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            let new_text = remap_thread_ids(&text, &thread_map);
+            tx.execute(
+                "INSERT INTO coordination(id,source,destination,submission,operation,kind,text)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![new_id, new_src, new_dst, new_sub, new_op, kind, new_text],
+            )?;
+        }
+    }
+
+    // Clone entries across all threads in sequence order, remapping embedded thread UUIDs
+    // (such as "Started agent Foo (<uuid>)") so transcript links open the forked subagent.
+    {
+        let mut stmt = tx.prepare(
+            "SELECT e.thread,e.kind,e.text,e.model,e.operation,e.submission,e.result,e.model_order,e.created_at
+             FROM entries e JOIN threads t ON t.id=e.thread
+             WHERE t.session=?1
+             ORDER BY e.seq",
+        )?;
+        let rows: Vec<_> = stmt
+            .query_map([source], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, Option<i64>>(7)?,
+                    r.get::<_, Option<i64>>(8)?,
+                ))
+            })?
+            .collect::<Result<_, _>>()?;
+        for (
+            old_thread,
+            kind,
+            text,
+            model,
+            operation,
+            submission,
+            result,
+            model_order,
+            created_at,
+        ) in rows
+        {
+            let Some(new_tid) = thread_map.get(&old_thread) else {
+                continue;
+            };
+            let new_op = operation.and_then(|o| op_map.get(&o).cloned());
+            let new_sub = submission.and_then(|s| sub_map.get(&s).cloned());
+            let new_text = remap_thread_ids(&text, &thread_map);
+            tx.execute(
+                "INSERT INTO entries(thread,kind,text,model,operation,submission,result,model_order)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![
+                    new_tid,
+                    kind,
+                    new_text,
+                    model,
+                    new_op,
+                    new_sub,
+                    result,
+                    model_order
+                ],
+            )?;
+            if let Some(ts) = created_at {
+                let seq = tx.last_insert_rowid();
+                tx.execute(
+                    "UPDATE entries SET created_at=?1 WHERE seq=?2",
+                    params![ts, seq],
+                )?;
+            }
+        }
+    }
+
+    // Restore exact safe working context, contexts metadata, model_context, and todos per thread.
+    for (old_tid, _, _, _) in &src_threads {
+        let new_tid = &thread_map[old_tid];
+        tx.execute("DELETE FROM working WHERE thread=?1", [new_tid])?;
+        {
+            let mut stmt =
+                tx.prepare("SELECT model,tokens FROM working WHERE thread=?1 ORDER BY ordinal")?;
+            let working_rows: Vec<(String, i64)> = stmt
+                .query_map([old_tid], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            let mut decoded_messages = Vec::with_capacity(working_rows.len());
+            for (model_id, _) in &working_rows {
+                if let Ok(message) = load_message(&tx, &ArtifactId(model_id.clone())) {
+                    decoded_messages.push(message);
+                } else {
+                    break;
+                }
+            }
+            let keep_count = if decoded_messages.len() == working_rows.len() {
+                crate::kernel::context::safe_boundaries(&decoded_messages)
+                    .ok()
+                    .and_then(|boundaries| boundaries.iter().rposition(|&safe| safe))
+                    .unwrap_or(working_rows.len())
+            } else {
+                working_rows.len()
+            };
+            for (model_id, tokens) in working_rows.into_iter().take(keep_count) {
+                tx.execute(
+                    "INSERT INTO working(thread,model,tokens) VALUES(?1,?2,?3)",
+                    params![new_tid, model_id, tokens],
+                )?;
+            }
+        }
+
+        let (src_epoch, src_revision, src_checkpoint): (i64, i64, Option<String>) = tx
+            .query_row(
+                "SELECT epoch,revision,checkpoint FROM contexts WHERE thread=?1",
+                [old_tid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .unwrap_or((0, 0, None));
+        let new_checkpoint = src_checkpoint.and_then(|op| op_map.get(&op).cloned());
+        tx.execute(
+            "UPDATE contexts SET epoch=?1,revision=?2,checkpoint=?3,compact_pending=0,newest_request='' WHERE thread=?4",
+            params![src_epoch, src_revision, new_checkpoint, new_tid],
+        )?;
+
+        if let Some((system, epoch)) = tx
+            .query_row(
+                "SELECT system,epoch FROM model_context WHERE thread=?1",
+                [old_tid],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .optional()?
+        {
+            tx.execute(
+                "INSERT INTO model_context(thread,system,epoch,profile_revision) VALUES(?1,?2,?3,0)",
+                params![new_tid, system, epoch],
+            )?;
+        }
+
+        if let Some(items) = tx
+            .query_row("SELECT items FROM todos WHERE thread=?1", [old_tid], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+        {
+            tx.execute(
+                "INSERT INTO todos(thread,items) VALUES(?1,?2)",
+                params![new_tid, items],
+            )?;
+        }
+    }
+
+    tx.execute(
+        "INSERT INTO changes(thread,kind,reference) VALUES(?1,'session_created',?2)",
+        params![new_root, new_session],
+    )?;
+
+    tx.commit()?;
+    session(&store.db, &new_session)
+}
+
+/// Forks `source` into a brand-new independent session containing the root thread's
+/// transcript, working model context, profile, permissions, and todos. Safe to call even
+/// while `source` is open in another process.
+pub fn fork_session(database: &Path, source: &SessionId) -> anyhow::Result<SessionSnapshot> {
+    let path = crate::kernel::ownership::canonical_database_path(database)?;
+    ensure!(path.is_file(), "database does not exist");
+    let mut store = Store::open(&path)?;
+    fork_session_in_store(&mut store, source)
+}
+
+fn rename_session_in_store(
+    store: &mut Store,
+    session: &SessionId,
+    title: &str,
+) -> anyhow::Result<String> {
+    let clean = crate::kernel::titles::sanitize_user_title(title)?;
+    let tx = store
+        .db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let root: String = tx
+        .query_row(
+            "SELECT id FROM threads WHERE session=?1 AND parent_run IS NULL",
+            [session],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| anyhow::anyhow!("session {} not found", session.0))?;
+    ensure!(
+        crate::kernel::titles::has_schema(&tx)?,
+        "database schema does not support session titles"
+    );
+    tx.execute(
+        "INSERT INTO session_titles(session,thread,title,state,input,model,epoch,profile_revision,dispatched)
+         VALUES(?1,?2,?3,'generated','','',0,0,1)
+         ON CONFLICT(session) DO UPDATE SET title=excluded.title,state='generated',input='',dispatched=1",
+        params![session, root, clean],
+    )?;
+    change(&tx, None, "session_metadata", &session.0)?;
+    tx.commit()?;
+    Ok(clean)
+}
+
+/// Renames `session` to `title` and marks its title as finalized so background auto-title
+/// generation does not overwrite the user's choice. Safe while open in another process.
+pub fn rename_session(database: &Path, session: &SessionId, title: &str) -> anyhow::Result<String> {
+    let path = crate::kernel::ownership::canonical_database_path(database)?;
+    ensure!(path.is_file(), "database does not exist");
+    let mut store = Store::open(&path)?;
+    rename_session_in_store(&mut store, session, title)
+}
+
 pub(crate) fn record_usage(
     db: &Connection,
     operation: &OperationId,
@@ -1950,5 +2965,349 @@ mod tests {
         assert_eq!(tr.turns[0].spans[0].measured_input_tokens, Some(1000));
         assert_eq!(tr.turns[0].spans[1].name, "read_file");
         assert_eq!(tr.turns[0].spans[1].detail, "src/lib.rs");
+    }
+
+    #[test]
+    fn fork_session_and_delete_session_preserve_isolation_and_reclaim_orphans() {
+        let (_dir, store, snap, _models) = crate::kernel::store::tests::fixture();
+        let path = store.path.clone().unwrap();
+
+        // Populate source session with a completed run, submission + image attachment, tool op,
+        // entries, working context (including a trailing open ToolUse to verify boundary trimming),
+        // todos, and title.
+        let user_msg = crate::types::Message {
+            role: crate::types::Role::User,
+            content: vec![crate::types::ContentBlock::Text {
+                text: "Design the 0.3.0 mission loop".into(),
+            }],
+        };
+        let asst_msg = crate::types::Message {
+            role: crate::types::Role::Assistant,
+            content: vec![crate::types::ContentBlock::Text {
+                text: "Here is the 5-stage deterministic mission loop.".into(),
+            }],
+        };
+        let dangling_tool_use = crate::types::Message {
+            role: crate::types::Role::Assistant,
+            content: vec![crate::types::ContentBlock::ToolUse {
+                id: "call_open_1".into(),
+                name: "read_file".into(),
+                input: serde_json::json!({"path": "README.md"}),
+            }],
+        };
+        let user_art =
+            artifact(&store.db, &encode(&ModelRecord::Message(user_msg)).unwrap()).unwrap();
+        let asst_art =
+            artifact(&store.db, &encode(&ModelRecord::Message(asst_msg)).unwrap()).unwrap();
+        let dangling_art = artifact(
+            &store.db,
+            &encode(&ModelRecord::Message(dangling_tool_use)).unwrap(),
+        )
+        .unwrap();
+        let tool_out_art = artifact(&store.db, "tool output body").unwrap();
+        let att_art = artifact_bytes(&store.db, &[0x89, b'P', b'N', b'G']).unwrap();
+
+        store
+            .db
+            .execute(
+                "INSERT INTO session_titles(session,thread,title,state,input,model,epoch,profile_revision,dispatched)
+                 VALUES(?1,?2,'Mission Loop Design','generated','','',0,0,1)",
+                params![snap.session, snap.thread],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO runs(ordinal,id,thread,state,requests) VALUES(1,'run-src',?1,'active',1)",
+                [&snap.thread],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO submissions(id,thread,source,text,state,run) VALUES('sub-src',?1,'human','Design the 0.3.0 mission loop','settled','run-src')",
+                [&snap.thread],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO submission_attachments(submission,ordinal,artifact,media_type,filename,byte_length)
+                 VALUES('sub-src',0,?1,'image/png','mockup.png',4)",
+                [&att_art],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO operations(id,run,thread,name,kind,call_id,input,state,result)
+                 VALUES('op-src','run-src',?1,'read_file','tool','c1','{\"path\":\"README.md\"}','done',?2)",
+                params![snap.thread, tool_out_art],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO entries(thread,kind,text,model,submission) VALUES(?1,'submission','Design the 0.3.0 mission loop',?2,'sub-src')",
+                params![snap.thread, user_art],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO entries(thread,kind,text,operation,result) VALUES(?1,'tool_result','read README.md','op-src',?2)",
+                params![snap.thread, tool_out_art],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO entries(thread,kind,text,model) VALUES(?1,'assistant','Here is the 5-stage deterministic mission loop.',?2)",
+                params![snap.thread, asst_art],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO working(thread,model,tokens) VALUES(?1,?2,25)",
+                params![snap.thread, dangling_art],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO todos(thread,items) VALUES(?1,'[{\"content\":\"Ship 0.2.0\",\"status\":\"in_progress\"}]')",
+                [&snap.thread],
+            )
+            .unwrap();
+
+        // Add a child subagent thread with its own run, coordination, entries, and agent record.
+        let child_tid = ThreadId::new();
+        let child_outcome_art = artifact(&store.db, "Explorer report: architecture clean").unwrap();
+        let child_profile: String = store
+            .db
+            .query_row(
+                "SELECT profile FROM threads WHERE id=?1",
+                [&snap.thread],
+                |r| r.get(0),
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO threads(id,session,parent_run,name,profile) VALUES(?1,?2,'run-src','Audit auth flow',?3)",
+                params![child_tid, snap.session, child_profile],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO runs(ordinal,id,thread,state,requests) VALUES(2,'run-child',?1,'completed',1)",
+                [&child_tid],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO agents(thread,role,blocking,operation,outcome,state,reported,subagent_type)
+                 VALUES(?1,'explore',1,'op-src',?2,'completed',1,'explorer')",
+                params![child_tid, child_outcome_art],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO submissions(id,thread,source,sender,text,state,run)
+                 VALUES('sub-child',?1,'coordination',?2,'Inspect auth flow','settled','run-child')",
+                params![child_tid, snap.thread],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO coordination(id,source,destination,submission,operation,kind,text)
+                 VALUES('sub-child',?1,?2,'sub-child','op-src','message','Inspect auth flow')",
+                params![snap.thread, child_tid],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO entries(thread,kind,text,submission) VALUES(?1,'coordination','Inspect auth flow','sub-child')",
+                [&child_tid],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO entries(thread,kind,text) VALUES(?1,'agent_started',?2)",
+                params![
+                    snap.thread,
+                    format!("Started agent Audit auth flow ({})", child_tid.0)
+                ],
+            )
+            .unwrap();
+        drop(store);
+
+        // Fork works even while source is claimed by a live process!
+        let src_claim = crate::kernel::SessionClaim::acquire(&path, snap.session.clone()).unwrap();
+        let forked = fork_session(&path, &snap.session).unwrap();
+        assert_ne!(forked.id, snap.session);
+        assert_ne!(forked.thread, snap.thread);
+
+        // Rename works on unclaimed & claimed sessions, sanitizes whitespace, and rejects blank titles.
+        assert!(rename_session(&path, &forked.id, "   \n\t  ").is_err());
+        let renamed = rename_session(&path, &forked.id, "  0.3.0   Missions\tPrototype ").unwrap();
+        assert_eq!(renamed, "0.3.0 Missions Prototype");
+        {
+            let catalog = SessionCatalog::open(&path).unwrap();
+            assert_eq!(
+                catalog.session(forked.id.clone()).unwrap().title,
+                "0.3.0 Missions Prototype"
+            );
+        }
+        rename_session(&path, &forked.id, "Mission Loop Design (fork)").unwrap();
+        let src_snap = {
+            let catalog = SessionCatalog::open(&path).unwrap();
+            catalog.session(snap.session.clone()).unwrap()
+        };
+        assert_eq!(forked.workspace, src_snap.workspace);
+
+        // Refuses to delete a claimed session.
+        assert!(delete_session(&path, &snap.session).is_err());
+
+        // Inspect forked session: title has " (fork)", transcript has all 3 entries,
+        // working context trimmed the dangling ToolUse down to the 2 safe messages,
+        // and no active runs remain.
+        {
+            let catalog = SessionCatalog::open(&path).unwrap();
+            let list = catalog.sessions(SessionQuery::default()).unwrap();
+            assert_eq!(list.sessions.len(), 2);
+            let fork_summary = list.sessions.iter().find(|s| s.id == forked.id).unwrap();
+            assert_eq!(fork_summary.title, "Mission Loop Design (fork)");
+
+            let view = catalog
+                .transcript(Some(forked.thread.clone()), None, 50)
+                .unwrap();
+            assert_eq!(view.entries.len(), 4);
+            assert_eq!(view.threads.len(), 2);
+            let cloned_child = view
+                .threads
+                .iter()
+                .find(|t| t.id != forked.thread)
+                .expect("fork must include child subagent");
+            assert_ne!(cloned_child.id, child_tid);
+            assert_eq!(cloned_child.name, "Audit auth flow");
+            assert_eq!(cloned_child.parent_thread.as_ref(), Some(&forked.thread));
+            // Root's agent_started notice must reference the cloned child UUID, not the original.
+            assert!(
+                view.entries[3].text.contains(&cloned_child.id.0),
+                "expected remapped child UUID in {:?}",
+                view.entries[3].text
+            );
+            let child_view = catalog
+                .transcript(Some(cloned_child.id.clone()), None, 50)
+                .unwrap();
+            assert_eq!(child_view.entries.len(), 1);
+            assert!(child_view.entries[0].parent_guidance);
+            assert_eq!(
+                child_view.entries[0].sender.as_ref().map(|s| &s.thread),
+                Some(&forked.thread)
+            );
+            assert_eq!(view.entries[0].attachments.len(), 1);
+            assert_eq!(
+                view.entries[0].attachments[0].filename.as_deref(),
+                Some("mockup.png")
+            );
+            let todos = crate::kernel::controls::snapshot(&catalog.store.db, &forked.thread)
+                .unwrap()
+                .todos;
+            assert_eq!(todos.len(), 1);
+            assert_eq!(todos[0].content, "Ship 0.2.0");
+
+            let working_count: i64 = catalog
+                .store
+                .db
+                .query_row(
+                    "SELECT COUNT(*) FROM working WHERE thread=?1",
+                    [&forked.thread],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(working_count, 2);
+
+            let active_runs: i64 = catalog
+                .store
+                .db
+                .query_row(
+                    "SELECT COUNT(*) FROM runs WHERE thread=?1 AND state NOT IN ('completed','failed','cancelled')",
+                    [&forked.thread],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(active_runs, 0);
+        }
+
+        // Release claim and delete the ORIGINAL session; the fork must remain 100% readable!
+        drop(src_claim);
+        assert!(delete_session(&path, &snap.session).unwrap());
+        {
+            let catalog = SessionCatalog::open(&path).unwrap();
+            let list = catalog.sessions(SessionQuery::default()).unwrap();
+            assert_eq!(list.sessions.len(), 1);
+            assert_eq!(list.sessions[0].id, forked.id);
+
+            let view = catalog
+                .transcript(Some(forked.thread.clone()), None, 50)
+                .unwrap();
+            assert_eq!(view.entries.len(), 4);
+            assert_eq!(view.threads.len(), 2);
+            let cloned_child = view
+                .threads
+                .iter()
+                .find(|t| t.id != forked.thread)
+                .expect("cloned child must survive original deletion");
+            let child_view = catalog
+                .transcript(Some(cloned_child.id.clone()), None, 50)
+                .unwrap();
+            assert_eq!(child_view.entries.len(), 1);
+            let tool_op = view.entries[1].operation.clone().unwrap();
+            let out = catalog.tool_output(tool_op, 0, 1024).unwrap();
+            assert_eq!(out.text, "tool output body");
+            let att = catalog
+                .attachment(view.entries[0].attachments[0].artifact.clone())
+                .unwrap();
+            assert_eq!(att.media_type, "image/png");
+
+            // The dangling artifact only belonged to the deleted source, so it was pruned!
+            let dangling_exists: bool = catalog
+                .store
+                .db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM artifacts WHERE id=?1)",
+                    [&dangling_art],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(!dangling_exists);
+        }
+
+        // Deleting the fork cleans up the remaining session and all its artifacts/blobs.
+        assert!(delete_session(&path, &forked.id).unwrap());
+        assert!(!delete_session(&path, &forked.id).unwrap());
+        {
+            let catalog = SessionCatalog::open(&path).unwrap();
+            assert!(catalog
+                .sessions(SessionQuery::default())
+                .unwrap()
+                .sessions
+                .is_empty());
+            let remaining_artifacts: i64 = catalog
+                .store
+                .db
+                .query_row("SELECT COUNT(*) FROM artifacts", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(remaining_artifacts, 0);
+        }
     }
 }

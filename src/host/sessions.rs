@@ -619,6 +619,62 @@ impl SessionHost {
             .ok_or_else(|| anyhow!("session creation superseded"))
     }
 
+    pub async fn fork_session(&self, session_id: String) -> Result<OpenedSessionDto> {
+        let db = self.database.clone();
+        let sid = SessionId(session_id);
+        let forked = tokio::task::spawn_blocking(move || crate::kernel::fork_session(&db, &sid))
+            .await
+            .context("fork session task failed")??;
+        self.open_session(forked.id.0)
+            .await?
+            .ok_or_else(|| anyhow!("forked session open superseded"))
+    }
+
+    pub async fn rename_session(&self, session_id: String, title: String) -> Result<String> {
+        let db = self.database.clone();
+        let sid = SessionId(session_id.clone());
+        let renamed =
+            tokio::task::spawn_blocking(move || crate::kernel::rename_session(&db, &sid, &title))
+                .await
+                .context("rename session task failed")??;
+        let mut guard = self.sessions.lock().await;
+        if let Some(active) = guard.get_mut(&session_id) {
+            match active {
+                ActiveSession::Live { app, .. } => app.session.title = renamed.clone(),
+                ActiveSession::ReadOnly { session, .. } => session.title = renamed.clone(),
+            }
+        }
+        Ok(renamed)
+    }
+
+    pub async fn delete_session(&self, session_id: String) -> Result<bool> {
+        let is_read_only = {
+            let guard = self.sessions.lock().await;
+            matches!(guard.get(&session_id), Some(ActiveSession::ReadOnly { .. }))
+        };
+        if is_read_only {
+            let db = self.database.clone();
+            let sid = SessionId(session_id.clone());
+            let in_use = tokio::task::spawn_blocking(move || {
+                crate::kernel::session_in_use(&db, &sid).unwrap_or(false)
+            })
+            .await
+            .unwrap_or(false);
+            if in_use {
+                return Err(anyhow!(
+                    "session {} is currently open in another bob process; close it there before deleting",
+                    session_id
+                ));
+            }
+        }
+        self.close_session(session_id.clone(), false).await?;
+        let db = self.database.clone();
+        let sid = SessionId(session_id);
+        tokio::task::spawn_blocking(move || crate::kernel::delete_session(&db, &sid))
+            .await
+            .context("delete session task failed")?
+    }
+
     async fn attach_live(&self, app: Application, my_gen: u64) -> Result<Option<OpenedSessionDto>> {
         let session = app.session.clone();
         let sid = session.id.0.clone();

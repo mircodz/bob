@@ -56,4 +56,7 @@ pub use ownership::{
 };
 pub use presentation::*;
 pub use runtime::{Handle, Runtime, RuntimeOptions};
-pub use sessions::{delete_if_empty, prune_empty_sessions, SessionCatalog};
+pub use sessions::{
+    delete_if_empty, delete_session, fork_session, prune_empty_sessions, rename_session,
+    SessionCatalog,
+};

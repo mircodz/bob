@@ -151,12 +151,20 @@ export const App: React.FC = () => {
   if (route.kind === "chat") {
     return (
       <ChatScreen
+        key={route.sessionId}
         sessionId={route.sessionId}
         initialOpened={route.initialOpened}
         connection={connection}
         theme={theme}
         onToggleTheme={handleToggleTheme}
         onBack={() => setRoute({ kind: "sessions" })}
+        onOpenForkedSession={(opened) =>
+          setRoute({
+            kind: "chat",
+            sessionId: opened.session.id,
+            initialOpened: opened,
+          })
+        }
         onReconnect={handleReconnect}
       />
     );

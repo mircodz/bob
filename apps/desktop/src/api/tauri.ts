@@ -374,6 +374,25 @@ export const api = {
       sessionId,
     }),
 
+  forkSession: (sessionId: string, hostId?: string | null) =>
+    invoke<OpenedSessionDto>("fork_session", {
+      hostId: resolveHostForSession(sessionId, hostId),
+      sessionId,
+    }),
+
+  renameSession: (sessionId: string, title: string, hostId?: string | null) =>
+    invoke<string>("rename_session", {
+      hostId: resolveHostForSession(sessionId, hostId),
+      sessionId,
+      title,
+    }),
+
+  deleteSession: (sessionId: string, hostId?: string | null) =>
+    invoke<boolean>("delete_session", {
+      hostId: resolveHostForSession(sessionId, hostId),
+      sessionId,
+    }),
+
   createSession: (params: {
     workspace: string;
     model?: string;

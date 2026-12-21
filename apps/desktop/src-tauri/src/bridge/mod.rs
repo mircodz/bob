@@ -328,6 +328,49 @@ impl DesktopState {
         self.host.close_session(session_id, true).await
     }
 
+    pub async fn fork_session(&self, host_id: Option<String>, session_id: String) -> Result<Value> {
+        if let Some(rid) = remote_host(host_id.as_deref()) {
+            return self
+                .machines
+                .rpc(rid, RpcRequest::ForkSession { session_id })
+                .await;
+        }
+        Ok(serde_json::to_value(
+            self.host.fork_session(session_id).await?,
+        )?)
+    }
+
+    pub async fn rename_session(
+        &self,
+        host_id: Option<String>,
+        session_id: String,
+        title: String,
+    ) -> Result<String> {
+        if let Some(rid) = remote_host(host_id.as_deref()) {
+            let val = self
+                .machines
+                .rpc(rid, RpcRequest::RenameSession { session_id, title })
+                .await?;
+            return Ok(serde_json::from_value(val)?);
+        }
+        self.host.rename_session(session_id, title).await
+    }
+
+    pub async fn delete_session(
+        &self,
+        host_id: Option<String>,
+        session_id: String,
+    ) -> Result<bool> {
+        if let Some(rid) = remote_host(host_id.as_deref()) {
+            let val = self
+                .machines
+                .rpc(rid, RpcRequest::DeleteSession { session_id })
+                .await?;
+            return Ok(serde_json::from_value(val).unwrap_or(true));
+        }
+        self.host.delete_session(session_id).await
+    }
+
     pub async fn create_session(
         &self,
         host_id: Option<String>,

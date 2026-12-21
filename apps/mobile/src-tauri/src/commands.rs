@@ -161,6 +161,42 @@ pub async fn close_session(
 }
 
 #[tauri::command]
+pub async fn fork_session(
+    state: State<'_, MobileState>,
+    session_id: String,
+) -> Result<Value, String> {
+    state
+        .rpc(RpcRequest::ForkSession { session_id })
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn rename_session(
+    state: State<'_, MobileState>,
+    session_id: String,
+    title: String,
+) -> Result<String, String> {
+    state
+        .rpc(RpcRequest::RenameSession { session_id, title })
+        .await
+        .and_then(|v| serde_json::from_value(v).map_err(Into::into))
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn delete_session(
+    state: State<'_, MobileState>,
+    session_id: String,
+) -> Result<bool, String> {
+    state
+        .rpc(RpcRequest::DeleteSession { session_id })
+        .await
+        .map(|v| serde_json::from_value(v).unwrap_or(true))
+        .map_err(err_str)
+}
+
+#[tauri::command]
 pub async fn create_session(
     state: State<'_, MobileState>,
     workspace: String,

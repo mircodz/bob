@@ -185,6 +185,15 @@ impl DaemonHost {
                 self.host.close_session(session_id, true).await?;
                 Ok(serde_json::Value::Null)
             }
+            RpcRequest::ForkSession { session_id } => Ok(serde_json::to_value(
+                self.host.fork_session(session_id).await?,
+            )?),
+            RpcRequest::RenameSession { session_id, title } => Ok(serde_json::to_value(
+                self.host.rename_session(session_id, title).await?,
+            )?),
+            RpcRequest::DeleteSession { session_id } => Ok(serde_json::to_value(
+                self.host.delete_session(session_id).await?,
+            )?),
             RpcRequest::CreateSession {
                 workspace,
                 model,

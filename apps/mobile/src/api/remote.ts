@@ -121,6 +121,15 @@ export const remoteApi = {
   closeSession: (sessionId: string) =>
     invoke<void>("close_session", { sessionId }),
 
+  forkSession: (sessionId: string) =>
+    invoke<OpenedSessionDto>("fork_session", { sessionId }),
+
+  renameSession: (sessionId: string, title: string) =>
+    invoke<string>("rename_session", { sessionId, title }),
+
+  deleteSession: (sessionId: string) =>
+    invoke<boolean>("delete_session", { sessionId }),
+
   createSession: (params: {
     workspace: string;
     model?: string;

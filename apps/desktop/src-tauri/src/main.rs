@@ -143,6 +143,37 @@ async fn close_session(
 }
 
 #[tauri::command]
+async fn fork_session(
+    state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
+    session_id: String,
+) -> CmdResult<Value> {
+    state.fork_session(host_id, session_id).await.map_err(err)
+}
+
+#[tauri::command]
+async fn rename_session(
+    state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
+    session_id: String,
+    title: String,
+) -> CmdResult<String> {
+    state
+        .rename_session(host_id, session_id, title)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn delete_session(
+    state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
+    session_id: String,
+) -> CmdResult<bool> {
+    state.delete_session(host_id, session_id).await.map_err(err)
+}
+
+#[tauri::command]
 async fn create_session(
     state: State<'_, Arc<DesktopState>>,
     host_id: Option<String>,
@@ -1402,6 +1433,9 @@ fn main() {
             preview_session,
             open_session,
             close_session,
+            fork_session,
+            rename_session,
+            delete_session,
             create_session,
             get_view,
             get_metadata,
