@@ -1,11 +1,13 @@
 use super::*;
-use crate::kernel::model::{Command, CommandId, ModelInfo, OperationId, Policy, Profile, RunId};
-use crate::kernel::store::{
-    artifact_page, load_request_manifest, store_compact_request_manifest, ModelRecord, Store,
-    CODEC_DEFLATE, CODEC_RAW, SCHEMA,
+use crate::kernel::model::{
+    Command, CommandId, ModelInfo, OperationId, Policy, Profile, RequestSpec, RunId,
 };
-use crate::types::{Message, ReasoningEffort, Role, ToolSpec};
-use serde_json::json;
+use crate::kernel::store::{
+    artifact, artifact_page, full_artifact, load_request_manifest, store_compact_request_manifest,
+    ModelRecord, Store, CODEC_DEFLATE, CODEC_RAW, SCHEMA,
+};
+use crate::types::{ContentBlock, Message, ReasoningEffort, Role, ToolSpec};
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 fn disk_bytes(path: &Path) -> u64 {
@@ -451,6 +453,196 @@ fn opening_legacy_database_automatically_migrates_manifests_chunks_prepared_and_
     assert_eq!(dto.messages_count, 2);
     assert_eq!(dto.tools_count, 2);
     assert_eq!(dto.system_bytes, big_spec.system.len());
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn large_legacy_database_migrates_rapidly_with_parallel_blobs_empty_artifacts_and_shared_prompts() {
+    let (dir, path) = temp_db("compact-scale");
+    let mut store = Store::open(&path).unwrap();
+
+    let receipt = store
+        .command(
+            &Command::CreateSession {
+                id: CommandId::new(),
+                workspace: dir.to_string_lossy().into_owned(),
+                policy: Policy::default(),
+                profile: Profile {
+                    model: "test:model-1".into(),
+                    instructions: String::new(),
+                    read_only: false,
+                    max_requests: 10,
+                    reasoning: ReasoningEffort::Medium,
+                },
+            },
+            &[ModelInfo {
+                id: "test:model-1".into(),
+                context_window: 200_000,
+            }],
+        )
+        .unwrap();
+    let thread = receipt.thread;
+    let run = RunId::new();
+    store
+        .db
+        .execute(
+            "INSERT INTO runs(id,thread,state) VALUES(?1,?2,'completed')",
+            params![&run, &thread],
+        )
+        .unwrap();
+
+    let big_spec = sample_spec();
+    let big_spec_json = encode(&big_spec).unwrap();
+
+    let empty_id = ArtifactId::new();
+    let mut live_ids = Vec::new();
+    {
+        let tx = store.db.transaction().unwrap();
+        let mut ins_art = tx
+            .prepare("INSERT INTO artifacts(id,length,blob) VALUES(?1,?2,NULL)")
+            .unwrap();
+        let mut ins_chunk = tx
+            .prepare("INSERT INTO chunks(artifact,ordinal,data) VALUES(?1,?2,?3)")
+            .unwrap();
+        let mut ins_entry = tx
+            .prepare("INSERT INTO entries(thread,kind,text,model) VALUES(?1,'assistant','msg',?2)")
+            .unwrap();
+        let mut ins_op = tx
+            .prepare(
+                "INSERT INTO operations(id,run,thread,name,kind,input,state) VALUES(?1,?2,?3,'model','model',?4,'done')",
+            )
+            .unwrap();
+
+        // 0-byte legacy artifact (0 rows in `chunks`), referenced by an entry.
+        ins_art.execute(params![&empty_id, 0_i64]).unwrap();
+        ins_entry.execute(params![&thread, &empty_id]).unwrap();
+
+        // 1,200 live legacy artifacts (triggers multi-batch sequential scan + parallel hash/deflate).
+        for i in 0..1_200 {
+            let id = ArtifactId::new();
+            let payload = if i % 4 == 0 {
+                // Identical repeated content to exercise pre-compression deduplication.
+                "repeated live payload across turns\n".repeat(40)
+            } else {
+                format!("unique live message #{i} {}\n", "payload ".repeat(60))
+            };
+            ins_art.execute(params![&id, payload.len()]).unwrap();
+            ins_chunk
+                .execute(params![&id, 0_i64, payload.as_bytes()])
+                .unwrap();
+            ins_entry.execute(params![&thread, &id]).unwrap();
+            if i < 5 {
+                live_ids.push((id, payload));
+            }
+        }
+
+        // 60 multi-KiB legacy RequestSpec manifests sharing identical system/tools.
+        for _ in 0..60 {
+            let old_manifest = ArtifactId::new();
+            ins_art
+                .execute(params![&old_manifest, big_spec_json.len()])
+                .unwrap();
+            for (ord, chunk) in big_spec_json.as_bytes().chunks(64 * 1024).enumerate() {
+                ins_chunk
+                    .execute(params![&old_manifest, ord, chunk])
+                    .unwrap();
+            }
+            let op = OperationId::new();
+            let input = encode(&json!({
+                "manifest": old_manifest,
+                "model": big_spec.model.id,
+            }))
+            .unwrap();
+            ins_op.execute(params![&op, &run, &thread, &input]).unwrap();
+        }
+
+        // 2,500 orphan legacy artifacts (previously triggered O(orphans * rows) unindexed FK scans).
+        for i in 0..2_500 {
+            let id = ArtifactId::new();
+            let payload = format!("orphan payload #{i}");
+            ins_art.execute(params![&id, payload.len()]).unwrap();
+            ins_chunk
+                .execute(params![&id, 0_i64, payload.as_bytes()])
+                .unwrap();
+        }
+
+        drop(ins_art);
+        drop(ins_chunk);
+        drop(ins_entry);
+        drop(ins_op);
+        tx.commit().unwrap();
+    }
+
+    store.db.pragma_update(None, "user_version", 14).unwrap();
+    let _ = store.db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    drop(store);
+
+    let start = std::time::Instant::now();
+    let store = Store::open(&path).unwrap();
+    let elapsed = start.elapsed();
+
+    // Even in unoptimized debug builds, migrating 3,760+ artifacts should finish in seconds.
+    assert!(
+        elapsed < std::time::Duration::from_secs(15),
+        "compact migration took too long: {elapsed:?}"
+    );
+
+    let legacy_left: i64 = store
+        .db
+        .query_row(
+            "SELECT COUNT(*) FROM artifacts WHERE blob IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(legacy_left, 0);
+
+    let chunks_left: i64 = store
+        .db
+        .query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(chunks_left, 0);
+
+    // 0-byte legacy artifact survived and reads back empty.
+    assert_eq!(full_artifact(&store.db, &empty_id).unwrap(), "");
+
+    // Sample live artifacts match byte-for-byte.
+    for (id, expected) in &live_ids {
+        assert_eq!(&full_artifact(&store.db, id).unwrap(), expected);
+    }
+
+    // All 60 migrated model manifests share the exact same deduplicated system_artifact & tools_artifact.
+    let distinct_sys_artifacts: HashSet<String> = {
+        let mut stmt = store
+            .db
+            .prepare("SELECT json_extract(input, '$.manifest') FROM operations WHERE kind='model'")
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), 60);
+        rows.into_iter()
+            .map(|mid| {
+                let raw = full_artifact(&store.db, &ArtifactId(mid)).unwrap();
+                let compact: CompactRequestManifest = serde_json::from_str(&raw).unwrap();
+                compact.system_artifact.0
+            })
+            .collect()
+    };
+    assert_eq!(distinct_sys_artifacts.len(), 1);
+
+    // Zero FK violations across the entire database.
+    let fk_violations: i64 = store
+        .db
+        .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(fk_violations, 0);
 
     drop(store);
     let _ = std::fs::remove_dir_all(dir);

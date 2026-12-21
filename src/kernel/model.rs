@@ -8,7 +8,7 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use tokio::sync::watch;
 
-mod reasoning {
+pub(crate) mod reasoning {
     use crate::types::ReasoningEffort;
     use serde::{Deserialize, Deserializer, Serializer};
     pub fn serialize<S: Serializer>(

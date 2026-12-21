@@ -52,7 +52,7 @@ CREATE TRIGGER operation_started AFTER UPDATE OF state ON operations WHEN NEW.st
 CREATE TRIGGER operation_finished AFTER UPDATE OF state ON operations WHEN OLD.finished_at IS NULL AND NEW.state IN ('done','failed','cancelled','unknown','interrupted','waiting') BEGIN UPDATE operations SET finished_at=CAST(unixepoch('subsec')*1000 AS INTEGER) WHERE id=NEW.id; END;
 CREATE TRIGGER entry_created AFTER INSERT ON entries BEGIN UPDATE entries SET created_at=CAST(unixepoch('subsec')*1000 AS INTEGER) WHERE seq=NEW.seq; END;
 ";
-const CHUNK: usize = 64 * 1024;
+pub(crate) const CHUNK: usize = 64 * 1024;
 pub(crate) const PAGE_SQL: &str = "SELECT e.seq,e.kind,e.text,e.result,e.operation,
     CASE WHEN o.kind='tool' THEN o.id END,o.name,o.state,
     CASE WHEN length(o.input)<=4096 THEN o.input ELSE json_object(
