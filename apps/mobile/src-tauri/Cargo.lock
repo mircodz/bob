@@ -264,7 +264,7 @@ dependencies = [
 
 [[package]]
 name = "bob-mobile"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bob-p2p",
@@ -280,7 +280,7 @@ dependencies = [
 
 [[package]]
 name = "bob-p2p"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -295,7 +295,7 @@ dependencies = [
 
 [[package]]
 name = "bob-rpc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "serde",
