@@ -1,0 +1,3 @@
+tag.mode: current-branch
+tag.prefix: v
+v0: true

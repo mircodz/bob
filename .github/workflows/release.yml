@@ -2,6 +2,7 @@ name: Release
 
 on:
   push:
+    branches: [main]
     tags:
       - "v[0-9]*.*.*"
 
@@ -9,22 +10,91 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  verify:
-    name: Verify tag & manifests
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Verify SemVer tag matches all manifests
-        run: bash .github/scripts/release.sh --check "$GITHUB_REF_NAME"
-
   checks:
     name: CI checks
-    needs: [verify]
     uses: ./.github/workflows/ci.yml
+
+  # Computes the release version via `svu`:
+  # - Explicit tags (`v0.3.0`, `v1.0.0`, `v0.3.0-rc.1`) publish that exact SemVer.
+  # - Pushes to `main` automatically bump only the patch (`svu patch`), leaving
+  #   minor and major releases strictly under manual tag control.
+  # - Include `[skip release]` in a commit message to run CI without publishing.
+  version:
+    name: Resolve SemVer (svu)
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.resolve.outputs.should_release }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install svu
+        if: github.ref_type != 'tag'
+        run: |
+          set -euo pipefail
+          SVU_VERSION="3.4.4"
+          SVU_SHA256="f113776c1c4c2a2a3c6e27991efaa8071aafc1ec5644fa77ff809ec69aacd5da"
+          curl -fsSL -o /tmp/svu.tar.gz \
+            "https://github.com/caarlos0/svu/releases/download/v${SVU_VERSION}/svu_${SVU_VERSION}_linux_amd64.tar.gz"
+          echo "${SVU_SHA256}  /tmp/svu.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/svu.tar.gz -C /tmp svu
+          sudo install -m 755 /tmp/svu /usr/local/bin/svu
+          svu --version
+      - name: Resolve release version
+        id: resolve
+        run: |
+          set -euo pipefail
+          SEMVER_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+            if [[ ! "$TAG" =~ $SEMVER_RE ]]; then
+              echo "error: tag '$TAG' is not valid SemVer" >&2
+              exit 1
+            fi
+            PRERELEASE=false
+            if [[ "$TAG" == *-* ]]; then
+              PRERELEASE=true
+            fi
+            echo "Explicit tag release: $TAG (prerelease=$PRERELEASE)"
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+            echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+            echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          CURRENT="$(svu current)"
+          NEXT="$(svu patch)"
+          echo "svu current=$CURRENT  svu patch=$NEXT"
+
+          MSG="$(git log -1 --pretty=%B)"
+          if grep -Eiq '\[(skip release|no release)\]' <<<"$MSG"; then
+            echo "Commit message requests skipping release."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          EXISTING_TAGS="$(git tag --points-at HEAD --list 'v[0-9]*.*.*')"
+          if [ -n "$EXISTING_TAGS" ]; then
+            echo "HEAD is already tagged ($EXISTING_TAGS); tag workflow handles releasing it."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Auto-patch release on main: $CURRENT -> $NEXT"
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
+          echo "tag=$NEXT" >> "$GITHUB_OUTPUT"
+          echo "version=${NEXT#v}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=false" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build ${{ matrix.target }}
-    needs: [verify]
+    needs: [version]
+    if: needs.version.outputs.should_release == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -59,6 +129,7 @@ jobs:
       - name: Set build variables
         shell: bash
         run: |
+          echo "BOB_VERSION=${{ needs.version.outputs.version }}" >> "$GITHUB_ENV"
           echo "BOB_BUILD_COMMIT=$GITHUB_SHA" >> "$GITHUB_ENV"
           echo "CMAKE_PROJECT_INCLUDE_BEFORE=$(pwd -W 2>/dev/null || pwd)/.github/portable-whisper.cmake" >> "$GITHUB_ENV"
           echo "MACOSX_DEPLOYMENT_TARGET=12.0" >> "$GITHUB_ENV"
@@ -100,12 +171,10 @@ jobs:
             stage/bob-desktop.exe
           if-no-files-found: error
 
-  # Publishes the tagged SemVer release (vX.Y.Z) once all checks and builds pass.
-  # Pre-release tags (vX.Y.Z-rc.1, etc.) are marked --prerelease so `bob update`
-  # only tracks stable releases.
   publish:
     name: Publish release
-    needs: [verify, checks, build]
+    needs: [version, checks, build]
+    if: needs.version.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -114,7 +183,10 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      TAG: ${{ github.ref_name }}
+      TAG: ${{ needs.version.outputs.tag }}
+      VERSION: ${{ needs.version.outputs.version }}
+      PRERELEASE: ${{ needs.version.outputs.prerelease }}
+      REF_TYPE: ${{ github.ref_type }}
     steps:
       - name: Download binaries
         uses: actions/download-artifact@v4
@@ -135,9 +207,9 @@ jobs:
           cp "artifacts/bob-$target/bob.exe" "dist/bob-$target.exe"
           cp "artifacts/bob-$target/bob-exec.exe" "dist/bob-exec-$target.exe"
           cp "artifacts/bob-$target/bob-desktop.exe" "dist/bob-desktop-$target.exe"
-          version=$(dist/bob-x86_64-unknown-linux-gnu --version | cut -d' ' -f2)
-          if [ "v$version" != "$TAG" ]; then
-            echo "error: built binary version 'v$version' does not match tag '$TAG'" >&2
+          built_version=$(dist/bob-x86_64-unknown-linux-gnu --version | cut -d' ' -f2)
+          if [ "v$built_version" != "$TAG" ]; then
+            echo "error: built binary version 'v$built_version' does not match target tag '$TAG'" >&2
             exit 1
           fi
           cd dist
@@ -146,11 +218,29 @@ jobs:
       - name: Create the release
         run: |
           set -euo pipefail
-          flags=(--verify-tag --title "bob ${TAG#v}" --generate-notes)
-          if [[ "$TAG" == *-* ]]; then
-            flags+=(--prerelease --latest=false)
+          if [ "$REF_TYPE" != "tag" ]; then
+            head=$(gh api "repos/$GH_REPO/commits/main" --jq .sha)
+            if [ "$head" != "$GITHUB_SHA" ]; then
+              echo "main has moved on to $head; its run publishes instead."
+              exit 0
+            fi
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              echo "$TAG is already published."
+              exit 0
+            fi
+            gh release create "$TAG" dist/* \
+              --target "$GITHUB_SHA" \
+              --latest \
+              --title "bob ${VERSION}" \
+              --generate-notes \
+              --notes "Run \`bob update\` to install this release."
           else
-            flags+=(--latest)
+            flags=(--verify-tag --title "bob ${VERSION}" --generate-notes)
+            if [ "$PRERELEASE" = "true" ]; then
+              flags+=(--prerelease --latest=false)
+            else
+              flags+=(--latest)
+            fi
+            gh release create "$TAG" dist/* "${flags[@]}" \
+              --notes "Run \`bob update\` to install this release."
           fi
-          gh release create "$TAG" dist/* "${flags[@]}" \
-            --notes "Run \`bob update\` to install this release."

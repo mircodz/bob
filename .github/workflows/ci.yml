@@ -1,8 +1,6 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
   workflow_call:
 
@@ -35,9 +33,6 @@ jobs:
       - name: Install dependencies (Windows)
         if: runner.os == 'Windows'
         run: choco install ripgrep --yes --no-progress
-      - name: Check manifest version consistency
-        if: runner.os == 'Linux'
-        run: bash .github/scripts/release.sh --check
       - name: Format check
         if: runner.os == 'Linux'
         run: cargo fmt --all --check
