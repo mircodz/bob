@@ -1,0 +1,156 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]*.*.*"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify tag & manifests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify SemVer tag matches all manifests
+        run: bash .github/scripts/release.sh --check "$GITHUB_REF_NAME"
+
+  checks:
+    name: CI checks
+    needs: [verify]
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: [verify]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install declared Rust toolchain
+        run: rustup show active-toolchain
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+          workspaces: |
+            . -> target
+            apps/desktop/src-tauri -> target
+      - name: Install desktop dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: >-
+          sudo apt-get update && sudo apt-get install -y
+          libwebkit2gtk-4.1-dev libgtk-3-dev
+          libsoup-3.0-dev libjavascriptcoregtk-4.1-dev librsvg2-dev
+      # The CMake include keeps whisper.cpp from targeting the runner's own CPU.
+      - name: Set build variables
+        shell: bash
+        run: |
+          echo "BOB_BUILD_COMMIT=$GITHUB_SHA" >> "$GITHUB_ENV"
+          echo "CMAKE_PROJECT_INCLUDE_BEFORE=$(pwd -W 2>/dev/null || pwd)/.github/portable-whisper.cmake" >> "$GITHUB_ENV"
+          echo "MACOSX_DEPLOYMENT_TARGET=12.0" >> "$GITHUB_ENV"
+      - name: Build release CLI binaries
+        run: cargo build --locked --release -p bob --bins
+      - name: Build desktop frontend
+        run: bun install --frozen-lockfile && bun run build
+        working-directory: apps/desktop
+      - name: Build release desktop binary
+        run: cargo build --locked --release --manifest-path apps/desktop/src-tauri/Cargo.toml --features custom-protocol
+      - name: Package (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p stage
+          cp target/release/bob target/release/bob-exec apps/desktop/src-tauri/target/release/bob-desktop stage/
+          tar -czf bob-${{ matrix.target }}.tar.gz -C stage bob bob-exec bob-desktop
+      - name: Upload (Unix)
+        if: runner.os != 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: bob-${{ matrix.target }}
+          path: bob-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+      - name: Stage (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          mkdir -p stage
+          cp target/release/bob.exe target/release/bob-exec.exe apps/desktop/src-tauri/target/release/bob-desktop.exe stage/
+      - name: Upload (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: bob-${{ matrix.target }}
+          path: |
+            stage/bob.exe
+            stage/bob-exec.exe
+            stage/bob-desktop.exe
+          if-no-files-found: error
+
+  # Publishes the tagged SemVer release (vX.Y.Z) once all checks and builds pass.
+  # Pre-release tags (vX.Y.Z-rc.1, etc.) are marked --prerelease so `bob update`
+  # only tracks stable releases.
+  publish:
+    name: Publish release
+    needs: [verify, checks, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-release
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Download binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bob-*
+          path: artifacts
+      - name: Collect release files
+        run: |
+          set -euo pipefail
+          mkdir dist
+          for target in aarch64-apple-darwin x86_64-unknown-linux-gnu; do
+            tar -xzf "artifacts/bob-$target/bob-$target.tar.gz" -C dist
+            mv dist/bob "dist/bob-$target"
+            mv dist/bob-exec "dist/bob-exec-$target"
+            mv dist/bob-desktop "dist/bob-desktop-$target"
+          done
+          target=x86_64-pc-windows-msvc
+          cp "artifacts/bob-$target/bob.exe" "dist/bob-$target.exe"
+          cp "artifacts/bob-$target/bob-exec.exe" "dist/bob-exec-$target.exe"
+          cp "artifacts/bob-$target/bob-desktop.exe" "dist/bob-desktop-$target.exe"
+          version=$(dist/bob-x86_64-unknown-linux-gnu --version | cut -d' ' -f2)
+          if [ "v$version" != "$TAG" ]; then
+            echo "error: built binary version 'v$version' does not match tag '$TAG'" >&2
+            exit 1
+          fi
+          cd dist
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+      - name: Create the release
+        run: |
+          set -euo pipefail
+          flags=(--verify-tag --title "bob ${TAG#v}" --generate-notes)
+          if [[ "$TAG" == *-* ]]; then
+            flags+=(--prerelease --latest=false)
+          else
+            flags+=(--latest)
+          fi
+          gh release create "$TAG" dist/* "${flags[@]}" \
+            --notes "Run \`bob update\` to install this release."
