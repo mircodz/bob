@@ -50,10 +50,26 @@ impl MemoryScope {
     }
 }
 
+pub(crate) fn same_repository_worktree(session: &Path, candidate: &Path) -> bool {
+    fn repository(path: &Path) -> Option<PathBuf> {
+        let root = path.canonicalize().ok()?;
+        let dot_git = root.join(".git");
+        let meta = dot_git.symlink_metadata().ok()?;
+        if meta.is_dir() && dot_git.join("HEAD").is_file() {
+            Some(dot_git)
+        } else if meta.is_file() {
+            linked_common_dir(&root)
+        } else {
+            None
+        }
+    }
+    repository(session).is_some_and(|repo| repository(candidate).as_ref() == Some(&repo))
+}
+
 // A linked worktree's admin directory must live in the common directory's
 // `worktrees/` and point back at this `.git` file, so copied or forged pointers
 // cannot claim another repository's memories. Submodules keep their own key.
-fn main_checkout(worktree: &Path) -> Option<PathBuf> {
+fn linked_common_dir(worktree: &Path) -> Option<PathBuf> {
     let dot_git = worktree.join(".git");
     if !dot_git.is_file() {
         return None;
@@ -66,6 +82,11 @@ fn main_checkout(worktree: &Path) -> Option<PathBuf> {
     {
         return None;
     }
+    Some(common)
+}
+
+fn main_checkout(worktree: &Path) -> Option<PathBuf> {
+    let common = linked_common_dir(worktree)?;
     if common.file_name()? == ".git" {
         common.parent().map(Path::to_path_buf)
     } else {

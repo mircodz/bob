@@ -231,6 +231,7 @@ async fn child_assignment_and_human_parent_peer_steering_survive_compaction() {
         &profile,
         &executor.models(),
         crate::kernel::delegation::Child {
+            cwd: None,
             name: "child",
             prompt: "ASSIGNMENT: audit only the parser",
             role: "collaborator",

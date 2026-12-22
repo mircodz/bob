@@ -46,6 +46,56 @@ fn schema_upgrade_requires_exclusive_compatibility_guard() {
 }
 
 #[test]
+fn v17_adds_nullable_thread_cwd_without_repeating_v16_compaction() {
+    for previous in [9, 16] {
+        let (dir, store, root, _) = fixture();
+        let path = dir.0.join("lab.db");
+        let cwd = |db: &Connection| -> Option<String> {
+            db.query_row("SELECT cwd FROM threads WHERE id=?1", [&root.thread], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(cwd(&store.db), None);
+        // A second compact-storage pass would prune this unreferenced artifact.
+        let orphan = crate::kernel::store::artifact(&store.db, "orphan").unwrap();
+        store
+            .db
+            .execute_batch("ALTER TABLE threads DROP COLUMN cwd;")
+            .unwrap();
+        store
+            .db
+            .pragma_update(None, "user_version", previous)
+            .unwrap();
+        drop(store);
+
+        let upgraded = Store::open(&path).unwrap();
+        let version: i64 = upgraded
+            .db
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, crate::kernel::store::SCHEMA);
+        assert_eq!(cwd(&upgraded.db), None);
+        if previous == 16 {
+            assert_eq!(
+                crate::kernel::store::full_artifact(&upgraded.db, &orphan).unwrap(),
+                "orphan"
+            );
+        }
+        upgraded
+            .db
+            .execute(
+                "UPDATE threads SET cwd='/work/tree' WHERE id=?1",
+                [&root.thread],
+            )
+            .unwrap();
+        drop(upgraded);
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(cwd(&reopened.db).as_deref(), Some("/work/tree"));
+    }
+}
+
+#[test]
 fn simultaneous_old_schema_opens_recheck_migration_under_guard() {
     let (dir, store, _, _) = fixture();
     let path = dir.0.join("lab.db");

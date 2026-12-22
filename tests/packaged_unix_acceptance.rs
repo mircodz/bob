@@ -422,6 +422,12 @@ fn packaged_unix_frontend_and_helper_acceptance() -> Result<()> {
     isolation.assert_untouched()?;
 
     for case in 0..6 {
+        if case == 4 {
+            let tools = package.join("tools");
+            fs::create_dir(&tools)?;
+            fs::write(tools.join("graft"), "#!/bin/sh\nprintf bundled")?;
+            fs::set_permissions(tools.join("graft"), fs::Permissions::from_mode(0o755))?;
+        }
         run_fixture(
             &isolation,
             &package,
@@ -512,7 +518,7 @@ mod fixtures {
 
     fn input(background: bool, code: i32) -> Value {
         json!({
-            "command": format!("set -eu; IFS= read -r value < 'input 終'; [ \"$value\" = 'cwd 界' ] || exit 92; printf x >> effect; printf 'stdout 界'; printf 'stderr 終' >&2; exit {code}"),
+            "command": format!("set -eu; {} IFS= read -r value < 'input 終'; [ \"$value\" = 'cwd 界' ] || exit 92; printf x >> effect; printf 'stdout 界'; printf 'stderr 終' >&2; exit {code}", if background { "[ \"$(graft)\" = bundled ] || exit 93;" } else { "" }),
             "timeout": 10.0,
             "run_in_background": background
         })
@@ -565,10 +571,15 @@ mod fixtures {
 
         async fn generate(
             &self,
-            _: RequestSpec,
+            request: RequestSpec,
             _: watch::Receiver<bool>,
             _: ModelProgress,
         ) -> Result<Completion> {
+            ensure!(
+                request.system.contains("`graft conflicts a`")
+                    == self.helper.with_file_name("tools").join("graft").is_file(),
+                "Graft guidance did not match installed tools"
+            );
             let (block, stop_reason) = match self.next.lock().unwrap().take() {
                 Some(input) => (
                     ContentBlock::ToolUse {

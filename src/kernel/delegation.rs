@@ -278,8 +278,19 @@ pub(crate) fn schema_repair_prompt(
     Ok(Some((notice, prompt)))
 }
 
+pub(crate) fn validate_worktree(workspace: &str, cwd: &str) -> anyhow::Result<()> {
+    let path = std::path::Path::new(cwd);
+    ensure!(
+        dunce::canonicalize(path).is_ok_and(|root| root == path)
+            && crate::core::memory::same_repository_worktree(workspace.as_ref(), path),
+        "cwd must be an existing registered worktree root of the session repository: {cwd}"
+    );
+    Ok(())
+}
+
 pub(crate) struct Child<'a> {
     pub name: &'a str,
+    pub cwd: Option<&'a str>,
     pub prompt: &'a str,
     pub role: &'a str,
     pub subagent_type: Option<&'a str>,
@@ -350,10 +361,30 @@ pub(crate) fn launch(
         }
         None => None,
     };
+    let (workspace, inherited): (String, Option<String>) = tx.query_row(
+        "SELECT s.workspace,t.cwd FROM threads t JOIN sessions s ON s.id=t.session WHERE t.id=?1",
+        [parent],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let cwd = match child.cwd {
+        None => inherited,
+        Some(path) => {
+            let path = std::path::Path::new(path);
+            ensure!(path.is_absolute(), "cwd must be an absolute worktree path");
+            let root = dunce::canonicalize(path).context("resolve agent cwd")?;
+            let root = root.to_str().context("agent cwd must be valid UTF-8")?;
+            validate_worktree(&workspace, root)?;
+            profile.instructions = crate::core::agent::prompt::worktree_instructions(
+                &profile.instructions,
+                root.as_ref(),
+            );
+            Some(root.to_owned())
+        }
+    };
     let thread = ThreadId::new();
     tx.execute(
-        "INSERT INTO threads(id,session,parent_run,name,profile) VALUES(?1,?2,?3,?4,?5)",
-        params![thread, session, run, child.name, encode(&profile)?],
+        "INSERT INTO threads(id,session,parent_run,name,profile,cwd) VALUES(?1,?2,?3,?4,?5,?6)",
+        params![thread, session, run, child.name, encode(&profile)?, cwd],
     )?;
     tx.execute(
         "INSERT INTO agents(thread,role,blocking,operation,output_schema,subagent_type) VALUES(?1,?2,?3,?4,?5,?6)",
@@ -707,7 +738,7 @@ pub(crate) fn launch_group(
     }
     let background = name == "task" && input["background"].as_bool().unwrap_or(false);
     let tasks = if name == "explore" {
-        vec![json!({"description":input["description"],"prompt":input["query"]})]
+        vec![json!({"description":input["description"],"prompt":input["query"],"cwd":input["cwd"]})]
     } else {
         input["tasks"].as_array().context("tasks required")?.clone()
     };
@@ -736,6 +767,7 @@ pub(crate) fn launch_group(
             models,
             Child {
                 name: &label,
+                cwd: task["cwd"].as_str(),
                 prompt: task["prompt"].as_str().context("prompt required")?,
                 role: if name == "explore" { "explore" } else { "task" },
                 subagent_type: Some(subtype),
@@ -897,10 +929,11 @@ pub(crate) fn tools() -> Vec<ToolDescriptor> {
         "type": "string",
         "enum": crate::kernel::child_prompts::specialty_names()
     });
-    let task = json!({"type":"object","properties":{"description":title(MAX_DESCRIPTION_CHARS, "The instructions go in prompt."),"prompt":text,"subagent_type":subagent_type,"model":{"type":"string"},"reasoning":reasoning},"required":["description","prompt"],"additionalProperties":false});
+    let cwd = json!({"type":"string","minLength":1,"description":"Absolute path of an existing Git worktree root in this repository. Omit to inherit the caller's working directory. Does not create or switch worktrees."});
+    let task = json!({"type":"object","properties":{"cwd":cwd,"description":title(MAX_DESCRIPTION_CHARS, "The instructions go in prompt."),"prompt":text,"subagent_type":subagent_type,"model":{"type":"string"},"reasoning":reasoning},"required":["description","prompt"],"additionalProperties":false});
     [
         ("task","Run independent tasks with atomic admission, no delegation, and all sibling outcomes retained.",json!({"tasks":{"type":"array","minItems":1,"maxItems":32,"items":task},"background":{"type":"boolean"},"read_only":{"type":"boolean"},"model":{"type":"string"},"reasoning":reasoning}),vec!["tasks"]),
-        ("explore","Investigate a self-contained repository question with same-model read-only tools; cannot execute shell, edit, or delegate.",json!({"query":text,"description":title(MAX_DESCRIPTION_CHARS, "The question goes in query.")}),vec!["query","description"]),
-        ("spawn_agent","Launch a named collaborator in the background. It receives a fresh task context. Its report arrives automatically when it finishes; read_agent reads it or waits for it, send_message steers it or resumes it after it stops, and stop_agent stops it.",json!({"name":title(MAX_NAME_CHARS, "It also addresses the agent in send_message, read_agent and stop_agent; the instructions go in task."),"task":text,"subagent_type":subagent_type,"model":{"type":"string"},"reasoning":reasoning,"read_only":{"type":"boolean"}}),vec!["name","task"]),
+        ("explore","Investigate a self-contained repository question with same-model read-only tools; cannot execute shell, edit, or delegate.",json!({"cwd":cwd,"query":text,"description":title(MAX_DESCRIPTION_CHARS, "The question goes in query.")}),vec!["query","description"]),
+        ("spawn_agent","Launch a named collaborator in the background. It receives a fresh task context. Its report arrives automatically when it finishes; read_agent reads it or waits for it, send_message steers it or resumes it after it stops, and stop_agent stops it.",json!({"cwd":cwd,"name":title(MAX_NAME_CHARS, "It also addresses the agent in send_message, read_agent and stop_agent; the instructions go in task."),"task":text,"subagent_type":subagent_type,"model":{"type":"string"},"reasoning":reasoning,"read_only":{"type":"boolean"}}),vec!["name","task"]),
     ].into_iter().map(|(name,description,properties,required)|ToolDescriptor{spec:crate::types::ToolSpec{name:name.into(),description:description.into(),input_schema:json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})},effect:EffectClass::Read}).collect()
 }

@@ -96,6 +96,9 @@ jobs:
     needs: [version]
     if: needs.version.outputs.should_release == 'true'
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: bob
     strategy:
       fail-fast: false
       matrix:
@@ -108,6 +111,22 @@ jobs:
             target: x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: bob
+          persist-credentials: false
+      - name: Read pinned Graft revision
+        id: graft
+        shell: bash
+        run: |
+          rev=$(tr -d '\r' < .github/graft-rev)
+          [[ "$rev" =~ ^[0-9a-f]{40}$ ]]
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: mircodz/graft
+          ref: ${{ steps.graft.outputs.rev }}
+          path: graft
+          persist-credentials: false
       - name: Install declared Rust toolchain
         run: rustup show active-toolchain
       - name: Setup Bun
@@ -117,8 +136,9 @@ jobs:
         with:
           key: ${{ matrix.target }}
           workspaces: |
-            . -> target
-            apps/desktop/src-tauri -> target
+            bob -> target
+            bob/apps/desktop/src-tauri -> target
+            graft -> target
       - name: Install desktop dependencies (Linux)
         if: runner.os == 'Linux'
         run: >-
@@ -135,9 +155,11 @@ jobs:
           echo "MACOSX_DEPLOYMENT_TARGET=12.0" >> "$GITHUB_ENV"
       - name: Build release CLI binaries
         run: cargo build --locked --release -p bob --bins
+      - name: Build standalone Graft CLI
+        run: cargo build --locked --release --manifest-path ../graft/Cargo.toml -p graft-cli --bin graft
       - name: Build desktop frontend
         run: bun install --frozen-lockfile && bun run build
-        working-directory: apps/desktop
+        working-directory: bob/apps/desktop
       - name: Build release desktop binary
         run: cargo build --locked --release --manifest-path apps/desktop/src-tauri/Cargo.toml --features custom-protocol
       - name: Package (Unix)
@@ -146,13 +168,14 @@ jobs:
         run: |
           mkdir -p stage
           cp target/release/bob target/release/bob-exec apps/desktop/src-tauri/target/release/bob-desktop stage/
-          tar -czf bob-${{ matrix.target }}.tar.gz -C stage bob bob-exec bob-desktop
+          cp ../graft/target/release/graft stage/
+          tar -czf bob-${{ matrix.target }}.tar.gz -C stage bob bob-exec bob-desktop graft
       - name: Upload (Unix)
         if: runner.os != 'Windows'
         uses: actions/upload-artifact@v4
         with:
           name: bob-${{ matrix.target }}
-          path: bob-${{ matrix.target }}.tar.gz
+          path: bob/bob-${{ matrix.target }}.tar.gz
           if-no-files-found: error
       - name: Stage (Windows)
         if: runner.os == 'Windows'
@@ -160,15 +183,17 @@ jobs:
         run: |
           mkdir -p stage
           cp target/release/bob.exe target/release/bob-exec.exe apps/desktop/src-tauri/target/release/bob-desktop.exe stage/
+          cp ../graft/target/release/graft.exe stage/
       - name: Upload (Windows)
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@v4
         with:
           name: bob-${{ matrix.target }}
           path: |
-            stage/bob.exe
-            stage/bob-exec.exe
-            stage/bob-desktop.exe
+            bob/stage/bob.exe
+            bob/stage/bob-exec.exe
+            bob/stage/bob-desktop.exe
+            bob/stage/graft.exe
           if-no-files-found: error
 
   publish:
@@ -202,11 +227,13 @@ jobs:
             mv dist/bob "dist/bob-$target"
             mv dist/bob-exec "dist/bob-exec-$target"
             mv dist/bob-desktop "dist/bob-desktop-$target"
+            mv dist/graft "dist/graft-$target"
           done
           target=x86_64-pc-windows-msvc
           cp "artifacts/bob-$target/bob.exe" "dist/bob-$target.exe"
           cp "artifacts/bob-$target/bob-exec.exe" "dist/bob-exec-$target.exe"
           cp "artifacts/bob-$target/bob-desktop.exe" "dist/bob-desktop-$target.exe"
+          cp "artifacts/bob-$target/graft.exe" "dist/graft-$target.exe"
           built_version=$(dist/bob-x86_64-unknown-linux-gnu --version | cut -d' ' -f2)
           if [ "v$built_version" != "$TAG" ]; then
             echo "error: built binary version 'v$built_version' does not match target tag '$TAG'" >&2

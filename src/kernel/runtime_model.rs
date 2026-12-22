@@ -64,7 +64,7 @@ fn system_prompt_for(
     profile: &Profile,
     workspace: &str,
     role: &str,
-    has_lsp: bool,
+    allowed_tools: &[&ToolSpec],
 ) -> anyhow::Result<String> {
     if let Some(staged) = db
         .query_row(
@@ -107,9 +107,15 @@ fn system_prompt_for(
         system.push_str("\n\n");
         system.push_str(crate::kernel::child_prompts::root_guidance());
     }
-    if has_lsp {
+    if allowed_tools.iter().any(|tool| tool.name == "lsp") {
         system.push_str("\n\n");
         system.push_str(crate::core::agent::prompt::LSP_GUIDANCE);
+    }
+    if allowed_tools.iter().any(|tool| tool.name == "bash")
+        && crate::bundled_tools::agent_path().is_some()
+    {
+        system.push_str("\n\n");
+        system.push_str(crate::core::agent::prompt::GRAFT_GUIDANCE);
     }
     system.push_str(&format!(
         "\n\n# Session identity\nCurrent thread: {thread}\nParent thread: {parent}\nRoot thread: {root}"
@@ -126,7 +132,7 @@ pub(crate) fn model_spec_from(
     thread: &ThreadId,
 ) -> anyhow::Result<RequestSpec> {
     let (profile, workspace): (String, String) = db.query_row(
-        "SELECT t.profile,s.workspace FROM threads t JOIN sessions s ON s.id=t.session WHERE t.id=?1",
+        "SELECT t.profile,COALESCE(t.cwd,s.workspace) FROM threads t JOIN sessions s ON s.id=t.session WHERE t.id=?1",
         [thread],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
@@ -143,19 +149,15 @@ pub(crate) fn model_spec_from(
         .unwrap_or_default();
     let budget = request_budget(&model, &caps);
     let role = crate::kernel::delegation::role(db, thread)?;
-    let allowed_tools: Vec<ToolSpec> =
-        allowed_tool_refs(db, executor, tools, thread, &profile, &workspace, &role)?
-            .into_iter()
-            .cloned()
-            .collect();
-    let has_lsp = allowed_tools.iter().any(|tool| tool.name == "lsp");
-    let system = system_prompt_for(db, thread, &profile, &workspace, &role, has_lsp)?;
+    let allowed_tools =
+        allowed_tool_refs(db, executor, tools, thread, &profile, &workspace, &role)?;
+    let system = system_prompt_for(db, thread, &profile, &workspace, &role, &allowed_tools)?;
     Ok(RequestSpec {
         model,
         workspace,
         system,
         messages: Vec::new(),
-        tools: allowed_tools,
+        tools: allowed_tools.into_iter().cloned().collect(),
         reasoning: profile.reasoning,
         max_tokens: budget.output_reserve,
     })
@@ -169,7 +171,7 @@ pub(crate) fn context_snapshot_from(
     thread: &ThreadId,
 ) -> anyhow::Result<ContextSnapshot> {
     let (profile, workspace): (String, String) = db.query_row(
-        "SELECT t.profile,s.workspace FROM threads t JOIN sessions s ON s.id=t.session WHERE t.id=?1",
+        "SELECT t.profile,COALESCE(t.cwd,s.workspace) FROM threads t JOIN sessions s ON s.id=t.session WHERE t.id=?1",
         [thread],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
@@ -195,8 +197,7 @@ pub(crate) fn context_snapshot_from(
     let role = crate::kernel::delegation::role(db, thread)?;
     let allowed_tools =
         allowed_tool_refs(db, executor, tools, thread, &profile, &workspace, &role)?;
-    let has_lsp = allowed_tools.iter().any(|tool| tool.name == "lsp");
-    let system = system_prompt_for(db, thread, &profile, &workspace, &role, has_lsp)?;
+    let system = system_prompt_for(db, thread, &profile, &workspace, &role, &allowed_tools)?;
     let mut snapshot = crate::kernel::context::snapshot(db, thread, model, caps)?;
     snapshot.budget.output_reserve = max_tokens;
     snapshot.budget.input_limit = crate::kernel::context::input_limit(model, caps, max_tokens);

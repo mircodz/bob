@@ -13,7 +13,7 @@ async fn fixture() -> Services {
     .unwrap()
 }
 
-fn invocation(services: &Services, name: &str, input: Value) -> Invocation {
+pub(super) fn invocation(services: &Services, name: &str, input: Value) -> Invocation {
     Invocation {
         operation_id: OperationId("fixture-operation".into()),
         run_id: RunId("fixture-run".into()),
@@ -156,27 +156,113 @@ async fn lsp_query_spec_cannot_substitute_another_input() {
     assert!(error.to_string().contains("changed"));
 }
 
+pub(super) fn linked_checkout() -> (PathBuf, PathBuf) {
+    let root = std::env::temp_dir().join(format!("bob-services-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    let child = root.join("child");
+    let admin = root.join(".git/worktrees/child");
+    std::fs::create_dir_all(&admin).unwrap();
+    std::fs::create_dir(&child).unwrap();
+    std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(child.join(".git"), "gitdir: ../.git/worktrees/child\n").unwrap();
+    std::fs::write(admin.join("HEAD"), "ref: refs/heads/child\n").unwrap();
+    std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+    std::fs::write(admin.join("gitdir"), "../../../child/.git\n").unwrap();
+    (root, child)
+}
+
+#[tokio::test]
+async fn worktree_services_share_memory_and_recheck_registration_before_dispatch() {
+    let (root, child) = linked_checkout();
+    let services = Services::create(
+        &BobConfig::default(),
+        &root,
+        Arc::new(InMemoryMemories::default()),
+    )
+    .await
+    .unwrap();
+    let mut request = invocation(&services, "memory", json!({"content":"shared preference"}));
+    request.workspace = child.to_string_lossy().into_owned();
+    let prepared = services.prepare(request.clone()).await.unwrap();
+    assert_eq!(
+        prepared.presentation.as_ref().unwrap().details,
+        [format!(
+            "Workspace: {}",
+            dunce::simplified(&child).display()
+        )]
+    );
+    let (_sender, cancel) = watch::channel(false);
+    services
+        .execute(prepared.clone(), cancel.clone())
+        .await
+        .unwrap();
+    for path in [&root, &child] {
+        let context = services
+            .system_context(path.to_str().unwrap(), "base")
+            .await
+            .unwrap();
+        assert!(context.contains("shared preference"));
+    }
+    let subdir = child.join("src");
+    std::fs::create_dir(&subdir).unwrap();
+    assert!(services
+        .system_context(subdir.to_str().unwrap(), "base")
+        .await
+        .is_err());
+    assert!(services.worktrees.lock().unwrap().active.is_empty());
+    std::fs::remove_file(root.join(".git/worktrees/child/gitdir")).unwrap();
+    assert!(services.prepare(request).await.is_err());
+    assert!(services.execute(prepared, cancel).await.is_err());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn worktree_lsp_rebases_trusted_roots_and_excludes_external_servers() {
+    let (root, child) = linked_checkout();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::create_dir(child.join("src")).unwrap();
+    let config = LspServerConfig {
+        name: "rust".into(),
+        command: root.join("server").to_string_lossy().into_owned(),
+        args: vec![],
+        extensions: vec!["rs".into()],
+        root: root.join("src").to_string_lossy().into_owned(),
+    };
+    let mut external = config.clone();
+    external.root = "..".into();
+    let configs = worktree_lsp_configs(&[config.clone(), external], &root, &child);
+    assert_eq!(
+        configs,
+        [LspServerConfig {
+            root: "src".into(),
+            ..config
+        }]
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 async fn lsp_write_action_binding_rejects_content_and_identity_substitution() {
-    let directory = std::env::temp_dir().join(format!("bob-bound-lsp-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir(&directory).unwrap();
-    let directory = std::fs::canonicalize(directory).unwrap();
+    let (root, directory) = linked_checkout();
+    std::fs::write(root.join("a.rs"), "unchanged\n").unwrap();
     let path = directory.join("a.rs");
     std::fs::write(&path, "old\n").unwrap();
     let second = directory.join("b.rs");
     std::fs::write(&second, "before\n").unwrap();
     let services = Services::create(
         &BobConfig::default(),
-        &directory,
+        &root,
         Arc::new(InMemoryMemories::default()),
     )
     .await
     .unwrap();
-    let request = invocation(
+    let mut request = invocation(
         &services,
         "rename_symbol",
         json!({"filePath":"a.rs","line":1,"character":1,"newName":"new"}),
     );
+    request.workspace = directory.to_string_lossy().into_owned();
     let plan = crate::tools::PreparedWrites::prepare(
         &directory,
         vec![
@@ -246,13 +332,17 @@ async fn lsp_write_action_binding_rejects_content_and_identity_substitution() {
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "old\n");
         assert_eq!(std::fs::read_to_string(&second).unwrap(), "before\n");
-        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 2);
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 3);
     }
     assert!(!services.execute(original, cancel).await.unwrap().is_error);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "new\n");
     assert_eq!(std::fs::read_to_string(&second).unwrap(), "after\n");
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.rs")).unwrap(),
+        "unchanged\n"
+    );
     drop(services);
-    std::fs::remove_dir_all(directory).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]

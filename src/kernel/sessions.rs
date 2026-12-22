@@ -2045,25 +2045,17 @@ fn fork_session_in_store(store: &mut Store, source: &SessionId) -> anyhow::Resul
         .ok_or_else(|| anyhow::anyhow!("session {} not found", source.0))?;
 
     // Load the entire thread tree (root + all subagents and nested descendants) in creation order.
-    let src_threads: Vec<(String, Option<String>, String, String)> = {
-        let mut stmt = tx.prepare(
-            "SELECT id,parent_run,name,profile FROM threads WHERE session=?1 ORDER BY rowid",
-        )?;
-        let rows = stmt.query_map([source], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        })?;
+    let src_threads: Vec<(String, Option<String>)> = {
+        let mut stmt =
+            tx.prepare("SELECT id,parent_run FROM threads WHERE session=?1 ORDER BY rowid")?;
+        let rows = stmt.query_map([source], |r| Ok((r.get(0)?, r.get(1)?)))?;
         rows.collect::<Result<Vec<_>, _>>()?
     };
 
     let src_root = src_threads
         .iter()
-        .find(|(_, parent_run, _, _)| parent_run.is_none())
-        .map(|(id, _, _, _)| ThreadId(id.clone()))
+        .find(|(_, parent_run)| parent_run.is_none())
+        .map(|(id, _)| ThreadId(id.clone()))
         .ok_or_else(|| anyhow::anyhow!("root thread missing for session {}", source.0))?;
 
     let (src_title, _) = crate::kernel::titles::effective(&tx, source, &src_root)?;
@@ -2081,7 +2073,7 @@ fn fork_session_in_store(store: &mut Store, source: &SessionId) -> anyhow::Resul
     // Pre-allocate fresh IDs for every thread and every run so `threads.parent_run`
     // and cross-thread coordination references remap cleanly.
     let mut thread_map: HashMap<String, String> = HashMap::with_capacity(src_threads.len());
-    for (old_tid, _, _, _) in &src_threads {
+    for (old_tid, _) in &src_threads {
         thread_map.insert(old_tid.clone(), ThreadId::new().0);
     }
 
@@ -2124,11 +2116,12 @@ fn fork_session_in_store(store: &mut Store, source: &SessionId) -> anyhow::Resul
 
     // Insert threads with parent_run = NULL first, then insert runs, then wire parent_run
     // so arbitrary nesting order never violates run foreign-key ordering.
-    for (old_tid, _, name, profile) in &src_threads {
+    for (old_tid, _) in &src_threads {
         let new_tid = &thread_map[old_tid];
         tx.execute(
-            "INSERT INTO threads(id,session,parent_run,name,profile,held,profile_revision) VALUES(?1,?2,NULL,?3,?4,0,0)",
-            params![new_tid, new_session, name, profile],
+            "INSERT INTO threads(id,session,name,profile,cwd)
+             SELECT ?1,?2,name,profile,cwd FROM threads WHERE id=?3",
+            params![new_tid, new_session, old_tid],
         )?;
     }
 
@@ -2184,7 +2177,7 @@ fn fork_session_in_store(store: &mut Store, source: &SessionId) -> anyhow::Resul
         )?;
     }
 
-    for (old_tid, old_parent_run, _, _) in &src_threads {
+    for (old_tid, old_parent_run) in &src_threads {
         if let Some(new_parent_run) = old_parent_run
             .as_deref()
             .and_then(|run_id| run_map.get(run_id))
@@ -2542,7 +2535,7 @@ fn fork_session_in_store(store: &mut Store, source: &SessionId) -> anyhow::Resul
     }
 
     // Restore exact safe working context, contexts metadata, model_context, and todos per thread.
-    for (old_tid, _, _, _) in &src_threads {
+    for (old_tid, _) in &src_threads {
         let new_tid = &thread_map[old_tid];
         tx.execute("DELETE FROM working WHERE thread=?1", [new_tid])?;
         {
@@ -3095,7 +3088,7 @@ mod tests {
         store
             .db
             .execute(
-                "INSERT INTO threads(id,session,parent_run,name,profile) VALUES(?1,?2,'run-src','Audit auth flow',?3)",
+                "INSERT INTO threads(id,session,parent_run,name,profile,cwd) VALUES(?1,?2,'run-src','Audit auth flow',?3,'/work/audit')",
                 params![child_tid, snap.session, child_profile],
             )
             .unwrap();
@@ -3199,6 +3192,17 @@ mod tests {
             assert_ne!(cloned_child.id, child_tid);
             assert_eq!(cloned_child.name, "Audit auth flow");
             assert_eq!(cloned_child.parent_thread.as_ref(), Some(&forked.thread));
+            for (id, expected) in [
+                (&forked.thread, None),
+                (&cloned_child.id, Some("/work/audit")),
+            ] {
+                let cwd: Option<String> = catalog
+                    .store
+                    .db
+                    .query_row("SELECT cwd FROM threads WHERE id=?1", [id], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(cwd.as_deref(), expected);
+            }
             // Root's agent_started notice must reference the cloned child UUID, not the original.
             assert!(
                 view.entries[3].text.contains(&cloned_child.id.0),

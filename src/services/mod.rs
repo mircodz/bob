@@ -5,8 +5,8 @@ mod web;
 
 pub use mcp::{McpReloadMode, McpState, McpStatus, McpTransportKind};
 
-use crate::core::config::BobConfig;
-use crate::core::memory::{MemoryEntry, MemoryRepository, MemoryScope};
+use crate::core::config::{BobConfig, LspServerConfig};
+use crate::core::memory::{same_repository_worktree, MemoryEntry, MemoryRepository, MemoryScope};
 use crate::core::tools::web::{WebClient, WebRequest};
 use crate::kernel::{
     Invocation, PreparedTool, ToolBody, ToolCapabilities, ToolDescriptor, ToolOutcome,
@@ -17,8 +17,9 @@ use memory::MemoryRequest;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -32,7 +33,13 @@ pub struct Services {
     memories: Arc<dyn MemoryRepository>,
     web: WebClient,
     mcp: mcp::McpService,
-    lsp: lsp::LspService,
+    lsp: Arc<lsp::LspService>,
+    worktrees: Mutex<WorktreeLsp>,
+}
+
+struct WorktreeLsp {
+    configs: Vec<LspServerConfig>,
+    active: HashMap<PathBuf, Arc<lsp::LspService>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -75,7 +82,11 @@ impl Services {
             memories,
             web,
             mcp,
-            lsp,
+            lsp: Arc::new(lsp),
+            worktrees: Mutex::new(WorktreeLsp {
+                configs: config.lsp_servers.clone(),
+                active: HashMap::new(),
+            }),
         })
     }
 
@@ -127,7 +138,7 @@ impl Services {
     }
 
     pub fn prepared_capabilities(&self, tool: &PreparedTool) -> Result<ToolCapabilities> {
-        self.check_workspace(&tool.invocation)?;
+        self.check_workspace(&tool.invocation.workspace)?;
         let bound: BoundService = serde_json::from_value(tool.specification.clone())?;
         bound.validate(&tool.invocation)?;
         Ok(
@@ -149,7 +160,7 @@ impl Services {
         &self,
         tool: &PreparedTool,
     ) -> Result<Vec<crate::kernel::PreparedAuthorizationRequirement>> {
-        self.check_workspace(&tool.invocation)?;
+        let workspace = self.check_workspace(&tool.invocation.workspace)?;
         let bound: BoundService = serde_json::from_value(tool.specification.clone())?;
         bound.validate(&tool.invocation)?;
         match &bound.action {
@@ -157,7 +168,7 @@ impl Services {
                 &tool.invocation.name,
                 &tool.invocation.input,
                 spec,
-                &self.workspace,
+                &workspace,
             )?
             .into_iter()
             .map(|path| crate::kernel::PreparedAuthorizationRequirement::EditFile { path })
@@ -167,13 +178,10 @@ impl Services {
     }
 
     pub async fn system_context(&self, workspace: &str, base: &str) -> Result<String> {
-        ensure!(
-            std::fs::canonicalize(workspace)? == self.workspace,
-            "context workspace does not match services"
-        );
+        self.check_workspace(workspace)?;
         crate::core::memory::with_memory_context(
             base.to_owned(),
-            workspace.to_owned(),
+            self.workspace.to_string_lossy().into_owned(),
             Some(self.memories.clone()),
         )
         .await
@@ -217,14 +225,36 @@ impl Services {
 
     pub fn reload_lsp(
         &self,
-        configs: &[crate::core::config::LspServerConfig],
+        configs: &[LspServerConfig],
         force_target: Option<&str>,
     ) -> Vec<(String, crate::core::lsp::Health)> {
+        let mut worktrees = self.worktrees.lock().unwrap();
+        worktrees.configs = configs.to_vec();
+        worktrees.active.clear();
         self.lsp.reload(configs, force_target)
     }
 
-    pub fn notify_changed(&self, path: &Path) {
-        self.lsp.notify_changed(path);
+    fn lsp_for(&self, workspace: &Path) -> Arc<lsp::LspService> {
+        if workspace == self.workspace {
+            return self.lsp.clone();
+        }
+        let mut worktrees = self.worktrees.lock().unwrap();
+        let WorktreeLsp { configs, active } = &mut *worktrees;
+        active
+            .entry(workspace.to_owned())
+            .or_insert_with(|| {
+                let configs = worktree_lsp_configs(configs, &self.workspace, workspace);
+                Arc::new(lsp::LspService::start(&configs, workspace))
+            })
+            .clone()
+    }
+
+    pub fn notify_changed(&self, workspace: &Path, path: &Path) {
+        if workspace == self.workspace {
+            self.lsp.notify_changed(path);
+        } else if let Some(lsp) = self.worktrees.lock().unwrap().active.get(workspace) {
+            lsp.notify_changed(path);
+        }
     }
 
     pub async fn prepare(&self, invocation: Invocation) -> Result<PreparedTool> {
@@ -241,7 +271,7 @@ impl Services {
             !*cancel.borrow() && cancel.has_changed().is_ok(),
             "service preparation cancelled"
         );
-        self.check_workspace(&invocation)?;
+        let workspace = self.check_workspace(&invocation.workspace)?;
         ensure!(
             serde_json::to_vec(&invocation.input)?.len() <= INPUT_LIMIT,
             "service input exceeds {INPUT_LIMIT} bytes"
@@ -255,12 +285,12 @@ impl Services {
                 ServiceAction::Memory(MemoryRequest::prepare(&invocation.input, &self.repo_scope)?)
             }
             "lsp" | "rename_symbol" | "code_action" => ServiceAction::Lsp(
-                self.lsp
+                self.lsp_for(&workspace)
                     .prepare_with_cancel(name, &invocation.input, cancel)
                     .await?,
             ),
             _ if self.mcp.contains(name) => {
-                ServiceAction::Mcp(self.mcp.prepare(name, &invocation.input)?)
+                ServiceAction::Mcp(self.prepare_mcp(&workspace, &invocation)?)
             }
             _ => anyhow::bail!("unknown integration tool: {name}"),
         };
@@ -280,7 +310,7 @@ impl Services {
             },
             details: vec![format!(
                 "Workspace: {}",
-                dunce::simplified(&self.workspace).display()
+                dunce::simplified(&workspace).display()
             )],
         });
         let bound = BoundService {
@@ -302,7 +332,7 @@ impl Services {
         tool: PreparedTool,
         cancel: watch::Receiver<bool>,
     ) -> Result<ToolOutcome> {
-        self.check_workspace(&tool.invocation)?;
+        let workspace = self.check_workspace(&tool.invocation.workspace)?;
         let bound: BoundService = serde_json::from_value(tool.specification)?;
         bound.validate(&tool.invocation)?;
         if *cancel.borrow() || cancel.has_changed().is_err() {
@@ -314,7 +344,7 @@ impl Services {
                 lsp::LspService::validate_prepared(name, &tool.invocation.input, spec)?
             }
             ServiceAction::Mcp(spec) => ensure!(
-                *spec == self.mcp.prepare(name, &tool.invocation.input)?,
+                *spec == self.prepare_mcp(&workspace, &tool.invocation)?,
                 "prepared MCP request changed"
             ),
             _ => {}
@@ -329,7 +359,11 @@ impl Services {
                 );
                 memory::execute(self.memories.clone(), request, cancel).await?
             }
-            ServiceAction::Lsp(spec) => self.lsp.execute(name, &spec, &cancel).await?,
+            ServiceAction::Lsp(spec) => {
+                self.lsp_for(&workspace)
+                    .execute(name, &spec, &cancel)
+                    .await?
+            }
             action => {
                 let work = async {
                     match action {
@@ -365,13 +399,42 @@ impl Services {
         Ok(result)
     }
 
-    fn check_workspace(&self, invocation: &Invocation) -> Result<()> {
+    fn prepare_mcp(&self, workspace: &Path, invocation: &Invocation) -> Result<Value> {
         ensure!(
-            std::fs::canonicalize(&invocation.workspace)? == self.workspace,
+            workspace == self.workspace,
+            "MCP servers are bound to the session workspace and unavailable in other worktrees"
+        );
+        self.mcp.prepare(&invocation.name, &invocation.input)
+    }
+
+    fn check_workspace(&self, workspace: &str) -> Result<PathBuf> {
+        let workspace = std::fs::canonicalize(workspace)?;
+        ensure!(
+            workspace == self.workspace || same_repository_worktree(&self.workspace, &workspace),
             "service workspace does not match invocation"
         );
-        Ok(())
+        Ok(workspace)
     }
+}
+
+fn worktree_lsp_configs(
+    configs: &[LspServerConfig],
+    session: &Path,
+    workspace: &Path,
+) -> Vec<LspServerConfig> {
+    // Project config resolves roots to absolute paths. Rebase only the server's
+    // working directory, never its trusted command or arguments.
+    configs
+        .iter()
+        .filter_map(|config| {
+            let root = session.join(&config.root).canonicalize().ok()?;
+            let relative = root.strip_prefix(session).ok()?;
+            let target = workspace.join(relative).canonicalize().ok()?;
+            let mut config = config.clone();
+            config.root = target.strip_prefix(workspace).ok()?.to_str()?.to_owned();
+            Some(config)
+        })
+        .collect()
 }
 
 impl BoundService {

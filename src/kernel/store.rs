@@ -12,7 +12,7 @@ use std::fs::{File, OpenOptions};
 use std::path::Path;
 
 pub(crate) const APPLICATION: i64 = 0x424f4232;
-pub(crate) const SCHEMA: i64 = 16;
+pub(crate) const SCHEMA: i64 = 17;
 pub(crate) const CODEC_RAW: i64 = 0;
 pub(crate) const CODEC_DEFLATE: i64 = 1;
 const MIN_COMPRESS_BYTES: usize = 256;
@@ -718,7 +718,7 @@ impl Store {
                 COMMIT;", title_schema=crate::kernel::titles::SCHEMA, jobs_schema=crate::kernel::jobs::SCHEMA, delegation_schema=crate::kernel::delegation::SCHEMA))?;
         }
         let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version < SCHEMA {
+        if version < 16 {
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             if version == 8 {
                 tx.execute_batch(crate::kernel::titles::SCHEMA)?;
@@ -773,7 +773,7 @@ impl Store {
                 )?;
             }
             if tables == 0 {
-                tx.pragma_update(None, "user_version", SCHEMA)?;
+                tx.pragma_update(None, "user_version", 16)?;
             } else if version < 15 {
                 tx.pragma_update(None, "user_version", 15)?;
             }
@@ -784,10 +784,23 @@ impl Store {
             // orphan pruning, incremental auto_vacuum + VACUUM) while holding the
             // exclusive compatibility lock. Fresh databases (`tables == 0`) are
             // already created in the v16 format and skip this pass.
-            if tables > 0 && version < 16 {
+            if tables > 0 {
                 crate::kernel::maintenance::migrate_to_compact_storage(&mut db)?;
-                db.pragma_update(None, "user_version", SCHEMA)?;
+                db.pragma_update(None, "user_version", 16)?;
             }
+        }
+        if version < 17 {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let has_cwd: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('threads') WHERE name='cwd')",
+                [],
+                |r| r.get(0),
+            )?;
+            if !has_cwd {
+                tx.execute_batch("ALTER TABLE threads ADD COLUMN cwd TEXT;")?;
+            }
+            tx.pragma_update(None, "user_version", SCHEMA)?;
+            tx.commit()?;
         }
         if !current {
             lock.unlock()?;

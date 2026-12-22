@@ -1498,7 +1498,17 @@ impl Actor {
                 return self.fail_tool(&op, &format!("Invalid tool input: {error}"));
             }
         }
-        let(profile,workspace):(String,String)=self.store.db.query_row("SELECT t.profile,s.workspace FROM threads t JOIN sessions s ON s.id=t.session WHERE t.id=?1",[&op.thread],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        let (profile, session_root, cwd): (String, String, Option<String>) = self.store.db.query_row(
+            "SELECT t.profile,s.workspace,t.cwd FROM threads t JOIN sessions s ON s.id=t.session WHERE t.id=?1",
+            [&op.thread],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        if let Some(path) = &cwd {
+            if let Err(error) = crate::kernel::delegation::validate_worktree(&session_root, path) {
+                return self.fail_tool(&op, &error.to_string());
+            }
+        }
+        let workspace = cwd.unwrap_or(session_root);
         let profile: Profile = decode(profile)?;
         let role = crate::kernel::delegation::role(&self.store.db, &op.thread)?;
         if !crate::kernel::delegation::allowed(&role, &op.name) {
@@ -1602,6 +1612,9 @@ impl Actor {
             }
             let prepared: PreparedTool =
                 decode(op.prepared.clone().context("prepared invocation missing")?)?;
+            if prepared.invocation.workspace != invocation.workspace {
+                return self.fail_tool(&op, "Prepared tool belongs to a different worktree.");
+            }
             let capabilities = match self.executor.prepared_capabilities(&prepared) {
                 Ok(caps) => caps,
                 Err(error) => {
@@ -1800,7 +1813,7 @@ impl Actor {
             .store
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let blocker: Option<String> = tx.query_row("SELECT o.name FROM operations o JOIN threads t ON t.id=o.thread JOIN sessions s ON s.id=t.session WHERE o.kind='tool' AND o.state='started' AND o.id!=?1 AND s.workspace=(SELECT s2.workspace FROM threads t2 JOIN sessions s2 ON s2.id=t2.session WHERE t2.id=?2) ORDER BY o.rowid LIMIT 1", params![op.id, op.thread], |r| r.get(0)).optional()?;
+        let blocker: Option<String> = tx.query_row("SELECT o.name FROM operations o JOIN threads t ON t.id=o.thread JOIN sessions s ON s.id=t.session WHERE o.kind='tool' AND o.state='started' AND o.id!=?1 AND COALESCE(t.cwd,s.workspace)=(SELECT COALESCE(t2.cwd,s2.workspace) FROM threads t2 JOIN sessions s2 ON s2.id=t2.session WHERE t2.id=?2) ORDER BY o.rowid LIMIT 1", params![op.id, op.thread], |r| r.get(0)).optional()?;
         let text = match blocker {
             Some(name) => format!(
                 "{} is waiting for a running {name} call in this workspace to finish.",
@@ -2539,6 +2552,7 @@ impl Actor {
                         &self.models,
                         crate::kernel::delegation::Child {
                             name,
+                            cwd: op.input["cwd"].as_str(),
                             prompt,
                             role: "collaborator",
                             subagent_type,

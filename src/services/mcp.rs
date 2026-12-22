@@ -675,9 +675,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn stdio_start_uses_selected_workspace_not_launcher_directory() {
-        let selected = std::env::temp_dir().join(format!("bob-mcp-cwd-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&selected).unwrap();
-        let selected = std::fs::canonicalize(selected).unwrap();
+        let (selected, child) = crate::services::tests::linked_checkout();
         let launcher = std::env::current_dir().unwrap();
         assert_ne!(launcher, selected);
         let script = r#"
@@ -709,8 +707,12 @@ done
         let result = service.execute("fixture_cwd", &prepared).await.unwrap();
         assert_eq!(Path::new(&result.text), selected);
         assert_eq!(std::env::current_dir().unwrap(), launcher);
+        let mut request = crate::services::tests::invocation(&services, "fixture_cwd", json!({}));
+        request.workspace = child.to_string_lossy().into_owned();
+        let error = services.prepare(request).await.unwrap_err();
+        assert!(error.to_string().contains("bound to the session workspace"));
         drop(services);
-        std::fs::remove_dir(selected).unwrap();
+        std::fs::remove_dir_all(selected).unwrap();
     }
 
     #[tokio::test]

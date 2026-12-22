@@ -28,7 +28,7 @@ pub(crate) fn notify_interrupted_children(
         return Ok(false);
     }
     let (workspace, policy, profile): (String, String, String) = tx.query_row(
-        "SELECT s.workspace,s.policy,t.profile FROM threads t JOIN sessions s ON s.id=t.session WHERE t.id=?1",
+        "SELECT COALESCE(t.cwd,s.workspace),s.policy,t.profile FROM threads t JOIN sessions s ON s.id=t.session WHERE t.id=?1",
         [parent],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;

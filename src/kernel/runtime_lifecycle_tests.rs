@@ -1,5 +1,7 @@
 use super::*;
 
+#[path = "runtime_agent_cwd_tests.rs"]
+mod agent_cwd_tests;
 #[path = "lifecycle_tests.rs"]
 mod owned;
 #[path = "lifecycle_regression_tests.rs"]

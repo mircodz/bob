@@ -6,7 +6,12 @@ use std::time::Duration;
 
 const RELEASE: &str = "https://api.github.com/repos/mircodz/bob/releases/latest";
 /// Installed in this order, so a busy helper or desktop app stops the update before bob changes.
-const EXECUTABLES: [(&str, bool); 3] = [("bob-exec", true), ("bob-desktop", false), ("bob", true)];
+const EXECUTABLES: [(&str, bool); 4] = [
+    ("bob-exec", true),
+    ("bob-desktop", false),
+    ("graft", false),
+    ("bob", true),
+];
 const TARGET: Option<&str> = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
     Some("aarch64-apple-darwin")
 } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
@@ -51,7 +56,7 @@ pub async fn run() -> Result<()> {
     let directory = executable
         .parent()
         .context("the running bob has no parent directory")?;
-    remove_leftovers(directory);
+    remove_leftovers(directory, false);
     let client = reqwest::Client::builder()
         .user_agent(bob::core::USER_AGENT)
         .connect_timeout(Duration::from_secs(30))
@@ -103,9 +108,16 @@ pub async fn run() -> Result<()> {
             }
             continue;
         };
+        let swap = if name == "graft" {
+            let tools = prepare_tools(directory)?;
+            remove_leftovers(&tools, true);
+            Swap::new(&tools, name)
+        } else {
+            Swap::new(directory, name)
+        };
         all.push(Download {
             name,
-            swap: Swap::new(directory, name),
+            swap,
             url,
             sha256: expected,
         });
@@ -154,6 +166,24 @@ pub async fn run() -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn prepare_tools(directory: &Path) -> Result<PathBuf> {
+    if let Err(error) = std::fs::create_dir(directory.join("tools")) {
+        if error.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(error.into());
+        }
+    }
+    let tools = bob::bundled_tools::directory(directory)?;
+    let target = Swap::new(&tools, "graft").target;
+    if let Ok(metadata) = std::fs::symlink_metadata(&target) {
+        ensure!(
+            metadata.is_file(),
+            "expected a regular file at {}",
+            target.display()
+        );
+    }
+    Ok(tools)
 }
 
 async fn download_and_install(
@@ -262,9 +292,11 @@ fn replace(swap: &Swap) -> Result<()> {
     Ok(())
 }
 
-fn remove_leftovers(directory: &Path) {
+fn remove_leftovers(directory: &Path, bundled: bool) {
     for entry in std::fs::read_dir(directory).into_iter().flatten().flatten() {
-        if is_leftover(&entry.file_name().to_string_lossy()) {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("graft.") == bundled && is_leftover(&name) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -377,6 +409,32 @@ mod tests {
         assert_eq!(read(&desktop.target), "new desktop");
         assert!(!desktop.staged.exists());
         assert!(!desktop.aside.exists());
+    }
+
+    #[test]
+    fn graft_is_installed_under_tools_and_rolled_back_with_bob() {
+        let directory = TestDir::new("graft");
+        let tools = prepare_tools(&directory.0).unwrap();
+        assert_eq!(tools, directory.0.join("tools"));
+        let graft = Swap::new(&tools, "graft");
+        std::fs::write(&graft.staged, "v1").unwrap();
+        install(&[&graft]).unwrap();
+        assert_eq!(prepare_tools(&directory.0).unwrap(), tools);
+        std::fs::write(&graft.staged, "v2").unwrap();
+        let bob = Swap::new(&directory.0, "bob");
+        assert!(install(&[&graft, &bob]).is_err());
+        assert_eq!(read(&graft.target), "v1");
+        remove_leftovers(&tools, true);
+        assert!(!graft.staged.exists());
+        assert!(graft.target.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn update_rejects_linked_tools_directory() {
+        let directory = TestDir::new("graft-link");
+        std::os::unix::fs::symlink(&directory.0, directory.0.join("tools")).unwrap();
+        assert!(prepare_tools(&directory.0).is_err());
     }
 
     #[test]

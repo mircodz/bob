@@ -237,7 +237,11 @@ impl AppExecutor {
                 .and_then(serde_json::Value::as_str)
         })
         .flatten()
-        .map(|path| std::path::Path::new(&tool.invocation.workspace).join(path));
+        .map(|path| {
+            let workspace = std::path::PathBuf::from(&tool.invocation.workspace);
+            let path = workspace.join(path);
+            (workspace, path)
+        });
         let outcome = match progress {
             Some(progress) => {
                 self.tools
@@ -247,8 +251,8 @@ impl AppExecutor {
             None => self.tools.execute(tool, cancel).await?,
         };
         if !outcome.is_error && !outcome.interrupted {
-            if let (Some(services), Some(path)) = (&self.services, changed) {
-                services.notify_changed(&path);
+            if let (Some(services), Some((workspace, path))) = (&self.services, changed) {
+                services.notify_changed(&workspace, &path);
             }
         }
         Ok(outcome)

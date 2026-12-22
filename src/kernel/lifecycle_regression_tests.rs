@@ -236,6 +236,7 @@ async fn same_schedule_batch_stop_prevents_child_prepare_execute_and_model_start
             &snapshot.profile,
             &models,
             crate::kernel::delegation::Child {
+                cwd: None,
                 name: "batch-child",
                 prompt: "batch-child-task",
                 role: "collaborator",

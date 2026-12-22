@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# Install bob (CLI + bob-exec + bob-desktop) on macOS and Linux.
+# Install bob (CLI + bob-exec + tools/graft + bob-desktop) on macOS and Linux.
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/mircodz/bob/main/install.sh | sh
 #   wget -qO- https://raw.githubusercontent.com/mircodz/bob/main/install.sh | sh
@@ -137,10 +137,22 @@ install_bin() {
     err "checksum mismatch for $asset (expected $expected, got $actual)"
   fi
 
+  bin_dir="$INSTALL_DIR"
+  if [ "$bin_name" = "graft" ]; then
+    bin_dir="$INSTALL_DIR/tools"
+    if [ -L "$bin_dir" ]; then
+      err "refusing to install into symlink $bin_dir"
+    fi
+    mkdir -p "$bin_dir"
+    if [ -L "$bin_dir/$bin_name" ] || [ -d "$bin_dir/$bin_name" ]; then
+      err "refusing to replace symlink or directory $bin_dir/$bin_name"
+    fi
+  fi
   chmod 0755 "$staged"
-  mv -f "$staged" "$INSTALL_DIR/$bin_name"
+  mv -f "$staged" "$bin_dir/$bin_name"
 }
 
+install_bin "graft" 0
 install_bin "bob-exec" 1
 if [ "$NO_DESKTOP" != "1" ]; then
   install_bin "bob-desktop" 0

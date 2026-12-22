@@ -322,6 +322,10 @@ async fn run_helper_child(
 }
 
 fn configure_helper_launch(command: &mut Command) {
+    // Resolve beside Bob before spawning: on Unix the worker runs from a private copy.
+    if let Some(path) = crate::bundled_tools::agent_path() {
+        command.env("PATH", path);
+    }
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

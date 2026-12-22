@@ -556,6 +556,7 @@ fn seed_child(store: &mut Store, root: &Receipt, models: &[ModelInfo]) -> (RunId
         models,
         crate::kernel::delegation::Child {
             name: "child",
+            cwd: None,
             prompt: "must-not-start",
             role: "collaborator",
             subagent_type: None,
@@ -1235,6 +1236,7 @@ async fn kernel_structured_output_strips_fences_and_repairs_once_then_fails_clea
             &profile,
             &models,
             crate::kernel::delegation::Child {
+                cwd: None,
                 name: "invalid-schema-child",
                 prompt: "never-runs",
                 role: "collaborator",
@@ -1256,6 +1258,7 @@ async fn kernel_structured_output_strips_fences_and_repairs_once_then_fails_clea
             &profile,
             &models,
             crate::kernel::delegation::Child {
+                cwd: None,
                 name: "fenced-reviewer",
                 prompt: "fenced-reviewer-fixture",
                 role: "collaborator",
@@ -1276,6 +1279,7 @@ async fn kernel_structured_output_strips_fences_and_repairs_once_then_fails_clea
             &profile,
             &models,
             crate::kernel::delegation::Child {
+                cwd: None,
                 name: "repaired-reviewer",
                 prompt: "repaired-reviewer-fixture",
                 role: "collaborator",
@@ -1296,6 +1300,7 @@ async fn kernel_structured_output_strips_fences_and_repairs_once_then_fails_clea
             &profile,
             &models,
             crate::kernel::delegation::Child {
+                cwd: None,
                 name: "failing-reviewer",
                 prompt: "failing-reviewer-fixture",
                 role: "collaborator",

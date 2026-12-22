@@ -1,5 +1,6 @@
 pub mod adapters;
 pub mod application;
+pub mod bundled_tools;
 pub mod core;
 pub mod daemon;
 pub mod host;

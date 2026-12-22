@@ -94,7 +94,7 @@ struct Caller {
 impl Caller {
     fn load(db: &Connection, thread: &ThreadId) -> anyhow::Result<Self> {
         let (session, profile, policy, workspace, parent): (String, String, String, String, Option<String>) = db.query_row(
-            "SELECT t.session,t.profile,s.policy,s.workspace,p.thread FROM threads t JOIN sessions s ON s.id=t.session LEFT JOIN runs p ON p.id=t.parent_run WHERE t.id=?1",
+            "SELECT t.session,t.profile,s.policy,COALESCE(t.cwd,s.workspace),p.thread FROM threads t JOIN sessions s ON s.id=t.session LEFT JOIN runs p ON p.id=t.parent_run WHERE t.id=?1",
             [thread], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )?;
         let profile: Profile = decode(profile)?;

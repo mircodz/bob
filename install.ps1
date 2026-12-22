@@ -1,4 +1,4 @@
-# Install bob (CLI + bob-exec + bob-desktop) on Windows x86_64.
+# Install bob (CLI + bob-exec + tools\graft + bob-desktop) on Windows x86_64.
 # Usage:
 #   irm https://raw.githubusercontent.com/mircodz/bob/main/install.ps1 | iex
 #
@@ -48,6 +48,7 @@ try {
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 
     $Binaries = @(
+        @{ Name = "graft"; Required = $false }
         @{ Name = "bob-exec"; Required = $true }
     )
     if (-not $NoDesktop) {
@@ -74,7 +75,21 @@ try {
             throw "Checksum mismatch for $asset (expected $expected, got $actual)"
         }
 
-        $dest = Join-Path $InstallDir "$($bin.Name).exe"
+        $binDir = $InstallDir
+        if ($bin.Name -eq "graft") {
+            $binDir = Join-Path $InstallDir "tools"
+            $tools = Get-Item -LiteralPath $binDir -Force -ErrorAction SilentlyContinue
+            if ($null -eq $tools) {
+                New-Item -ItemType Directory -Path $binDir | Out-Null
+            } elseif (-not $tools.PSIsContainer -or ($tools.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw "Expected a directory without links or junctions at $binDir"
+            }
+            $existing = Get-Item -LiteralPath (Join-Path $binDir "graft.exe") -Force -ErrorAction SilentlyContinue
+            if ($existing -and ($existing.PSIsContainer -or ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
+                throw "Refusing to replace a link or directory at $binDir\graft.exe"
+            }
+        }
+        $dest = Join-Path $binDir "$($bin.Name).exe"
         Move-Item -Path $staged -Destination $dest -Force
     }
 

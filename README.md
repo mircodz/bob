@@ -4,7 +4,9 @@
 
 ## Install
 
-Prebuilt installers download `bob`, `bob-exec`, and `bob-desktop` from the latest GitHub release and verify `SHA256SUMS`.
+Prebuilt installers download `bob`, `bob-exec`, `bob-desktop` and [Graft](https://github.com/mircodz/graft) from the latest GitHub release and verify `SHA256SUMS`.
+
+Bob puts `tools/graft` (`tools\graft.exe` on Windows) next to its binaries and prepends that directory to agent shells' `PATH` only. Use Git 2.50+ for Graft. Creating a worktree does not move the current agent. To delegate work there, pass the absolute path printed by `graft create` as `cwd` on `spawn_agent`, `explore`, or an individual `task` entry. Bob checks that both directories are Git worktree roots of the same repository. Children inherit their parent's directory by default. Worktrees share Git refs and session permissions; they aren't sandboxes. MCP servers stay bound to the original checkout. If upgrading from a version that predates the bundle, run `bob update` again after upgrading to fetch Graft. Source builds can use the same layout; without the binary Bob skips Graft guidance.
 
 ### macOS (Apple Silicon) & Linux (x86_64)
 

@@ -522,6 +522,7 @@ fn stop_authority_is_descendant_only() {
         &profile,
         &models,
         Child {
+            cwd: None,
             name: "a",
             prompt: "work",
             role: "collaborator",
@@ -542,6 +543,7 @@ fn stop_authority_is_descendant_only() {
         &profile,
         &models,
         Child {
+            cwd: None,
             name: "b",
             prompt: "work",
             role: "collaborator",
