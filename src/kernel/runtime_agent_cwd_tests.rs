@@ -110,10 +110,8 @@ async fn spawn_agent_scopes_prompts_and_tools_to_registered_worktrees() {
         .operations
         .iter()
         .any(|op| op.name == "spawn_agent" && op.state == OperationState::Failed));
-    assert_eq!(
-        Path::new(&handle.session(root.session).await.unwrap().workspace),
-        main
-    );
+    let session = handle.session(root.session).await.unwrap();
+    assert_eq!(dunce::simplified(Path::new(&session.workspace)), main);
     handle.shutdown().await.unwrap();
 
     let executed = executor.executed.lock().unwrap();
@@ -130,8 +128,12 @@ async fn spawn_agent_scopes_prompts_and_tools_to_registered_worktrees() {
             .find(|call| call.thread_id == thread.id)
             .unwrap();
         let expected = base.join(checkout);
-        assert_eq!(call.input["prompt"], json!(expected), "{task}");
-        assert_eq!(call.input["workspace"], json!(expected), "{task}");
-        assert_eq!(Path::new(&call.workspace), expected, "{task}");
+        assert_eq!(call.input["prompt"], call.workspace, "{task}");
+        assert_eq!(call.input["workspace"], call.workspace, "{task}");
+        assert_eq!(
+            dunce::simplified(Path::new(&call.workspace)),
+            expected,
+            "{task}"
+        );
     }
 }
