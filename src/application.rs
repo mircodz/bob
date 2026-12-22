@@ -321,6 +321,36 @@ pub async fn open(options: LaunchOptions) -> Result<Application> {
     open_with_titles(options, false).await
 }
 
+fn start_catalog_refresh(handle: &Handle, provider: ProviderService) {
+    let publisher = handle.catalog_publisher();
+    let mut live = handle.subscribe();
+    let mut rejected = provider.catalog_changes();
+    tokio::spawn(async move {
+        let period = Duration::from_secs(5 * 60);
+        let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let rejected_model = tokio::select! {
+                _ = live.wait_for(|_| false) => break,
+                _ = timer.tick() => false,
+                changed = rejected.changed() => {
+                    if changed.is_err() { break; }
+                    true
+                }
+            };
+            // Publish a rejection before waiting on the provider's network request.
+            if rejected_model && !publisher.publish().await {
+                break;
+            }
+            // Even a partial refresh can update some providers. Others keep their last good list.
+            let _ = provider.refresh_catalog().await;
+            if !publisher.publish().await {
+                break;
+            }
+        }
+    });
+}
+
 pub async fn open_with_titles(options: LaunchOptions, auto_titles: bool) -> Result<Application> {
     let PreparedLaunch {
         options,
@@ -344,15 +374,25 @@ pub async fn open_with_titles(options: LaunchOptions, auto_titles: bool) -> Resu
             models.push(worker.clone());
         }
     }
-    let provider = ProviderService::create_configured(
-        &models,
-        StreamTimeouts {
-            startup: Duration::from_secs(config.provider_timeouts.startup_secs),
-            idle: Duration::from_secs(config.provider_timeouts.idle_secs),
-        },
-    )
-    .await?;
-    let model = provider.resolved_model_id(&requested)?;
+    let timeouts = StreamTimeouts {
+        startup: Duration::from_secs(config.provider_timeouts.startup_secs),
+        idle: Duration::from_secs(config.provider_timeouts.idle_secs),
+    };
+    let restoring = options.model.is_none()
+        && options.provider.is_none()
+        && selected
+            .as_ref()
+            .is_some_and(|s| s.profile.model == requested);
+    let provider = if restoring {
+        ProviderService::create_resuming(&models, timeouts).await?
+    } else {
+        ProviderService::create_configured(&models, timeouts).await?
+    };
+    let model = if restoring {
+        requested
+    } else {
+        provider.resolved_model_id(&requested)?
+    };
     let worker = options
         .worker_model
         .as_deref()
@@ -461,13 +501,16 @@ pub async fn open_with_titles(options: LaunchOptions, auto_titles: bool) -> Resu
     }
     .await;
     match initialized {
-        Ok(session) => Ok(Application {
-            handle,
-            services,
-            provider,
-            session,
-            config,
-        }),
+        Ok(session) => {
+            start_catalog_refresh(&handle, provider.clone());
+            Ok(Application {
+                handle,
+                services,
+                provider,
+                session,
+                config,
+            })
+        }
         Err(error) => {
             let _ = handle.shutdown().await;
             Err(error)

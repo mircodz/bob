@@ -546,6 +546,7 @@ fn reserved_tool_name(name: &str) -> bool {
             | "glob"
             | "grep"
             | "project_instructions"
+            | "load_skill"
             | "bash"
             | "web_fetch"
             | "web_search"
@@ -905,6 +906,7 @@ done
             "create_file",
             "list_dir",
             "project_instructions",
+            "load_skill",
             "web_fetch",
             "web_search",
             "rename_symbol",

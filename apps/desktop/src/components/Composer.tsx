@@ -1,6 +1,7 @@
 import React from "react";
 import {
   AtSign,
+  CircleAlert,
   Check,
   CheckCheck,
   ChevronDown,
@@ -42,6 +43,7 @@ import {
   REASONING_SHORT,
 } from "../utils/composer";
 import { formatBytes, modelProvider, shortModelName } from "../utils/format";
+import type { ExecuteSlashCommand } from "../utils/promptCommands";
 import type { QueuedMessageItem } from "../utils/transcript";
 import {
   FilePopover,
@@ -66,6 +68,9 @@ interface ComposerProps {
   currentMode: PermissionMode;
   currentYolo: boolean;
   currentProfile: Profile | null;
+  isModelUnavailable: boolean;
+  refreshingModels: boolean;
+  onRefreshModels: () => void;
   composer: ComposerState;
   popovers: ComposerPopoverState;
   commands: {
@@ -74,7 +79,7 @@ interface ComposerProps {
     slashArgContext: SlashArgContext | null;
     modelOptions: string[];
     hasMultipleModelProviders: boolean;
-    executeSlashCommand: (raw: string) => Promise<boolean>;
+    executeSlashCommand: ExecuteSlashCommand;
   };
   voice: {
     voiceStatus: VoiceStatusDto | null;
@@ -104,6 +109,9 @@ export const Composer: React.FC<ComposerProps> = ({
   currentMode,
   currentYolo,
   currentProfile,
+  isModelUnavailable,
+  refreshingModels,
+  onRefreshModels,
   composer,
   popovers,
   commands,
@@ -184,6 +192,9 @@ export const Composer: React.FC<ComposerProps> = ({
   const onRemovePendingImage = (id: string) =>
     setPendingImages((prev) => prev.filter((item) => item.id !== id));
 
+  const modelTitle = isModelUnavailable
+    ? `Model ${currentProfile?.model} is unavailable. Choose another model or refresh the list.`
+    : `Model: ${currentProfile?.model}`;
   const hasTodos = activeTodos.length > 0;
 
   return (
@@ -526,6 +537,8 @@ export const Composer: React.FC<ComposerProps> = ({
                     if (e.key === "Tab") {
                       const next = picked.hasArgs ? `${picked.slash} ` : picked.slash;
                       onDraftChange(next, next.length);
+                    } else if (picked.prompt && picked.slash === draft) {
+                      void onSubmit(isThreadBusy && (e.metaKey || e.ctrlKey || e.altKey));
                     } else if (picked.needsArg) {
                       const next = `${picked.slash} `;
                       onDraftChange(next, next.length);
@@ -748,14 +761,18 @@ export const Composer: React.FC<ComposerProps> = ({
                     variant="pill"
                     placement="top"
                     disabled={opened.mode !== "live"}
-                    ariaLabel="Model"
-                    title={`Model: ${currentProfile.model}`}
+                    key={opened.session.id}
+                    ariaLabel={modelTitle}
+                    title={modelTitle}
+                    leadingIcon={isModelUnavailable && <CircleAlert size={12} aria-hidden="true" />}
+                    onRefresh={opened.mode === "live" ? onRefreshModels : undefined}
+                    refreshing={refreshingModels}
                     value={currentProfile.model}
                     triggerLabel={compactModelLabel(
                       currentProfile.model,
                       hasMultipleModelProviders
                     )}
-                    valueClassName="model"
+                    valueClassName={isModelUnavailable ? "model unavailable" : "model"}
                     menuWidth={272}
                     maxHeight={300}
                     searchable={modelOptions.length > 8}
@@ -779,7 +796,7 @@ export const Composer: React.FC<ComposerProps> = ({
                   <SelectMenu<ReasoningEffort>
                     variant="pill"
                     placement="top"
-                    disabled={opened.mode !== "live"}
+                    disabled={opened.mode !== "live" || isModelUnavailable}
                     ariaLabel="Thinking effort"
                     title={`Thinking effort: ${currentProfile.reasoning}`}
                     value={currentProfile.reasoning}
@@ -892,13 +909,14 @@ export const Composer: React.FC<ComposerProps> = ({
                 className="btn-primary composer-send-btn"
                 disabled={
                   opened.mode !== "live" ||
+                  isModelUnavailable ||
                   (!draft.trim() &&
                     pendingImages.length === 0 &&
                     pendingTerminals.length === 0) ||
                   sending
                 }
                 title={
-                  isThreadBusy
+                  isModelUnavailable ? modelTitle : isThreadBusy
                     ? "Queue for after this turn (Enter) · Cmd/Alt+Enter to steer immediately"
                     : "Send message (Enter)"
                 }

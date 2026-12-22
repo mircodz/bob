@@ -12,7 +12,7 @@ use std::fs::{File, OpenOptions};
 use std::path::Path;
 
 pub(crate) const APPLICATION: i64 = 0x424f4232;
-pub(crate) const SCHEMA: i64 = 17;
+pub(crate) const SCHEMA: i64 = 18;
 pub(crate) const CODEC_RAW: i64 = 0;
 pub(crate) const CODEC_DEFLATE: i64 = 1;
 const MIN_COMPRESS_BYTES: usize = 256;
@@ -441,23 +441,18 @@ pub(crate) fn full_artifact(db: &Connection, id: &ArtifactId) -> anyhow::Result<
 pub(crate) fn store_compact_request_manifest(
     db: &Connection,
     spec: &RequestSpec,
-    message_ids: Option<&[ArtifactId]>,
+    message_ids: Option<&[Option<ArtifactId>]>,
 ) -> anyhow::Result<ArtifactId> {
     let system_artifact = artifact(db, &spec.system)?;
     let tools_artifact = artifact(db, &encode(&spec.tools)?)?;
-    let message_artifacts = match message_ids {
-        Some(ids) => ids.to_vec(),
-        None => {
-            let mut ids = Vec::with_capacity(spec.messages.len());
-            for message in &spec.messages {
-                ids.push(artifact(
-                    db,
-                    &encode(&ModelRecord::Message(message.clone()))?,
-                )?);
-            }
-            ids
-        }
-    };
+    // Only reuse artifacts that exactly match the model-specific projection.
+    let mut message_artifacts = Vec::with_capacity(spec.messages.len());
+    for (index, message) in spec.messages.iter().enumerate() {
+        message_artifacts.push(match message_ids.and_then(|ids| ids[index].as_ref()) {
+            Some(id) => id.clone(),
+            None => artifact(db, &encode(&ModelRecord::Message(message.clone()))?)?,
+        });
+    }
     let compact = CompactRequestManifest {
         format: COMPACT_MANIFEST_FORMAT,
         model: spec.model.clone(),
@@ -798,6 +793,21 @@ impl Store {
             )?;
             if !has_cwd {
                 tx.execute_batch("ALTER TABLE threads ADD COLUMN cwd TEXT;")?;
+            }
+            tx.pragma_update(None, "user_version", 17)?;
+            tx.commit()?;
+        }
+        if version < 18 {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            for column in ["custom_agent", "allowed_tools"] {
+                let present: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('agents') WHERE name=?1)",
+                    [column],
+                    |r| r.get(0),
+                )?;
+                if !present {
+                    tx.execute_batch(&format!("ALTER TABLE agents ADD COLUMN {column} TEXT"))?;
+                }
             }
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
@@ -1760,6 +1770,11 @@ pub(crate) fn validate_profile(profile: &Profile, models: &[ModelInfo]) -> anyho
         "unsupported model {}; select an advertised model",
         profile.model
     );
+    validate_profile_fields(profile)
+}
+
+pub(crate) fn validate_profile_fields(profile: &Profile) -> anyhow::Result<()> {
+    ensure!(!profile.model.trim().is_empty(), "model is required");
     ensure!(profile.max_requests > 0, "request budget must be positive");
     ensure!(
         profile.instructions.len() <= 65536,

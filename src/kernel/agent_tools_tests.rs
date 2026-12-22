@@ -35,6 +35,101 @@ async fn all_completed(handle: &Handle, root: &ThreadId) {
 }
 
 #[tokio::test]
+async fn custom_agent_delegation_enforces_scope_and_preserves_it_in_forks() {
+    let (dir, store, root, mut models) = fixture();
+    let path = dir.0.join("lab.db");
+    store
+        .db
+        .execute(
+            "UPDATE sessions SET policy=json_set(policy,'$.yolo',json('true'))",
+            [],
+        )
+        .unwrap();
+    drop(store);
+    let agents = dir.0.join(".bob/agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    std::fs::write(agents.join("scout.agent.md"), "---\nname: Repository Scout\ndescription: Inspect package layout\nmodel: alternate\nreasoning: high\nread-only: true\ntools: [task, list_agents]\n---\nScout private persona").unwrap();
+    std::fs::write(agents.join("hidden.agent.md"), "---\ndescription: Disabled agent description\ndisable-model-invocation: true\n---\nDo not launch").unwrap();
+    std::fs::write(agents.join("worker.agent.md"), "---\ndescription: Another agent\ntools: [list_agents, todo_write]\n---\nWorker private persona").unwrap();
+    models.push(ModelInfo {
+        id: "alternate".into(),
+        context_window: 200_000,
+    });
+    let (handle, mut requests) = gated(models, &path).await;
+    begin(&handle, &root).await;
+    let first = requests.next("root-owned-fixture").await;
+    for text in [
+        "Repository Scout",
+        "Inspect package layout",
+        r#""id":"scout""#,
+    ] {
+        assert!(first.spec.system.contains(text));
+    }
+    assert!(!first.spec.system.contains("private persona"));
+    assert!(!first.spec.system.contains("Disabled agent description"));
+    first.finish(tool_call(
+        "task",
+        json!({"tasks":[
+            {"description":"must rollback", "prompt":"unwanted-fixture", "subagent_type":"worker"},
+            {"description":"hidden", "prompt":"hidden-fixture", "subagent_type":"hidden"}
+        ]}),
+    ));
+    let rejected = requests.next("root-owned-fixture").await;
+    assert!(rejected.contains("disables model invocation"));
+    rejected.finish(tool_call(
+        "spawn_agent",
+        json!({"name":"lead", "task":"lead-fixture", "subagent_type":"scout"}),
+    ));
+    let lead = requests.next("lead-fixture").await;
+    assert!(lead.spec.system.contains("Scout private persona"));
+    assert_eq!(lead.spec.model.id, "alternate");
+    assert_eq!(lead.spec.reasoning, crate::types::ReasoningEffort::High);
+    assert_eq!(
+        lead.spec
+            .tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        ["list_agents", "task"]
+    );
+    requests
+        .next("root-owned-fixture")
+        .await
+        .finish(tool_call("read_agent", json!({"agent":"lead"})));
+    lead.finish(tool_call("task",json!({"tasks":[{"description":"worker", "prompt":"worker-fixture", "subagent_type":"worker"}]})));
+    let worker = requests.next("worker-fixture").await;
+    assert!(worker.spec.system.contains("Worker private persona"));
+    assert!(!worker.spec.system.contains("Scout private persona"));
+    assert_eq!(worker.spec.tools.len(), 1);
+    assert_eq!(worker.spec.tools[0].name, "list_agents");
+    worker.finish(tool_call(
+        "todo_write",
+        json!({"todos":[{"content":"blocked", "status":"in_progress"}]}),
+    ));
+    let blocked = requests.next("worker-fixture").await;
+    assert!(blocked.contains("unavailable to this agent role"));
+    blocked.finish(answer("worker finished"));
+    requests
+        .next("lead-fixture")
+        .await
+        .finish(answer("lead finished"));
+    requests
+        .next("root-owned-fixture")
+        .await
+        .finish(answer("done"));
+    all_completed(&handle, &root.thread).await;
+    handle.shutdown().await.unwrap();
+
+    std::fs::remove_file(agents.join("scout.agent.md")).unwrap();
+    let fork = crate::kernel::fork_session(&path, &root.session).unwrap();
+    let db = readonly_db(&path);
+    for session in [root.session, fork.id] {
+        let preserved: usize = db.query_row("SELECT COUNT(*) FROM agents a JOIN threads t ON t.id=a.thread WHERE t.session=?1 AND json_extract(t.profile,'$.read_only') AND ((a.subagent_type='scout' AND json_extract(a.custom_agent,'$.body')='Scout private persona') OR (a.subagent_type='worker' AND a.allowed_tools='[\"list_agents\"]'))", [session],|r|r.get(0)).unwrap();
+        assert_eq!(preserved, 2);
+    }
+}
+
+#[tokio::test]
 async fn read_agent_pages_a_report_from_an_earlier_turn() {
     let (dir, store, root, models) = fixture();
     drop(store);

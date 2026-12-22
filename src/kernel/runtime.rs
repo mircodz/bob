@@ -212,7 +212,24 @@ impl Runtime {
     }
 }
 
+// A background catalog timer must not keep a session or its database claim alive.
+pub(crate) struct CatalogPublisher(mpsc::WeakSender<Input>);
+
+impl CatalogPublisher {
+    pub(crate) async fn publish(&self) -> bool {
+        let Some(sender) = self.0.upgrade() else {
+            return false;
+        };
+        let (tx, rx) = oneshot::channel();
+        sender.send(Input::RefreshModels(tx)).await.is_ok() && rx.await.is_ok()
+    }
+}
+
 impl Handle {
+    pub(crate) fn catalog_publisher(&self) -> CatalogPublisher {
+        CatalogPublisher(self.tx.downgrade())
+    }
+
     pub fn database_path(&self) -> &Path {
         &self.database
     }
@@ -1510,8 +1527,7 @@ impl Actor {
         }
         let workspace = cwd.unwrap_or(session_root);
         let profile: Profile = decode(profile)?;
-        let role = crate::kernel::delegation::role(&self.store.db, &op.thread)?;
-        if !crate::kernel::delegation::allowed(&role, &op.name) {
+        if !crate::kernel::delegation::Scope::load(&self.store.db, &op.thread)?.allows(&op.name) {
             return self.fail_tool(
                 &op,
                 "Tool is unavailable to this agent role; nothing executed.",
@@ -2558,8 +2574,7 @@ impl Actor {
                             subagent_type,
                             model: op.input["model"].as_str(),
                             reasoning,
-                            read_only: op.input["read_only"].as_bool().unwrap_or(false)
-                                || crate::kernel::delegation::is_read_only_subtype(subagent_type),
+                            read_only: op.input["read_only"].as_bool().unwrap_or(false),
                             blocking: op.name == "launch_agent",
                             schema: None,
                         },

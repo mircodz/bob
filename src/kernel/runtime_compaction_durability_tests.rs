@@ -494,6 +494,163 @@ async fn output_truncation_replans_input_and_output_without_accepting_progress()
     finish(&mut actor, &mut completed).await;
 }
 
+#[tokio::test]
+async fn model_switch_projects_checkpoint_tail_without_rewriting_history() {
+    let (_dir, store, receipt, _) = fixture();
+    let (requests, mut dispatched) = mpsc::unbounded_channel();
+    let mut actor = Actor::new_owned(store, Arc::new(BarrierExecutor { requests })).unwrap();
+    let thread = &receipt.thread;
+    let (run, mut pending) = seeded(&mut actor, thread, true);
+    let db = &actor.store.db;
+    pending.summary = "old summary".into();
+    pending.tail_start = db
+        .query_row(
+            "SELECT MAX(ordinal)+1 FROM working WHERE thread=?1",
+            [thread],
+            |r| r.get(0),
+        )
+        .unwrap();
+    pending.save(db, thread).unwrap();
+    let reply = |model: &str, content: Vec<ContentBlock>| {
+        let message = Message {
+            role: Role::Assistant,
+            content,
+        };
+        let op = OperationId::new();
+        let result = artifact(db, &encode(&message).unwrap()).unwrap();
+        db.execute(
+            "INSERT INTO operations(id,run,thread,name,kind,input,state,result)
+             VALUES(?1,?2,?3,'model','model',?4,'done',?5)",
+            params![op, run, thread, json!({"model":model}).to_string(), result],
+        )
+        .unwrap();
+        entry(
+            db,
+            thread,
+            "assistant",
+            &message.text(),
+            EntryData {
+                message: Some(&message),
+                operation: Some(&op),
+                result: Some(&result),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        result
+    };
+    let opaque = |id: &str| ContentBlock::ReasoningItem {
+        item: json!({"id": id}),
+    };
+    let earlier = reply(
+        "test",
+        vec![
+            opaque("interrupted"),
+            ContentBlock::Text {
+                text: "earlier".into(),
+            },
+        ],
+    );
+    reply("old", vec![opaque("reasoning-only")]);
+    let original = reply(
+        "old",
+        vec![
+            opaque("foreign"),
+            ContentBlock::Thinking {
+                thinking: "private".into(),
+                signature: "signed".into(),
+            },
+            ContentBlock::RedactedThinking {
+                data: "redacted".into(),
+            },
+            ContentBlock::Text {
+                text: "visible".into(),
+            },
+            ContentBlock::ToolUse {
+                id: "foreign:1".into(),
+                name: "read_file".into(),
+                input: json!({"path":"file"}),
+            },
+        ],
+    );
+    let tool = Message {
+        role: Role::Tool,
+        content: vec![ContentBlock::ToolResult {
+            tool_use_id: "foreign:1".into(),
+            content: "result".into(),
+            is_error: Some(false),
+        }],
+    };
+    entry(
+        db,
+        thread,
+        "tool_result",
+        "result",
+        EntryData {
+            message: Some(&tool),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut same = crate::kernel::context::HistoryProjection::new(db, thread, "old").unwrap();
+    let mut message = load_message(db, &original).unwrap();
+    assert!(same.project(&original, &mut message));
+    assert_eq!(message.content.len(), 5);
+    let mut back = crate::kernel::context::HistoryProjection::new(db, thread, "test").unwrap();
+    let mut message = load_message(db, &earlier).unwrap();
+    assert!(!back.project(&earlier, &mut message));
+    assert_eq!(message.content.len(), 1);
+    let transcript = history(&actor, thread);
+    advance(&mut actor, &run, thread).await;
+    assert_eq!(history(&actor, thread), transcript);
+    assert!(actor.context_snapshot(thread).unwrap().checkpoint.is_some());
+
+    let next = RunId::new();
+    actor
+        .store
+        .db
+        .execute(
+            "INSERT INTO runs(id,thread,state) VALUES(?1,?2,'active')",
+            params![next, thread],
+        )
+        .unwrap();
+    advance(&mut actor, &next, thread).await;
+    let (done, mut completed) = mpsc::channel(16);
+    actor.request(&next, thread, &done).unwrap();
+    let (spec, response) = dispatch(&mut dispatched).await;
+    assert_eq!(spec.messages.len(), 4);
+    assert!(
+        matches!(&spec.messages[1].content[..], [ContentBlock::Text { text }] if text == "earlier")
+    );
+    assert!(
+        matches!(&spec.messages[2].content[..], [ContentBlock::Text { text }, ContentBlock::ToolUse { id, name, input }]
+        if text == "visible" && id.starts_with("call_") && name == "read_file" && input["path"] == "file")
+    );
+    assert_eq!(
+        crate::kernel::context::safe_boundaries(&spec.messages)
+            .unwrap()
+            .last(),
+        Some(&true)
+    );
+    let db = &actor.store.db;
+    let manifest = db
+        .query_row(
+            "SELECT json_extract(input,'$.manifest') FROM operations WHERE run=?1 AND name='model'",
+            [&next],
+            |row| Ok(ArtifactId(row.get(0)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        encode(&load_request_manifest(db, &manifest).unwrap().messages).unwrap(),
+        encode(&spec.messages).unwrap()
+    );
+    let restored = load_message(db, &original).unwrap();
+    assert_eq!(restored.content.len(), 5);
+    assert!(matches!(&restored.content[4], ContentBlock::ToolUse { id, .. } if id == "foreign:1"));
+    response.send(answer("done")).unwrap();
+    finish(&mut actor, &mut completed).await;
+}
+
 #[test]
 fn projection_omits_opaque_reasoning_and_resumes_at_utf8_boundaries() {
     let message = Message {

@@ -26,6 +26,15 @@ async fn spawn_agent_scopes_prompts_and_tools_to_registered_worktrees() {
     git(&main, &["worktree", "add", "--detach", "../left"]);
     git(&main, &["worktree", "add", "--detach", "../right"]);
     git(&base, &["init", "unrelated"]);
+    for checkout in ["main", "left", "right"] {
+        let agents = base.join(checkout).join(".github/agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(
+            agents.join("scoped.agent.md"),
+            format!("---\ndescription: workspace-specific probe\n---\nPersona for {checkout}"),
+        )
+        .unwrap();
+    }
 
     let profile = crate::kernel::sessions::session(&store.db, &initial.session)
         .unwrap()
@@ -66,7 +75,7 @@ async fn spawn_agent_scopes_prompts_and_tools_to_registered_worktrees() {
                     .map(|name| ContentBlock::ToolUse {
                         id: name.into(),
                         name: "spawn_agent".into(),
-                        input: json!({"name":name, "task":format!("probe-{name}"), "cwd":paths.join(name)}),
+                        input: json!({"name":name, "task":format!("probe-{name}"), "cwd":paths.join(name), "subagent_type":"scoped"}),
                     })
                     .collect();
                 return Ok(launch);
@@ -84,7 +93,7 @@ async fn spawn_agent_scopes_prompts_and_tools_to_registered_worktrees() {
             .find_map(|line| line.strip_prefix("Workspace: "));
         Ok(tool_call(
             "edit_file",
-            json!({"workspace":request.workspace, "prompt":prompt}),
+            json!({"workspace":request.workspace, "prompt":prompt, "persona":request.system.lines().find(|line| line.contains("Persona for "))}),
         ))
     }));
     let handle = Runtime::open_paused(&base.join("lab.db"), executor.clone())
@@ -128,6 +137,14 @@ async fn spawn_agent_scopes_prompts_and_tools_to_registered_worktrees() {
             .find(|call| call.thread_id == thread.id)
             .unwrap();
         let expected = base.join(checkout);
+        if matches!(task, "left" | "right") {
+            assert!(call.input["persona"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("Persona for {checkout}")));
+        } else {
+            assert!(call.input["persona"].is_null(), "{task}");
+        }
         assert_eq!(call.input["prompt"], call.workspace, "{task}");
         assert_eq!(call.input["workspace"], call.workspace, "{task}");
         assert_eq!(

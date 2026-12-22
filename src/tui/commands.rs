@@ -277,15 +277,10 @@ pub(super) fn route(
                     .iter()
                     .find(|command| Some(command.name.as_str()) == verb.strip_prefix('/'))
                 {
-                    let expanded = command.expand(arg);
-                    anyhow::ensure!(
-                        expanded.len() <= super::composer::INPUT_LIMIT,
-                        "Expanded command exceeds 64 KiB; draft preserved"
-                    );
                     return Ok(Action::Command(Command::Submit {
                         id: CommandId::new(),
                         thread: thread.id.clone(),
-                        text: expanded,
+                        text: command.try_expand(arg)?,
                     }));
                 }
             }
@@ -538,6 +533,9 @@ pub(super) async fn execute_with_defaults_tui(
             .await;
         }
         Request::Model(None) | Request::Models => {
+            if let Some(provider) = provider {
+                let _ = provider.refresh_catalog().await;
+            }
             let current = handle.context(thread.id.clone()).await?.profile.model;
             let items: Vec<_> = handle
                 .refresh_models()

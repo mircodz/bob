@@ -11,6 +11,7 @@ export interface SlashSuggestion {
   hasArgs?: boolean;
   disabled?: boolean;
   needsArg?: boolean;
+  prompt?: boolean;
 }
 
 export interface SlashArgOption {

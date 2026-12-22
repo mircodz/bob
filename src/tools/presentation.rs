@@ -216,6 +216,13 @@ pub(super) fn prepared(invocation: &Invocation, bound: &Bound) -> Result<ToolPre
                 text: invocation.input.get("pattern").and_then(Value::as_str).map(|pattern| format!("Pattern: {pattern}")).unwrap_or_else(|| "Immediate directory entries".into()),
             },
         ),
+        Action::Skill { name } => (
+            "Load skill".into(),
+            Some(name.clone()),
+            ToolBody::Text {
+                text: skill::CONTRACT.into(),
+            },
+        ),
         Action::Instructions { path, .. } => (
             "Read project conventions".into(),
             Some(dunce::simplified(path).display().to_string()),

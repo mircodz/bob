@@ -1260,8 +1260,12 @@ impl SessionHost {
         session_id: Option<String>,
         refresh: bool,
     ) -> Result<Vec<crate::kernel::ModelInfo>> {
-        let handle = self.live_handle(session_id.as_deref()).await?;
+        let (handle, provider, _) = self
+            .live_session_with_provider(session_id.as_deref())
+            .await?;
         let entries = if refresh {
+            // A partial discovery failure still leaves a usable last-known catalog.
+            let _ = provider.refresh_catalog().await;
             handle.refresh_models().await?
         } else {
             handle.catalog().await?

@@ -859,6 +859,7 @@ pub(super) async fn execute(
         Action::Shell { .. }
         | Action::Create { .. }
         | Action::Repository { .. }
+        | Action::Skill { .. }
         | Action::Instructions { .. } => unreachable!(),
     }
 }

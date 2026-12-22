@@ -40,10 +40,12 @@ impl Provider for CatalogLeaf {
 }
 
 #[derive(Default)]
-struct Factory {
+pub(super) struct Factory {
     calls: Mutex<Vec<(String, StreamTimeouts)>>,
     lists: Arc<AtomicUsize>,
     copilot_calls: AtomicUsize,
+    copilot_models: Mutex<Option<Vec<ModelLimits>>>,
+    normal_models: Mutex<Option<Vec<ModelEntry>>>,
     fail: AtomicBool,
     change_model: AtomicBool,
     empty_catalog: bool,
@@ -83,7 +85,9 @@ impl ProviderFactory for Factory {
         };
         Ok(Arc::new(CatalogLeaf {
             model,
-            catalog: if self.empty_catalog {
+            catalog: if let Some(models) = self.normal_models.lock().unwrap().clone() {
+                models
+            } else if self.empty_catalog {
                 Vec::new()
             } else {
                 ["shared", "alternate", "factory-default"]
@@ -102,6 +106,9 @@ impl ProviderFactory for Factory {
 
     async fn copilot_limits(&self) -> Result<Vec<ModelLimits>> {
         self.copilot_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(models) = self.copilot_models.lock().unwrap().clone() {
+            return Ok(models);
+        }
         if self.empty_catalog {
             return Ok(Vec::new());
         }
@@ -583,6 +590,128 @@ async fn cancelled_model_discovery_leaves_snapshot_and_gate_usable() {
         "anthropic:shared"
     );
     assert_eq!(factory.calls.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn resume_allows_only_the_missing_saved_model_and_requires_usable_alternatives() {
+    let factory = Arc::new(Factory::default());
+    let models = ["copilot:retired".into(), "alternate".into()];
+    let service = ProviderService::load(&models, timeouts(), factory.clone(), true)
+        .await
+        .unwrap();
+    assert!(service.resolved_model_id("retired").is_err());
+    assert_eq!(
+        service.resolved_model_id("alternate").unwrap(),
+        "copilot:alternate"
+    );
+    assert!(
+        ProviderService::create_with_factory(&models, timeouts(), factory.clone())
+            .await
+            .is_err()
+    );
+    let worker = ["alternate".into(), "copilot:retired".into()];
+    assert!(
+        ProviderService::load(&worker, timeouts(), factory.clone(), true)
+            .await
+            .is_err()
+    );
+    *factory.copilot_models.lock().unwrap() = Some(Vec::new());
+    assert!(
+        ProviderService::load(&models[..1], timeouts(), factory, true)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn refresh_updates_limits_removes_retired_models_and_preserves_failed_providers() {
+    let factory = Arc::new(Factory::default());
+    let service = create(factory.clone(), &["copilot"]).await;
+    service.ensure_model("anthropic:custom").await.unwrap();
+    service.ensure_model("anthropic:shared").await.unwrap();
+    let observer = service.clone();
+    let changes = observer.catalog_changes();
+    let previous = service.binding("shared").unwrap();
+    let mut updated = limits("shared");
+    updated.max_context_window_tokens = Some(64_000);
+    updated.max_prompt_tokens = Some(60_000);
+    updated.max_output_tokens = Some(4000);
+    *factory.copilot_models.lock().unwrap() = Some(vec![updated, limits("new")]);
+    factory.fail.store(true, Ordering::SeqCst);
+    let error = service.refresh_catalog().await.unwrap_err();
+    assert!(error.to_string().contains("anthropic"));
+    assert_eq!(previous.info.context_window, 128_000);
+    assert_eq!(
+        observer.binding("shared").unwrap().info.context_window,
+        64_000
+    );
+    assert_eq!(
+        observer.capabilities("shared").max_input_tokens,
+        Some(60_000)
+    );
+    assert_eq!(observer.capabilities("shared").max_output_tokens, 4000);
+    assert!(observer.binding("copilot").is_err());
+    assert!(observer.binding("alternate").is_err());
+    assert!(observer.binding("new").is_ok());
+    assert!(observer.binding("anthropic:alternate").is_ok());
+
+    factory.fail.store(false, Ordering::SeqCst);
+    *factory.copilot_models.lock().unwrap() = Some(Vec::new());
+    *factory.normal_models.lock().unwrap() = Some(vec![ModelEntry {
+        id: "new".into(),
+        context_window: Some(77_000),
+    }]);
+    assert!(service.refresh_catalog().await.is_err());
+    assert!(observer.binding("new").is_ok());
+    assert!(observer.binding("anthropic:alternate").is_err());
+    assert!(observer.binding("anthropic:shared").is_ok());
+    assert!(observer.binding("anthropic:custom").is_ok());
+    assert_eq!(
+        observer
+            .binding("anthropic:new")
+            .unwrap()
+            .info
+            .context_window,
+        77_000
+    );
+    assert!(!changes.has_changed().unwrap());
+}
+
+#[tokio::test]
+async fn immediate_refresh_does_not_reinstate_a_rejected_model_from_a_stale_listing() {
+    let factory = Arc::new(Factory::default());
+    let service = create(factory.clone(), &["shared"]).await;
+    let mut changes = service.catalog_changes();
+    service.reject_model(&Selection::parse("shared").unwrap());
+    assert!(changes.has_changed().unwrap());
+    changes.borrow_and_update();
+    assert!(service.binding("shared").is_err());
+    service.refresh_catalog().await.unwrap();
+    assert!(service.binding("shared").is_err());
+    assert!(service.ensure_model("shared").await.is_err());
+    assert!(service.binding("alternate").is_ok());
+    service.refresh_catalog().await.unwrap();
+    assert!(service.binding("shared").is_ok());
+    assert!(!changes.has_changed().unwrap());
+}
+
+#[test]
+fn only_structured_unsupported_model_codes_affect_availability() {
+    for message in [
+        r#"openai 400 Bad Request: {"error":{"code":"model_not_supported","param":"model"}}"#,
+        r#"openai: {"code":"model_not_found"}"#,
+        "responses: unsupported_model: no such model",
+    ] {
+        assert!(failure::unsupported_model(message), "{message}");
+    }
+    for message in [
+        "HTTP 429: model_not_supported",
+        r#"{"error":{"code":"bad_request","message":"model_not_found"}}"#,
+        "responses: unsupported_parameter: model_not_supported",
+        "The requested model is not supported.",
+    ] {
+        assert!(!failure::unsupported_model(message), "{message}");
+    }
 }
 
 #[test]

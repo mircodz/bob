@@ -189,7 +189,9 @@ impl Actor {
             receipts.push(self.store_command(&command)?);
         }
         let snapshot = crate::kernel::sessions::session(&self.store.db, &session)?;
-        validate_profile(&snapshot.profile, &self.models)?;
+        // An existing session may outlive its provider's catalog. Creation, model
+        // changes and request dispatch still require an advertised model.
+        validate_profile_fields(&snapshot.profile)?;
         self.selected_session = Some(session);
         self.cancel_titles(false)?;
         self.run_cursor = 0;

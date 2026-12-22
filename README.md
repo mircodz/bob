@@ -48,6 +48,59 @@ bob config
 bob update
 ```
 
+## Custom agents, skills and prompts
+
+Use either `.github/` or `.bob/` in a project. You don't need to copy the same file into both. For personal definitions, use `~/.bob/` (or `BOB_HOME`). Project definitions override personal ones; Bob searches from the Git worktree root to the working directory. The nearest definition wins, with `.bob/` winning over `.github/` at the same level. Outside Git only the working directory is searched. Built-in names are reserved.
+
+### Delegate to a custom agent
+
+Save `.github/agents/architect.agent.md`:
+
+```markdown
+---
+name: Project architect
+description: Break a feature into independently testable changes.
+tools: [read, search]
+---
+Inspect the existing interfaces. Identify dependencies and propose a small first change.
+```
+
+Ask Bob to “delegate the settings redesign to architect.” `task` and `spawn_agent` select `architect` by filename, not display name. Both `.agent.md` and `.md` work. New agents use the target worktree's definitions; resumed agents retain their selected instructions and tool limits.
+
+### Teach Bob a skill
+
+Save `.bob/skills/test-plan/SKILL.md`:
+
+```markdown
+---
+name: test-plan
+description: Plan regression tests before changing existing behavior.
+---
+Identify one failing example, one unaffected case and the smallest test covering each.
+```
+
+The name must match the directory. Bob sees the name and description first and calls `load_skill` for the instructions when relevant. Put additional material under `references/`, `scripts/` or `assets/`. Resources are not injected, and scripts are never run automatically.
+
+### Run a reusable prompt
+
+Save `.github/prompts/explain-code.prompt.md`:
+
+```markdown
+---
+description: Explain a module's public interface
+---
+Explain ${input:module:Module to inspect} using one example from the codebase.
+```
+
+Type `/explain-code src/kernel` in a local terminal or Desktop session. Supply named inputs in order of first appearance, quoting multi-word values. Repeated names reuse their value. Existing `.bob/commands/*.md` files keep `$ARGUMENTS` and `$1`, `$2`, … syntax and win over same-scope `.bob/prompts/` files. Start a fresh session after adding definitions to refresh discovery.
+
+### Compatibility
+
+- [GitHub agent profiles](https://docs.github.com/en/copilot/reference/custom-agents-configuration): `description` is required. `model` must resolve to an available model; explicit delegation choices take precedence. `tools` accepts a YAML list or comma-separated names. Omitted or `['*']` inherits available tools, `[]` permits none. Bob maps common Copilot tool groups and recognizes native tool IDs. A profile cannot grant permissions or extend a parent's tool list. `disable-model-invocation: true` (or legacy `infer: false`) prevents delegation. There is no manual agent picker. Agent-defined MCP servers, editor handoffs and hooks are not activated.
+- [Agent Skills](https://agentskills.io/specification): use a lowercase, hyphen-separated name (up to 64 characters) and a description (up to 1,024 characters). `allowed-tools` never grants permissions.
+- [VS Code prompt files](https://code.visualstudio.com/docs/agent-customization/prompt-files): optional `name`, `description`, `argument-hint` and input placeholders. Prompts use the current session model. Bob refuses unsupported per-prompt tool restrictions or agent switches rather than running without those constraints. Editor variables and file links are not automatically resolved.
+- Definitions are bounded to 64 KiB per file, 16 KiB of frontmatter, 512 directory entries and 2 MiB of catalog input. Expanded commands are limited to 64 KiB.
+
 ## MCP
 
 ```sh

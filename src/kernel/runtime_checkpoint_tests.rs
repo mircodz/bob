@@ -514,6 +514,69 @@ async fn preparation_receives_actual_worker_cancel_signal() {
     assert_eq!(executor.executed.load(Ordering::SeqCst), 0);
 }
 
+#[tokio::test]
+async fn retired_model_can_be_replaced_after_reopening_the_same_session() {
+    let (dir, store, root, models) = fixture();
+    drop(store);
+    let replacement = ModelInfo {
+        id: "replacement".into(),
+        context_window: 64_000,
+    };
+    let executor = Arc::new(CheckpointExecutor::new(vec![replacement.clone()]));
+    let handle = Runtime::open_paused(&dir.0.join("lab.db"), executor.clone())
+        .await
+        .unwrap();
+    let saved = handle.session(root.session.clone()).await.unwrap();
+    let mut profile = saved.profile;
+    profile.instructions = "refreshed instructions".into();
+    let update = |profile, expected_revision| Command::UpdateProfile {
+        id: CommandId::new(),
+        thread: root.thread.clone(),
+        profile,
+        expected_revision,
+    };
+    handle
+        .activate_session(
+            root.session.clone(),
+            vec![update(profile, saved.profile_revision)],
+        )
+        .await
+        .unwrap();
+    let mut context = handle.context(root.thread.clone()).await.unwrap();
+    assert_eq!(context.profile.model, models[0].id);
+    assert_eq!(context.budget.context_window, 0);
+    assert_eq!(context.profile.instructions, "refreshed instructions");
+    context.profile.model = "unlisted".into();
+    assert!(handle
+        .command(update(context.profile.clone(), context.profile_revision))
+        .await
+        .is_err());
+    context.profile.model.clone_from(&replacement.id);
+    handle
+        .command(update(context.profile, context.profile_revision))
+        .await
+        .unwrap();
+    let switched = handle.context(root.thread.clone()).await.unwrap();
+    assert_eq!(switched.profile.model, replacement.id);
+    assert_eq!(switched.budget.context_window, replacement.context_window);
+    assert_eq!(switched.epoch, context.epoch);
+    assert_eq!(switched.message_count, context.message_count);
+    *executor.models.lock().unwrap() = models;
+    handle.refresh_models().await.unwrap();
+    let mut missing = handle.context(root.thread.clone()).await.unwrap();
+    assert_eq!(missing.budget.context_window, 0);
+    missing.profile.model = "test".into();
+    handle
+        .command(update(missing.profile, missing.profile_revision))
+        .await
+        .unwrap();
+    assert_eq!(
+        handle.session(root.session).await.unwrap().profile.model,
+        "test"
+    );
+    handle.shutdown().await.unwrap();
+}
+
 #[test]
 fn invalid_model_refresh_retains_entire_validated_catalog() {
     let (_dir, store, _root, models) = fixture();

@@ -1,4 +1,5 @@
-import { useCallback, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { api } from "../api/tauri";
 import type { PaletteAction } from "../components/CommandPalette";
 import type { SlashArgOption, SlashSuggestion } from "../components/ComposerPopover";
 import type { WorkbenchKind } from "../components/RightWorkbench";
@@ -20,6 +21,12 @@ import {
   modelProvider,
   shortModelName,
 } from "../utils/format";
+import {
+  promptActions,
+  promptExpansion,
+  type ExecuteSlashCommand,
+  type PromptCatalog,
+} from "../utils/promptCommands";
 import type { ThemeMode } from "../utils/storage";
 import type { ComposerState } from "./useComposerState";
 
@@ -47,6 +54,7 @@ const ARG_COMMANDS = new Set([
 ]);
 
 interface UseCommandRegistryParams {
+  paletteOpen: boolean;
   composer: Pick<
     ComposerState,
     "draft" | "tabCycle" | "replaceDraftAndFocus" | "clearDraft"
@@ -54,6 +62,7 @@ interface UseCommandRegistryParams {
   sessionTabs: {
     opened: OpenedSessionDto | null;
     activeTabId: string | null;
+    activeSessionHostId: string;
     isLive: boolean;
     isRootThread: boolean;
     currentProfile: Profile | null;
@@ -98,6 +107,7 @@ interface UseCommandRegistryParams {
 }
 
 export function useCommandRegistry({
+  paletteOpen,
   composer,
   sessionTabs,
   workbench,
@@ -154,13 +164,7 @@ export function useCommandRegistry({
     toggleTheme: onToggleTheme,
     toggleSidebar: onToggleSidebar,
   } = layout;
-  const modelOptions = useMemo(() => {
-    const list = models.map((m) => m.id);
-    if (currentProfile?.model && !list.includes(currentProfile.model)) {
-      list.unshift(currentProfile.model);
-    }
-    return list;
-  }, [currentProfile?.model, models]);
+  const modelOptions = useMemo(() => models.map((m) => m.id), [models]);
 
   const hasMultipleModelProviders = useMemo(() => {
     const providers = new Set<string>();
@@ -170,6 +174,31 @@ export function useCommandRegistry({
     }
     return false;
   }, [modelOptions]);
+
+  const localSessionId =
+    isLive && sessionTabs.activeSessionHostId === "local" ? opened?.session.id : undefined;
+  const [catalog, setCatalog] = useState<PromptCatalog & { sessionId: string }>();
+  const showPrompts = paletteOpen || draft.startsWith("/");
+  useEffect(() => {
+    if (!showPrompts || !localSessionId) return;
+    let disposed = false;
+    api.listPromptCommands(localSessionId).then(
+      (result) => {
+        if (disposed) return;
+        setCatalog({ sessionId: localSessionId, ...result });
+        if (result.diagnostics.length) onError(result.diagnostics.join("\n"));
+      },
+      (error) => {
+        if (!disposed) {
+          setCatalog(undefined);
+          onError(String(error));
+        }
+      }
+    );
+    return () => {
+      disposed = true;
+    };
+  }, [localSessionId, showPrompts, onError]);
 
   // Unified action registry backing both Cmd/Ctrl+K palette and inline / slash commands.
   const paletteActions = useMemo<PaletteAction[]>(() => {
@@ -662,9 +691,14 @@ export function useCommandRegistry({
       }
     }
 
+    if (catalog && catalog.sessionId === localSessionId) {
+      items.push(...promptActions(items, catalog.prompts, onReplaceDraftAndFocus));
+    }
     return items;
   }, [
     activeTabId,
+    catalog,
+    localSessionId,
     agentsOpen,
     currentMode,
     currentProfile,
@@ -775,23 +809,31 @@ export function useCommandRegistry({
         label: a.label,
         description: a.description,
         preview: previewFor(a.id),
-        hasArgs: ARG_COMMANDS.has(a.slash!.toLowerCase()),
+        prompt: a.category === "Prompt",
+        hasArgs: a.category === "Prompt" || ARG_COMMANDS.has(a.slash!.toLowerCase()),
         disabled: a.disabled,
-        needsArg: a.id === "model" || a.id === "reasoning",
+        needsArg: a.category === "Prompt" || a.id === "model" || a.id === "reasoning",
       }));
 
     if (!slashInput.query) return base;
-    return base.filter(
+    const matches = base.filter(
       (s) =>
         s.slash.slice(1).toLowerCase().includes(slashInput.query) ||
         s.label.toLowerCase().includes(slashInput.query)
     );
+    // Don't run a partial match (including a built-in) ahead of a typed command.
+    const exact = matches.findIndex((s) =>
+      s.prompt ? s.slash === draft : s.slash.toLowerCase() === `/${slashInput.query}`
+    );
+    if (exact > 0) matches.unshift(...matches.splice(exact, 1));
+    return matches;
   }, [
     currentMode,
     currentProfile,
     currentYolo,
     gitStatus,
     jobs,
+    draft,
     modelOptions.length,
     paletteActions,
     slashInput,
@@ -1225,28 +1267,29 @@ export function useCommandRegistry({
     theme,
   ]);
 
-  const executeSlashCommand = useCallback(
-    async (raw: string): Promise<boolean> => {
+  const executeSlashCommand = useCallback<ExecuteSlashCommand>(
+    async (raw, hasAttachments = false) => {
       const trimmed = raw.trim();
       if (!trimmed.startsWith("/")) return false;
-      const spaceIdx = trimmed.indexOf(" ");
-      const cmdToken = (
-        spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx)
-      ).toLowerCase();
+      const spaceIdx = trimmed.search(/\s/);
+      const cmdToken = spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx);
       const arg = spaceIdx === -1 ? "" : trimmed.slice(spaceIdx + 1).trim();
       // Do not hijack filesystem paths like /Users/foo/bar
       if (cmdToken.slice(1).includes("/")) return false;
-      const action = paletteActions.find((a) => a.slash?.toLowerCase() === cmdToken);
-      if (!action) {
-        // Intercept simple single-word /unknown commands cleanly with a helpful hint.
-        if (/^\/[a-z][a-z0-9_-]*$/.test(cmdToken)) {
-          onError(
-            `Unknown command ${cmdToken}. Press Cmd/Ctrl+K or type / to see available commands.`
-          );
-          return true;
-        }
-        return false;
+      const action = paletteActions.find((a) =>
+        a.category === "Prompt" ? a.slash === cmdToken : a.slash === cmdToken.toLowerCase()
+      );
+      if (!action || action.category === "Prompt") {
+        // Recheck on submit, even if discovery is still pending or files have changed.
+        const required = !!action || (!hasAttachments && /^\/[a-z][a-z0-9_-]*$/i.test(cmdToken));
+        if (!required && !/^\/[\p{L}\p{N}_.-]+$/u.test(cmdToken)) return false;
+        return promptExpansion(cmdToken, required, (name, args) =>
+          localSessionId
+            ? api.expandPromptCommand(localSessionId, name, args)
+            : Promise.resolve(null)
+        );
       }
+      if (hasAttachments || (spaceIdx !== -1 && trimmed[spaceIdx] !== " ")) return false;
       if (action.disabled) {
         onError(`${action.slash} is unavailable in the current session state.`);
         return true;
@@ -1255,7 +1298,7 @@ export function useCommandRegistry({
       await action.run(arg || undefined);
       return true;
     },
-    [onClearDraft, onError, paletteActions]
+    [localSessionId, onClearDraft, onError, paletteActions]
   );
 
   return {

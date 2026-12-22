@@ -9,6 +9,7 @@ mod message_queue_reply_tests;
 #[path = "title_tests.rs"]
 mod title_tests;
 
+use bob::core::commands::{command_catalog, CommandCatalog};
 use bob::kernel::{Decision, TextPage};
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
@@ -1439,7 +1440,7 @@ impl App {
                 Reply::Workspace {
                     epoch,
                     files: Vec::new(),
-                    commands: Vec::new(),
+                    catalog: CommandCatalog::default(),
                     branch,
                 }
             });
@@ -1447,21 +1448,32 @@ impl App {
         }
         jobs.spawn(async move {
             let branch = completion::branch(&workspace).await;
-            let commands = tokio::task::spawn_blocking(move || {
-                bob::core::commands::load_custom_commands(&workspace)
-            })
-            .await
-            .unwrap_or_default();
+            let catalog = tokio::task::spawn_blocking(move || command_catalog(&workspace))
+                .await
+                .unwrap_or_else(|error| CommandCatalog {
+                    commands: Vec::new(),
+                    diagnostics: vec![format!("Could not load commands: {error}")],
+                });
             Reply::Workspace {
                 epoch,
                 files: Vec::new(),
-                commands,
+                catalog,
                 branch,
             }
         });
     }
     pub fn pane(&self) -> Option<&Pane> {
         self.selected.as_ref().and_then(|id| self.panes.get(id))
+    }
+    pub fn model_unavailable(&self) -> bool {
+        self.pane()
+            .and_then(|pane| pane.context.as_ref())
+            .is_some_and(|context| {
+                self.provider.as_ref().map_or_else(
+                    || context.budget.context_window == 0,
+                    |provider| provider.resolved_model_id(&context.profile.model).is_err(),
+                )
+            })
     }
     pub fn pane_mut(&mut self) -> Option<&mut Pane> {
         self.selected.as_ref().and_then(|id| self.panes.get_mut(id))
@@ -2004,6 +2016,7 @@ impl App {
         };
         let handle = handle.clone();
         let thread = thread.clone();
+        let model_unavailable = self.model_unavailable();
         let pane = self.panes.get_mut(&thread).unwrap();
         if pane.pending.is_some() || (text.trim().is_empty() && attachments.is_empty()) {
             return false;
@@ -2026,6 +2039,12 @@ impl App {
                 return false;
             }
         };
+        if model_unavailable && matches!(action, Action::Command(Command::Submit { .. })) {
+            pane.notify_current(
+                "Model unavailable. Use /model to choose another model. Draft preserved.",
+            );
+            return false;
+        }
         let action = if !attachments.is_empty() && !text.trim_start().starts_with('/') {
             match action {
                 Action::Command(Command::Submit { id, thread, text }) => {
@@ -3902,14 +3921,23 @@ impl App {
             Reply::Workspace {
                 epoch,
                 files,
-                commands,
+                catalog,
                 branch,
             } => {
                 if epoch != self.workspace_epoch {
                     return;
                 }
                 self.files = files;
-                self.custom_commands = commands;
+                self.custom_commands = catalog.commands;
+                if !catalog.diagnostics.is_empty() {
+                    let diagnostics =
+                        format!("Customizations:\n{}", catalog.diagnostics.join("\n"));
+                    if let Some(pane) = self.pane_mut() {
+                        pane.notify_current(diagnostics);
+                    } else {
+                        self.status = diagnostics;
+                    }
+                }
                 self.branch = branch;
                 self.workspace_loading = false;
                 self.workspace_loaded = true;
@@ -4597,7 +4625,7 @@ pub(super) enum Reply {
     Workspace {
         epoch: u64,
         files: Vec<String>,
-        commands: Vec<bob::core::commands::CustomCommand>,
+        catalog: CommandCatalog,
         branch: Option<String>,
     },
     Runtime {
@@ -5085,11 +5113,15 @@ mod input_control_tests {
         app.reply(Reply::Workspace {
             epoch: old,
             files: vec!["old.rs".into()],
-            commands: vec![],
+            catalog: CommandCatalog {
+                diagnostics: vec!["stale diagnostic".into()],
+                ..Default::default()
+            },
             branch: Some("old".into()),
         });
         assert!(app.files.is_empty());
         assert!(app.branch.is_none());
+        assert!(!app.status.contains("stale diagnostic"));
         assert_eq!(app.model.as_deref(), Some("second-model"));
     }
 

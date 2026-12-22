@@ -526,11 +526,21 @@ mod tests {
 
     #[test]
     fn custom_command_menu_contains_description_and_clamps_selection() {
-        let custom = [CustomCommand {
-            name: "review".into(),
-            description: "Review staged changes".into(),
-            template: "$ARGUMENTS".into(),
-        }];
+        use bob::core::customizations::{Catalog, Prompt};
+        let mut catalog = Catalog::default();
+        catalog.prompts.insert(
+            "review".into(),
+            Prompt {
+                description: "Review staged changes".into(),
+                source: "review.prompt.md".into(),
+                body: "$ARGUMENTS".into(),
+                legacy: false,
+                agent: None,
+                tools: None,
+                model: None,
+            },
+        );
+        let custom = bob::core::commands::CommandCatalog::from(catalog).commands;
         let mut completion = Completion::default();
         let mut draft = Draft::default();
         draft.insert("/");

@@ -2378,7 +2378,7 @@ fn fork_session_in_store(store: &mut Store, source: &SessionId) -> anyhow::Resul
     // with its role, outcome, and terminal state intact (never re-triggering active runs).
     {
         let mut stmt = tx.prepare(
-            "SELECT a.thread,a.role,a.blocking,a.operation,a.outcome,a.state,a.output_schema,a.subagent_type
+            "SELECT a.thread,a.role,a.blocking,a.operation,a.outcome,a.state,a.output_schema,a.subagent_type,a.custom_agent,a.allowed_tools
              FROM agents a JOIN threads t ON t.id=a.thread
              WHERE t.session=?1",
         )?;
@@ -2393,11 +2393,23 @@ fn fork_session_in_store(store: &mut Store, source: &SessionId) -> anyhow::Resul
                     r.get::<_, String>(5)?,
                     r.get::<_, Option<String>>(6)?,
                     r.get::<_, Option<String>>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                    r.get::<_, Option<String>>(9)?,
                 ))
             })?
             .collect::<Result<_, _>>()?;
-        for (old_tid, role, blocking, operation, outcome, state, output_schema, subagent_type) in
-            rows
+        for (
+            old_tid,
+            role,
+            blocking,
+            operation,
+            outcome,
+            state,
+            output_schema,
+            subagent_type,
+            custom_agent,
+            allowed_tools,
+        ) in rows
         {
             let Some(new_tid) = thread_map.get(&old_tid) else {
                 continue;
@@ -2408,8 +2420,8 @@ fn fork_session_in_store(store: &mut Store, source: &SessionId) -> anyhow::Resul
                 _ => "cancelled",
             };
             tx.execute(
-                "INSERT INTO agents(thread,role,blocking,operation,outcome,state,output_schema,reported,subagent_type)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,1,?8)",
+                "INSERT INTO agents(thread,role,blocking,operation,outcome,state,output_schema,reported,subagent_type,custom_agent,allowed_tools)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,1,?8,?9,?10)",
                 params![
                     new_tid,
                     role,
@@ -2418,7 +2430,9 @@ fn fork_session_in_store(store: &mut Store, source: &SessionId) -> anyhow::Resul
                     outcome,
                     clean_state,
                     output_schema,
-                    subagent_type
+                    subagent_type,
+                    custom_agent,
+                    allowed_tools
                 ],
             )?;
         }

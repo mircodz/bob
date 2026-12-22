@@ -1,11 +1,11 @@
 use crate::kernel::contracts::*;
 use crate::kernel::model::*;
 use crate::kernel::store::*;
-use crate::types::{ContentBlock, Message, ToolSpec};
+use crate::types::{ContentBlock, Message, Role, ToolSpec};
 use anyhow::ensure;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 struct ByteCounter(usize);
 
@@ -119,13 +119,20 @@ pub(crate) fn snapshot(
     model: &ModelInfo,
     caps: &ModelCapabilities,
 ) -> anyhow::Result<ContextSnapshot> {
+    snapshot_with_budget(db, thread, request_budget(model, caps))
+}
+
+pub(crate) fn snapshot_with_budget(
+    db: &Connection,
+    thread: &ThreadId,
+    mut budget: ContextBudget,
+) -> anyhow::Result<ContextSnapshot> {
     let (epoch,revision,profile_revision,checkpoint,pending):(i64,i64,i64,Option<String>,bool)=db.query_row("SELECT c.epoch,c.revision,t.profile_revision,c.checkpoint,c.compact_pending FROM contexts c JOIN threads t ON t.id=c.thread WHERE c.thread=?1",[thread],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
     let (message_count, estimated): (usize, usize) = db.query_row(
         "SELECT COUNT(*),COALESCE(SUM(tokens),0) FROM working WHERE thread=?1",
         [thread],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let mut budget = request_budget(model, caps);
     budget.estimated_input_tokens = estimated;
     budget.measured_input_tokens = last_measurement(db, thread)?.map(|(measured, _)| measured);
     let profile: Profile = decode(db.query_row(
@@ -145,6 +152,80 @@ pub(crate) fn snapshot(
         budget,
     })
 }
+
+/// Only an uninterrupted suffix from this model can replay signed reasoning.
+/// Checkpoint copies have no matching operation result: their prefix changed.
+#[derive(Default)]
+pub(crate) struct HistoryProjection {
+    compatible: HashSet<String>,
+    call_aliases: HashMap<String, String>,
+}
+
+impl HistoryProjection {
+    pub(crate) fn new(db: &Connection, thread: &ThreadId, model: &str) -> anyhow::Result<Self> {
+        let mut stmt = db.prepare(
+            "SELECT result,json_extract(input,'$.model') IS ?2 FROM operations
+             WHERE thread=?1 AND name='model' AND kind='model'
+             AND result IN (SELECT model FROM working WHERE thread=?1)
+             ORDER BY rowid DESC",
+        )?;
+        let mut rows = stmt.query(params![thread, model])?;
+        let mut history = Self::default();
+        while let Some(row) = rows.next()? {
+            if !row.get::<_, bool>(1)? {
+                break;
+            }
+            history.compatible.insert(row.get(0)?);
+        }
+        Ok(history)
+    }
+
+    /// Returns whether the original artifact still exactly represents the request message.
+    pub(crate) fn project(&mut self, source: &ArtifactId, message: &mut Message) -> bool {
+        let compatible = self.compatible.contains(&source.0);
+        let before = message.content.len();
+        if message.role == Role::Assistant && !compatible {
+            message.content.retain(|block| match block {
+                ContentBlock::Thinking { .. }
+                | ContentBlock::RedactedThinking { .. }
+                | ContentBlock::ReasoningItem { .. } => false,
+                ContentBlock::Text { text } => !text.trim().is_empty(),
+                _ => true,
+            });
+        }
+        let mut unchanged = before == message.content.len();
+        for block in &mut message.content {
+            match block {
+                // Only replace foreign IDs outside the portable wire format. Bind the
+                // result to the same alias without changing the persisted exchange.
+                ContentBlock::ToolUse { id, .. }
+                    if !compatible
+                        && (id.is_empty()
+                            || id.len() > 64
+                            || !id
+                                .bytes()
+                                .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))) =>
+                {
+                    use sha2::{Digest, Sha256};
+                    let hash = format!("{:x}", Sha256::digest(id.as_bytes()));
+                    let alias = format!("call_{}", &hash[..32]);
+                    self.call_aliases.insert(id.clone(), alias.clone());
+                    *id = alias;
+                    unchanged = false;
+                }
+                ContentBlock::ToolResult { tool_use_id, .. } => {
+                    if let Some(alias) = self.call_aliases.remove(tool_use_id) {
+                        *tool_use_id = alias;
+                        unchanged = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        unchanged
+    }
+}
+
 pub(crate) fn safe_boundaries(messages: &[Message]) -> anyhow::Result<Vec<bool>> {
     let mut open = HashSet::new();
     let mut boundaries = vec![true];

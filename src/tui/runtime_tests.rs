@@ -225,6 +225,53 @@ async fn collect(app: &mut App, jobs: &mut JoinSet<Reply>) {
     app.reply(reply);
 }
 
+#[tokio::test]
+async fn prompt_errors_preserve_drafts_and_expansions_never_run_as_commands() {
+    let workspace = Workspace::new();
+    let prompts = workspace.0.join(".github/prompts");
+    std::fs::create_dir_all(&prompts).unwrap();
+    std::fs::write(
+        prompts.join("review.prompt.md"),
+        "/yolo ${input:path:file name}",
+    )
+    .unwrap();
+    std::fs::write(
+        prompts.join("limited.prompt.md"),
+        "---\ntools: []\n---\nReview",
+    )
+    .unwrap();
+    let catalog = bob::core::customizations::Catalog::discover_from(&workspace.0, None);
+    let (handle, thread, _) = start(&workspace, false, true).await;
+    let view = handle
+        .transcript(Some(thread.clone()), None, 80)
+        .await
+        .unwrap();
+    let mut app = App::new(80);
+    app.reply(Reply::Ready(Ok((handle.clone(), view, thread.clone()))));
+    app.reply(Reply::Workspace {
+        epoch: 0,
+        files: Vec::new(),
+        catalog: catalog.into(),
+        branch: None,
+    });
+    assert!(app.pane().unwrap().notice.contains("/limited"));
+    let mut jobs = JoinSet::new();
+    for (draft, expected) in [("/review", "file name"), ("/limited", "tools")] {
+        app.draft_mut().clear();
+        app.draft_mut().insert(draft);
+        assert!(!app.submit(&mut jobs));
+        assert_eq!(app.draft_mut().text, draft);
+        assert!(app.pane().unwrap().notice.contains(expected));
+        assert!(jobs.is_empty());
+    }
+    let summary = app.threads.iter().find(|s| s.id == thread).unwrap();
+    let action = commands::route("/review 'my file'", summary, None, &app.custom_commands).unwrap();
+    assert!(
+        matches!(action, Action::Command(Command::Submit { text, .. }) if text == "/yolo my file")
+    );
+    handle.shutdown().await.unwrap();
+}
+
 #[path = "foreground_handoff_tests.rs"]
 mod foreground_handoff_tests;
 #[path = "message_queue_runtime_tests.rs"]

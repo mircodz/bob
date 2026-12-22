@@ -36,15 +36,28 @@ export function combineTranscriptEntries(
 ): Entry[] {
   if (!view) return [];
   if (olderEntries.length === 0 && newerEntries.length === 0) return view.entries;
-  const seen = new Set<number>();
-  const merged: Entry[] = [];
-  for (const e of [...olderEntries, ...view.entries, ...newerEntries]) {
-    if (!seen.has(e.sequence)) {
-      seen.add(e.sequence);
-      merged.push(e);
-    }
+  // A tail refresh may overlap both paging buffers. Prefer fresh tool states.
+  const bySequence = new Map<number, Entry>();
+  for (const page of [olderEntries, newerEntries, view.entries]) {
+    for (const entry of page) bySequence.set(entry.sequence, entry);
   }
-  return merged;
+  return [...bySequence.values()].sort((a, b) => a.sequence - b.sequence);
+}
+
+export function acceptsRefresh(
+  generation: number,
+  currentGeneration: number,
+  sequence: number,
+  lastSequence: number
+): boolean {
+  return generation === currentGeneration && sequence >= lastSequence;
+}
+
+export function acceptsSnapshot(previous: LiveSnapshotDto | null, next: LiveSnapshotDto): boolean {
+  return !previous || previous.session_id !== next.session_id ||
+    (previous.instance === next.instance
+      ? next.revision > previous.revision
+      : next.sequence >= previous.sequence);
 }
 
 export function collectCommittedOperations(combinedEntries: Entry[]): Set<string> {
@@ -62,13 +75,17 @@ export function selectLiveAttempt(
   openedSessionId: string | null,
   selectedThreadId: string,
   viewSequence: number,
-  committedOperations: Set<string>
+  committedOperations: Set<string>,
+  threadState?: string
 ): LiveAttemptDto | null {
   if (!live || !selectedThreadId) return null;
   if (openedSessionId !== null && live.session_id !== openedSessionId) return null;
+  const stale = viewSequence > live.sequence && threadState !== undefined &&
+    threadState !== "active" && threadState !== "stopping";
   for (let i = live.attempts.length - 1; i >= 0; i--) {
     const a = live.attempts[i];
     if (
+      !stale &&
       a.thread === selectedThreadId &&
       a.settled_sequence === null &&
       !committedOperations.has(a.operation)

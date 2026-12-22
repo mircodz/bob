@@ -31,11 +31,14 @@ import type {
   PendingTerminal,
 } from "../utils/composer";
 import { extractTodosFromEntries } from "../utils/format";
+import { createModelReader, modelUnavailable } from "../utils/modelCatalog";
 import {
   groupSessionsByWorkspace,
   readNotificationPreferences,
 } from "../utils/storage";
 import {
+  acceptsRefresh,
+  acceptsSnapshot,
   collectCommittedOperations,
   combineTranscriptEntries,
   deriveQueuedMessages,
@@ -121,6 +124,8 @@ export function useSessionTabs({
   const turnsCacheRef = useRef<Map<string, ThreadTurn[]>>(new Map());
   const [metadata, setMetadata] = useState<MetadataSnapshot | null>(null);
   const [models, setModels] = useState<ModelInfo[]>([]);
+  const [refreshingModels, setRefreshingModels] = useState(false);
+  const modelReader = useRef<ReturnType<typeof createModelReader> | null>(null);
   const [live, setLive] = useState<LiveSnapshotDto | null>(null);
   const [lspBySession, setLspBySession] = useState<
     Record<string, LspServerHealthDto[]>
@@ -130,7 +135,7 @@ export function useSessionTabs({
   const initialSearchSyncedRef = useRef(false);
   const loadingNewerRef = useRef(false);
   const loadingMoreRef = useRef(false);
-  const loadMoreCooldownUntilRef = useRef(0);
+  const windowGeneration = useRef(0);
 
   const callbacksRef = useRef({
     draftAdapter,
@@ -267,6 +272,7 @@ export function useSessionTabs({
   );
 
   const restoreTabState = useCallback((state: TabState) => {
+    windowGeneration.current++;
     registerSessionHost(state.opened.session.id, state.hostId);
     setActiveSessionHost(state.hostId);
     setActiveTabId(state.opened.session.id);
@@ -279,7 +285,7 @@ export function useSessionTabs({
     setHasMoreAfter(state.hasMoreAfter);
     setHighlightSequence(null);
     setMetadata(state.metadata);
-    if (state.models.length > 0) setModels(state.models);
+    setModels(state.models);
     setLive(state.live);
     callbacksRef.current.draftAdapter.restoreDraftSnapshot(
       {
@@ -333,10 +339,11 @@ export function useSessionTabs({
         ? hasMoreBeforeRef.current
         : (existing?.hasMoreBefore ?? false);
       const keepHistoricalWindow = Boolean(curHasMoreAfter);
+      const staleOpen = curView && curView.sequence > res.view.sequence;
       const keepExistingThreadEntries =
         curSelectedThread !== res.session.thread && Boolean(curView);
       const nextView =
-        (keepHistoricalWindow || keepExistingThreadEntries) && curView
+        staleOpen ? curView : (keepHistoricalWindow || keepExistingThreadEntries) && curView
           ? { ...res.view, entries: curView.entries }
           : res.view;
       const nextOlder =
@@ -361,10 +368,10 @@ export function useSessionTabs({
         hasMoreBefore: nextHasMoreBefore,
         hasMoreAfter: curHasMoreAfter,
         metadata: res.metadata ?? existing?.metadata ?? null,
-        models:
-          res.models.length > 0
-            ? res.models
-            : (existing?.models ?? modelsRef.current),
+        // A concurrent tab re-attach can carry an older list than a completed refresh.
+        models: existing?.opened.mode === "live" && res.mode === "live"
+          ? existing.models
+          : res.models,
         live: existing?.live ?? null,
         draft: liveDraftSnap ? liveDraftSnap.draft : (existing?.draft ?? ""),
         pendingImages: liveDraftSnap
@@ -378,6 +385,7 @@ export function useSessionTabs({
       upsertTabMeta(res.session, res.mode, isFocused, tabHostId, tabHostName);
 
       if (isFocused) {
+        windowGeneration.current++;
         setActiveSessionHost(tabHostId);
         setActiveTabId(sid);
         setOpened(res);
@@ -389,7 +397,7 @@ export function useSessionTabs({
         setHasMoreAfter(nextState.hasMoreAfter);
         setHighlightSequence(null);
         setMetadata(nextState.metadata);
-        if (nextState.models.length > 0) setModels(nextState.models);
+        setModels(nextState.models);
         setLive(nextState.live);
         callbacksRef.current.draftAdapter.restoreDraftSnapshot(
           {
@@ -572,7 +580,7 @@ export function useSessionTabs({
               session: preview.session,
               view: preview.view,
               metadata: null,
-              models: modelsRef.current,
+              models: [],
               warning: preview.in_use
                 ? "Owned by another bob process (Live Inspect — read-only)"
                 : null,
@@ -588,7 +596,7 @@ export function useSessionTabs({
               hasMoreBefore: hasEarlierHistory(preview.view.entries, PAGE_SIZE),
               hasMoreAfter: false,
               metadata: null,
-              models: modelsRef.current,
+              models: [],
               live: null,
               draft: "",
               pendingImages: [],
@@ -700,12 +708,19 @@ export function useSessionTabs({
     const tid = threadOverride || selectedThreadRef.current;
     if (!cur || !tid) return;
     const sid = cur.session.id;
+    const generation = windowGeneration.current;
+    const current = () => activeTabIdRef.current === sid && selectedThreadRef.current === tid &&
+      generation === windowGeneration.current;
     try {
       const [v, m] = await Promise.all([
         api.getView(tid, null, PAGE_SIZE, sid),
-        cur.mode === "live" ? api.getMetadata(tid, sid) : Promise.resolve(null),
+        cur.mode === "live" ? api.getMetadata(tid, sid).catch((error) => {
+          if (current()) callbacksRef.current.onError(String(error));
+          return null;
+        }) : null,
       ]);
-      if (activeTabIdRef.current !== sid || selectedThreadRef.current !== tid) return;
+      if (activeTabIdRef.current !== sid || selectedThreadRef.current !== tid ||
+          !acceptsRefresh(generation, windowGeneration.current, v.sequence, lastSeqRef.current)) return;
       const prevView = viewRef.current;
       const nextView =
         hasMoreAfterRef.current && prevView
@@ -723,6 +738,8 @@ export function useSessionTabs({
           setOlderEntries(preserved);
         }
       }
+      viewRef.current = nextView;
+      olderEntriesRef.current = nextOlder;
       setView(nextView);
       lastSeqRef.current = v.sequence;
       if (m) {
@@ -747,7 +764,7 @@ export function useSessionTabs({
         });
       }
     } catch (e) {
-      callbacksRef.current.onError(String(e));
+      if (current()) callbacksRef.current.onError(String(e));
     }
   }, []);
 
@@ -954,12 +971,14 @@ export function useSessionTabs({
       .onLiveSnapshot((snap) => {
         if (disposed) return;
         const cached = tabStateRef.current.get(snap.session_id);
+        if (!acceptsSnapshot(cached?.live ?? liveRef.current, snap)) return;
         if (cached) {
           cached.live = snap;
         }
         if (activeTabIdRef.current === snap.session_id) {
+          liveRef.current = snap;
           setLive(snap);
-          if (snap.sequence !== lastSeqRef.current) {
+          if (snap.sequence > lastSeqRef.current) {
             scheduleRefresh();
           }
         }
@@ -990,11 +1009,13 @@ export function useSessionTabs({
         tabWaitingCountRef.current.set(ev.session_id, ev.waiting_count);
 
         const isActiveTab = activeTabIdRef.current === ev.session_id;
+        if (isActiveTab && prevStatus !== ev.status) scheduleRefresh();
         const newlyWaiting =
           ev.status === "waiting" &&
           (prevStatus !== "waiting" || ev.waiting_count > prevWaitingCount);
         const newlyFailed = ev.status === "failed" && prevStatus !== "failed";
         const newlyDone = prevStatus === "working" && ev.status === "idle";
+        if (isActiveTab && (newlyFailed || newlyDone)) void modelReader.current?.read();
         const shouldMarkUnread = !isActiveTab && (newlyWaiting || newlyFailed || newlyDone);
 
         setOpenTabs((prev) =>
@@ -1072,6 +1093,10 @@ export function useSessionTabs({
 
   const handleSelectThread = useCallback(async (threadId: string) => {
     const sid = openedRef.current?.session.id ?? null;
+    const generation = ++windowGeneration.current;
+    if (selectedThreadRef.current !== threadId) {
+      setView((prev) => prev && { ...prev, entries: [] });
+    }
     selectedThreadRef.current = threadId;
     setSelectedThreadId(threadId);
     setOlderEntries([]);
@@ -1083,10 +1108,18 @@ export function useSessionTabs({
       const [v, m] = await Promise.all([
         api.getView(threadId, null, PAGE_SIZE, sid),
         openedRef.current?.mode === "live"
-          ? api.getMetadata(threadId, sid)
-          : Promise.resolve(null),
+          ? api.getMetadata(threadId, sid).catch((error) => {
+              if (generation === windowGeneration.current) callbacksRef.current.onError(String(error));
+              return null;
+            })
+          : null,
       ]);
-      if (activeTabIdRef.current !== sid || selectedThreadRef.current !== threadId) return;
+      if (activeTabIdRef.current !== sid || selectedThreadRef.current !== threadId ||
+          generation !== windowGeneration.current) return;
+      if (v.sequence < lastSeqRef.current && viewRef.current) {
+        setHasMoreBefore(hasEarlierHistory(viewRef.current.entries, PAGE_SIZE));
+        return;
+      }
       const nextHasMoreBefore = hasEarlierHistory(v.entries, PAGE_SIZE);
       setView(v);
       setHasMoreBefore(nextHasMoreBefore);
@@ -1117,7 +1150,7 @@ export function useSessionTabs({
     const curView = viewRef.current;
     const tid = selectedThreadRef.current;
     if (!curView || loadingMoreRef.current || !tid) return;
-    if (performance.now() < loadMoreCooldownUntilRef.current) return;
+    const generation = windowGeneration.current;
     const sid = openedRef.current?.session.id ?? null;
     const curOlder = olderEntriesRef.current;
     const curNewer = newerEntriesRef.current;
@@ -1131,7 +1164,7 @@ export function useSessionTabs({
     setLoadingMore(true);
     try {
       const older = await api.getView(tid, earliest, OLDER_PAGE_SIZE, sid);
-      if (activeTabIdRef.current !== sid || selectedThreadRef.current !== tid) return;
+      if (activeTabIdRef.current !== sid || selectedThreadRef.current !== tid || generation !== windowGeneration.current) return;
       if (older.entries.length === 0) {
         setHasMoreBefore(false);
         if (sid) {
@@ -1156,8 +1189,10 @@ export function useSessionTabs({
         setHasMoreBefore(nextHasMore);
       }
     } catch (e) {
-      loadMoreCooldownUntilRef.current = performance.now() + 2000;
+      if (generation !== windowGeneration.current) return;
       callbacksRef.current.onError(String(e));
+      // Clear loading after the cooldown so the viewport prefetch effect runs again.
+      await new Promise((resolve) => window.setTimeout(resolve, 2000));
     } finally {
       loadingMoreRef.current = false;
       setLoadingMore(false);
@@ -1169,6 +1204,7 @@ export function useSessionTabs({
     const tid = selectedThreadRef.current;
     if (!curView || loadingNewerRef.current || !tid || !hasMoreAfterRef.current) return;
     const sid = openedRef.current?.session.id ?? null;
+    const generation = windowGeneration.current;
     const curNewer = newerEntriesRef.current;
     const curOlder = olderEntriesRef.current;
     const latest =
@@ -1182,7 +1218,7 @@ export function useSessionTabs({
       const newer = await api.getView(tid, null, NEWER_PAGE_SIZE, sid, {
         after: latest,
       });
-      if (activeTabIdRef.current !== sid || selectedThreadRef.current !== tid) return;
+      if (activeTabIdRef.current !== sid || selectedThreadRef.current !== tid || generation !== windowGeneration.current) return;
       if (newer.entries.length === 0) {
         setHasMoreAfter(false);
         if (sid) {
@@ -1206,7 +1242,9 @@ export function useSessionTabs({
         }
       }
     } catch (e) {
+      if (generation !== windowGeneration.current) return;
       callbacksRef.current.onError(String(e));
+      await new Promise((resolve) => window.setTimeout(resolve, 2000));
     } finally {
       loadingNewerRef.current = false;
       setLoadingNewer(false);
@@ -1217,13 +1255,15 @@ export function useSessionTabs({
     const sid = openedRef.current?.session.id ?? null;
     const tid = selectedThreadRef.current;
     if (!sid || !tid) return;
+    const generation = ++windowGeneration.current;
     setOlderEntries([]);
     setNewerEntries([]);
     setHasMoreAfter(false);
     setHighlightSequence(null);
     try {
       const v = await api.getView(tid, null, PAGE_SIZE, sid);
-      if (activeTabIdRef.current !== sid || selectedThreadRef.current !== tid) return;
+      if (activeTabIdRef.current !== sid || selectedThreadRef.current !== tid ||
+          !acceptsRefresh(generation, windowGeneration.current, v.sequence, lastSeqRef.current)) return;
       const nextHasMoreBefore = hasEarlierHistory(v.entries, PAGE_SIZE);
       setView(v);
       setHasMoreBefore(nextHasMoreBefore);
@@ -1281,6 +1321,7 @@ export function useSessionTabs({
         return;
       }
 
+      const generation = ++windowGeneration.current;
       try {
         const [v, m] = await Promise.all([
           api.getView(threadId, null, 80, sessionId, { around: sequence }),
@@ -1291,13 +1332,20 @@ export function useSessionTabs({
         if (activeTabIdRef.current !== sessionId || selectedThreadRef.current !== threadId) {
           return;
         }
+        if (generation !== windowGeneration.current) return;
+        windowGeneration.current++;
+        const latest = viewRef.current;
+        const windowView = latest && latest.sequence > v.sequence
+          ? { ...latest, entries: v.entries }
+          : v;
+        lastSeqRef.current = windowView.sequence;
         const firstSeq = v.entries[0]?.sequence ?? 0;
         const lastSeq = v.entries[v.entries.length - 1]?.sequence ?? 0;
-        setView(v);
+        setView(windowView);
         setOlderEntries([]);
         setNewerEntries([]);
         setHasMoreBefore(firstSeq > 1 && v.entries.length >= 20);
-        setHasMoreAfter(lastSeq < v.entry_sequence);
+        setHasMoreAfter(lastSeq < windowView.entry_sequence);
         if (m) setMetadata(m);
         setHighlightAlign(align);
         setHighlightSequence(sequence);
@@ -1308,11 +1356,11 @@ export function useSessionTabs({
           tabStateRef.current.set(sessionId, {
             ...existing,
             selectedThreadId: threadId,
-            view: v,
+            view: windowView,
             olderEntries: [],
             newerEntries: [],
             hasMoreBefore: firstSeq > 1 && v.entries.length >= 20,
-            hasMoreAfter: lastSeq < v.entry_sequence,
+            hasMoreAfter: lastSeq < windowView.entry_sequence,
             metadata: m ?? existing.metadata,
           });
         }
@@ -1406,15 +1454,36 @@ export function useSessionTabs({
         opened?.session.id ?? null,
         selectedThreadId,
         view?.sequence ?? 0,
-        committedOperations
+        committedOperations,
+        activeThreadSummary?.state
       ),
-    [committedOperations, live, opened, selectedThreadId, view?.sequence]
+    [committedOperations, live, opened, selectedThreadId, view?.sequence, activeThreadSummary?.state]
   );
 
   const isThreadBusy =
     Boolean(liveAttempt && liveAttempt.settled_sequence === null) ||
     activeThreadSummary?.state === "active" ||
     activeThreadSummary?.state === "stopping";
+  // Notifications are lossy. Reconcile a busy or lagging view even if the final
+  // snapshot never arrived. A moving cursor resets the timer during normal work.
+  const behind = live?.session_id === activeTabId && live.sequence > (view?.sequence ?? -1);
+  useEffect(() => {
+    if (opened?.mode !== "live" || !activeTabId || !selectedThreadId) return;
+    const reconcile = () => {
+      if (!document.hidden) scheduleRefresh();
+    };
+    const timer = (isThreadBusy || behind)
+      ? window.setInterval(reconcile, behind ? 1500 : 5000)
+      : undefined;
+    window.addEventListener("focus", reconcile);
+    document.addEventListener("visibilitychange", reconcile);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", reconcile);
+      document.removeEventListener("visibilitychange", reconcile);
+    };
+  }, [activeTabId, selectedThreadId, opened?.mode, isThreadBusy, behind, view?.sequence, scheduleRefresh]);
+
   const isThreadStopping =
     Boolean(liveAttempt?.stopping) || activeThreadSummary?.state === "stopping";
   const isThreadHeldOrInterrupted =
@@ -1470,6 +1539,56 @@ export function useSessionTabs({
       : 0;
   const isRootThread = Boolean(opened && selectedThreadId === opened.session.thread);
   const isLive = opened?.mode === "live";
+  const isModelUnavailable = isLive && modelUnavailable(models, currentProfile?.model);
+  const liveSessionId = isLive && opened.session.id === activeTabId ? activeTabId : null;
+  useEffect(() => {
+    setRefreshingModels(false);
+    if (!liveSessionId) return;
+    const reader = createModelReader(
+      (refresh) => api.listModels(liveSessionId, refresh),
+      (next) => {
+        const tab = tabStateRef.current.get(liveSessionId);
+        if (!tab || tab.opened.mode !== "live" || activeTabIdRef.current !== liveSessionId) return;
+        if (next.length === tab.models.length && next.every((model, i) =>
+          model.id === tab.models[i].id && model.context_window === tab.models[i].context_window
+        )) return;
+        tabStateRef.current.set(liveSessionId, { ...tab, models: next });
+        modelsRef.current = next;
+        setModels(next);
+      },
+      setRefreshingModels
+    );
+    modelReader.current = reader;
+    const check = () => {
+      if (!document.hidden) void reader.read();
+    };
+    check();
+    const timer = window.setInterval(check, 30_000);
+    window.addEventListener("focus", check);
+    document.addEventListener("visibilitychange", check);
+    return () => {
+      reader.dispose();
+      modelReader.current = null;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", check);
+      document.removeEventListener("visibilitychange", check);
+    };
+  }, [liveSessionId]);
+
+  const refreshModels = useCallback(() => {
+    void modelReader.current?.read(true);
+  }, []);
+
+  const canSubmitToModel = useCallback(async () => {
+    if (!liveSessionId || !currentProfile || isModelUnavailable) return false;
+    const reader = modelReader.current;
+    if (!reader) return false;
+    await reader.read();
+    const profile = metadataRef.current?.context.profile ?? openedRef.current?.session.profile;
+    return reader === modelReader.current && activeTabIdRef.current === liveSessionId &&
+      selectedThreadRef.current === selectedThreadId && profile?.model === currentProfile.model &&
+      !modelUnavailable(modelsRef.current, currentProfile.model);
+  }, [currentProfile, isModelUnavailable, liveSessionId, selectedThreadId]);
 
   const handleResumeAllInterrupted = useCallback(async () => {
     if (!opened || opened.mode !== "live") return;
@@ -1521,9 +1640,12 @@ export function useSessionTabs({
           reasoning,
           opened.session.id
         );
-        setOpened((prev) => (prev ? { ...prev, session: updated } : prev));
+        if (activeTabIdRef.current !== opened.session.id) return;
+        setOpened((prev) => (prev?.session.id === updated.id ? { ...prev, session: updated } : prev));
         await refreshActiveThread();
       } catch (e) {
+        if (activeTabIdRef.current !== opened.session.id) return;
+        void modelReader.current?.read();
         callbacksRef.current.onError(String(e));
       }
     },
@@ -1861,6 +1983,10 @@ export function useSessionTabs({
     threadTurns,
     metadata,
     models,
+    refreshingModels,
+    refreshModels,
+    isModelUnavailable,
+    canSubmitToModel,
     live,
     lspBySession,
     combinedEntries,

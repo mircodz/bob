@@ -5,6 +5,7 @@ pub mod auth;
 pub mod bash_parse;
 pub mod commands;
 pub mod config;
+pub mod customizations;
 pub(crate) mod file_update;
 pub mod lsp;
 pub mod mcp;

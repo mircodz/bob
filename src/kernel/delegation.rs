@@ -1,8 +1,10 @@
+use crate::core::customizations::{Agent, Catalog};
 use crate::kernel::model::*;
 use crate::kernel::store::*;
 use anyhow::{ensure, Context};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 
 pub(crate) const SCHEMA:&str="
 CREATE TABLE agents(thread TEXT PRIMARY KEY REFERENCES threads(id), role TEXT NOT NULL, blocking INTEGER NOT NULL, operation TEXT REFERENCES operations(id), outcome TEXT REFERENCES artifacts(id), state TEXT NOT NULL DEFAULT 'queued', output_schema TEXT, reported INTEGER NOT NULL DEFAULT 0, subagent_type TEXT);
@@ -11,14 +13,127 @@ CREATE TABLE task_groups(operation TEXT PRIMARY KEY REFERENCES operations(id), j
 CREATE TABLE coordination(id TEXT PRIMARY KEY, source TEXT NOT NULL REFERENCES threads(id), destination TEXT NOT NULL REFERENCES threads(id), submission TEXT REFERENCES submissions(id), operation TEXT REFERENCES operations(id), kind TEXT NOT NULL, text TEXT NOT NULL);
 ";
 
-pub(crate) fn role(db: &Connection, thread: &ThreadId) -> anyhow::Result<String> {
-    Ok(db
-        .query_row("SELECT role FROM agents WHERE thread=?1", [thread], |r| {
-            r.get(0)
-        })
-        .optional()?
-        .unwrap_or_else(|| "root".into()))
+pub(crate) struct Scope {
+    pub role: String,
+    tools: Option<BTreeSet<String>>,
 }
+
+impl Scope {
+    pub fn load(db: &Connection, thread: &ThreadId) -> anyhow::Result<Self> {
+        let (role, tools): (String, Option<String>) = db
+            .query_row(
+                "SELECT role,allowed_tools FROM agents WHERE thread=?1",
+                [thread],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or_else(|| ("root".into(), None));
+        Ok(Self {
+            role,
+            tools: tools.map(decode).transpose()?,
+        })
+    }
+
+    pub fn allows(&self, name: &str) -> bool {
+        allowed(&self.role, name) && self.tools.as_ref().is_none_or(|tools| tools.contains(name))
+    }
+}
+
+// NULL inherits the parent's ceiling, while [] explicitly disables all tools.
+fn child_tools(
+    parent: Option<BTreeSet<String>>,
+    requested: Option<&[String]>,
+) -> Option<BTreeSet<String>> {
+    let Some(requested) = requested else {
+        return parent;
+    };
+    let mut tools = BTreeSet::new();
+    for tool in requested {
+        let tool = tool.trim();
+        let aliases: &[&str] = match tool.to_ascii_lowercase().as_str() {
+            "*" => return parent,
+            "read" | "notebookread" => &[
+                "read_file",
+                "list_dir",
+                "project_instructions",
+                "load_skill",
+            ],
+            "search" | "grep" | "glob" if tool != "grep" && tool != "glob" => {
+                &["grep", "glob", "lsp"]
+            }
+            "edit" | "multiedit" | "write" | "notebookedit" => &[
+                "create_file",
+                "edit_file",
+                "multi_edit",
+                "write_file",
+                "rename_symbol",
+                "code_action",
+            ],
+            "execute" | "shell" | "bash" | "powershell" => &["bash"],
+            "agent" | "custom-agent" | "task" if tool != "task" => &[
+                "spawn_agent",
+                "task",
+                "explore",
+                "list_agents",
+                "read_agent",
+                "stop_agent",
+                "wait_message",
+                "send_message",
+            ],
+            "web" | "webfetch" | "websearch" => &["web_fetch", "web_search"],
+            "todo" | "todowrite" => &["todo_write"],
+            _ => &[tool],
+        };
+        tools.extend(aliases.iter().map(|id| (*id).to_owned()));
+    }
+    if let Some(parent) = parent {
+        tools.retain(|name| parent.contains(name));
+    }
+    Some(tools)
+}
+
+#[test]
+fn custom_agent_tools_accept_aliases_and_never_expand_the_parent_set() {
+    let tools = |names: &[&str]| {
+        child_tools(
+            None,
+            Some(&names.iter().map(|name| (*name).into()).collect::<Vec<_>>()),
+        )
+    };
+    for (alias, id) in [
+        ("read", "read_file"),
+        ("NotebookRead", "load_skill"),
+        ("Search", "grep"),
+        ("Glob", "lsp"),
+        ("Grep", "glob"),
+        ("NOTEBOOKEDIT", "multi_edit"),
+        ("Write", "create_file"),
+        ("MultiEdit", "edit_file"),
+        ("PowerShell", "bash"),
+        ("custom-agent", "spawn_agent"),
+        ("Task", "explore"),
+        ("WebSearch", "web_search"),
+        ("webfetch", "web_fetch"),
+        ("TodoWrite", "todo_write"),
+    ] {
+        assert!(tools(&[alias]).unwrap().contains(id), "{alias}");
+    }
+    let exact = tools(&["task", "grep", "glob", "edit_file"]);
+    assert_eq!(exact.as_ref().unwrap().len(), 4);
+    assert_eq!(child_tools(exact.clone(), None), exact);
+    assert_eq!(child_tools(exact.clone(), Some(&["*".into()])), exact);
+    assert_eq!(
+        child_tools(exact.clone(), Some(&["Edit".into(), "execute".into()])),
+        tools(&["edit_file"])
+    );
+    assert_eq!(
+        child_tools(exact, Some(&["unknown".into()])),
+        Some(BTreeSet::new())
+    );
+    assert_eq!(tools(&[]), Some(BTreeSet::new()));
+    assert_eq!(tools(&["*"]), None);
+}
+
 pub(crate) fn allowed(role: &str, name: &str) -> bool {
     !(role != "root" && matches!(name, "enter_plan" | "exit_plan")
         || matches!(role, "task" | "explore" | "workflow")
@@ -322,28 +437,7 @@ pub(crate) fn launch(
         !child.name.trim().is_empty() && child.name.chars().count() <= MAX_NAME_CHARS,
         "child name must contain 1..{MAX_NAME_CHARS} characters"
     );
-    ensure!(
-        child
-            .subagent_type
-            .is_none_or(|name| crate::kernel::child_prompts::specialty(name).is_some()),
-        "unknown subagent_type {}",
-        child.subagent_type.unwrap_or_default()
-    );
     let mut profile = base.clone();
-    if let Some(model) = child.model {
-        let resolved = resolve_child_model(model, &base.model, models)?;
-        ensure!(
-            child.role != "explore" || resolved == base.model,
-            "explore must use the parent model"
-        );
-        profile.model = resolved;
-    }
-    if let Some(reasoning) = child.reasoning {
-        profile.reasoning = reasoning;
-    }
-    profile.read_only |=
-        child.read_only || child.role == "explore" || is_read_only_subtype(child.subagent_type);
-    validate_profile(&profile, models)?;
     let encoded_schema = match child.schema {
         Some(schema) => {
             ensure!(
@@ -381,20 +475,65 @@ pub(crate) fn launch(
             Some(root.to_owned())
         }
     };
+    let custom: Option<Agent> = match child.subagent_type {
+        Some(id) if crate::kernel::child_prompts::specialty(id).is_none() => {
+            ensure!(child.role != "explore", "explore cannot select an agent");
+            let root = cwd.as_deref().unwrap_or(&workspace);
+            let agent = Catalog::discover(root.as_ref())
+                .agents
+                .remove(id)
+                .with_context(|| format!("unknown subagent_type {id}"))?;
+            ensure!(
+                !agent.disable_model_invocation,
+                "subagent_type {id} disables model invocation"
+            );
+            Some(agent)
+        }
+        _ => None,
+    };
+    let agent = custom.as_ref();
+    let tools = child_tools(
+        Scope::load(tx, parent)?.tools,
+        agent.and_then(|a| a.tools.as_deref()),
+    );
+    if let Some(model) = child
+        .model
+        .or_else(|| agent.and_then(|a| a.model.as_deref()))
+    {
+        let resolved = resolve_child_model(model, &base.model, models)?;
+        ensure!(
+            child.role != "explore" || resolved == base.model,
+            "explore must use the parent model"
+        );
+        profile.model = resolved;
+    }
+    if let Some(reasoning) = child.reasoning {
+        profile.reasoning = reasoning;
+    } else if let Some(reasoning) = agent.and_then(|a| a.reasoning.as_deref()) {
+        profile.reasoning = crate::types::ReasoningEffort::parse(reasoning)
+            .with_context(|| format!("invalid agent reasoning effort {reasoning}"))?;
+    }
+    profile.read_only |= child.read_only
+        || child.role == "explore"
+        || is_read_only_subtype(child.subagent_type)
+        || agent.is_some_and(|a| a.read_only);
+    validate_profile(&profile, models)?;
     let thread = ThreadId::new();
     tx.execute(
         "INSERT INTO threads(id,session,parent_run,name,profile,cwd) VALUES(?1,?2,?3,?4,?5,?6)",
         params![thread, session, run, child.name, encode(&profile)?, cwd],
     )?;
     tx.execute(
-        "INSERT INTO agents(thread,role,blocking,operation,output_schema,subagent_type) VALUES(?1,?2,?3,?4,?5,?6)",
+        "INSERT INTO agents(thread,role,blocking,operation,output_schema,subagent_type,custom_agent,allowed_tools) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
         params![
             thread,
             child.role,
             child.blocking,
             operation,
             encoded_schema,
-            child.subagent_type
+            child.subagent_type,
+            agent.map(encode).transpose()?,
+            tools.as_ref().map(encode).transpose()?
         ],
     )?;
     submit(
@@ -749,10 +888,6 @@ pub(crate) fn launch_group(
     let batch_reasoning = parse_reasoning(&input["reasoning"])?;
     for task in &tasks {
         let subtype = task["subagent_type"].as_str().unwrap_or("general-purpose");
-        ensure!(
-            crate::kernel::child_prompts::specialty(subtype).is_some(),
-            "unknown subagent_type {subtype}"
-        );
         let raw_description = task["description"]
             .as_str()
             .context("description required")?;
@@ -773,8 +908,7 @@ pub(crate) fn launch_group(
                 subagent_type: Some(subtype),
                 model: task["model"].as_str().or(input["model"].as_str()),
                 reasoning: task_reasoning,
-                read_only: input["read_only"].as_bool().unwrap_or(false)
-                    || is_read_only_subtype(Some(subtype)),
+                read_only: input["read_only"].as_bool().unwrap_or(false),
                 blocking: false,
                 schema: None,
             },
@@ -927,7 +1061,8 @@ pub(crate) fn tools() -> Vec<ToolDescriptor> {
     });
     let subagent_type = json!({
         "type": "string",
-        "enum": crate::kernel::child_prompts::specialty_names()
+        "minLength": 1,
+        "description": format!("Built-in ({}) or a workspace custom agent ID from the target worktree. Omit for general-purpose.", crate::kernel::child_prompts::specialty_names().join(", "))
     });
     let cwd = json!({"type":"string","minLength":1,"description":"Absolute path of an existing Git worktree root in this repository. Omit to inherit the caller's working directory. Does not create or switch worktrees."});
     let task = json!({"type":"object","properties":{"cwd":cwd,"description":title(MAX_DESCRIPTION_CHARS, "The instructions go in prompt."),"prompt":text,"subagent_type":subagent_type,"model":{"type":"string"},"reasoning":reasoning},"required":["description","prompt"],"additionalProperties":false});

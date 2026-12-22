@@ -1,7 +1,9 @@
+mod prompts;
 mod remote;
 mod voice;
 
 pub use bob::host::open_external_url;
+pub use prompts::PromptCatalog;
 
 use crate::dto::{
     ClipboardImageDto, ClipboardReadDto, ImageAttachmentInput, PtySpawnDto, SaveLspServerInput,
@@ -989,6 +991,30 @@ impl DesktopState {
         }
         Ok(serde_json::to_value(
             self.host.set_yolo(session_id, enabled).await?,
+        )?)
+    }
+
+    pub async fn list_models(
+        &self,
+        host_id: Option<String>,
+        session_id: String,
+        refresh: bool,
+    ) -> Result<Value> {
+        let session_id = Some(session_id);
+        if let Some(rid) = remote_host(host_id.as_deref()) {
+            return self
+                .machines
+                .rpc(
+                    rid,
+                    RpcRequest::ListModels {
+                        session_id,
+                        refresh,
+                    },
+                )
+                .await;
+        }
+        Ok(serde_json::to_value(
+            self.host.list_models(session_id, refresh).await?,
         )?)
     }
 

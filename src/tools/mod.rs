@@ -9,6 +9,7 @@ mod read;
 mod repository;
 mod shell;
 mod shell_policy;
+mod skill;
 use crate::core::shell::{ShellKind, ShellSelection};
 #[cfg(test)]
 use crate::kernel::ThreadId;
@@ -64,6 +65,8 @@ fn descriptors() -> Vec<ToolDescriptor> {
             json!({"path":{"type":"string","minLength":1}, "pattern":{"type":"string","minLength":1,"maxLength":4096}, "literal":{"type":"boolean"}, "ignore_case":{"type":"boolean"}, "include_hidden":{"type":"boolean"}, "glob":{"type":"string"}, "max_results":{"type":"integer","minimum":1,"maximum":2000},"offset":{"type":"integer","minimum":1},"context":{"type":"integer","minimum":0,"maximum":2000},"multiline":{"type":"boolean"},"output_mode":{"type":"string","enum":["content","files_with_matches","count"]}}), vec!["pattern"]),
         ("project_instructions", "Read quoted conventions applicable to an existing directory path (use '.' for workspace). Stops at the prepared root. Select the first nonempty AGENTS.md, CLAUDE.md, or .bob/AGENTS.md per directory. Deeper scope overrides ancestors; human requests/permissions always take precedence. Refreshes at each execution, no hidden provider context. Bounds: depth 32, 64 KiB/file, 256 KiB total, 2 seconds; failures/truncation explicit. Grants no edit evidence. Successful read_file also attaches these scoped conventions.", EffectClass::Read,
             json!({"path":{"type":"string","minLength":1}}), vec!["path"]),
+        ("load_skill", "Load the SKILL.md instructions for an available skill by exact name in this agent's workspace. Returns quoted context and a base path for relative references. Grants no edit evidence or permissions; read resources or run scripts separately through normal tools and approvals.", EffectClass::Read,
+            json!({"name":{"type":"string","minLength":1,"maxLength":64}}), vec!["name"]),
         ("bash", "Run an exact non-interactive command using the configured native shell from the workspace root. timeout is an optional positive duration in seconds; when omitted, execution is controlled by cancellation and parent liveness. This is not a filesystem sandbox. Foreground output retains at most 256 KiB per stream. New human input can move a running foreground command into a kernel-owned background job without restarting it or resetting its timeout. Collect the returned job ID with job_output; do not repeat the command. Background scheduling is owned by the kernel, not this execution adapter.", EffectClass::Write,
             json!({"command":{"type":"string", "minLength":1, "maxLength":COMMAND_LIMIT}, "timeout":{"type":"number", "exclusiveMinimum":0}, "run_in_background":{"type":"boolean"}}), vec!["command"]),
     ].into_iter().map(|(name, description, effect, properties, required)| ToolDescriptor {
@@ -147,6 +150,9 @@ enum Action {
         path: PathBuf,
         ancestors: Value,
     },
+    Skill {
+        name: String,
+    },
     Read {
         path: PathBuf,
         snapshot: Snapshot,
@@ -186,7 +192,7 @@ struct Bound {
 }
 
 fn effect_root(invocation: &Invocation, workspace: &Path) -> Result<PathBuf> {
-    if invocation.name == "bash" {
+    if matches!(invocation.name.as_str(), "bash" | "load_skill") {
         return Ok(workspace.to_path_buf());
     }
     let requested = invocation
@@ -298,6 +304,7 @@ fn preview(invocation: &Invocation, bound: &Bound) -> Result<String> {
                 dunce::simplified(path).display()
             )
         }
+        Action::Skill { name } => format!("Load skill {name:?}"),
         Action::Read { path, snapshot } => format!(
             "Read {} ({} bytes, sha256 {})",
             dunce::simplified(path).display(),
@@ -440,7 +447,7 @@ impl ToolService {
             | Action::Instructions { path, .. }
             | Action::Read { path, .. }
             | Action::Edit { path, .. } => path,
-            Action::Shell { .. } => return Ok(None),
+            Action::Shell { .. } | Action::Skill { .. } => return Ok(None),
         };
         let requested = tool
             .invocation
@@ -523,6 +530,7 @@ impl ToolService {
                     &context,
                 )?
             }
+            "load_skill" => skill::prepare(&invocation)?,
             "project_instructions" => {
                 let input: PathInput = serde_json::from_value(invocation.input.clone())?;
                 let directory = workspace_directory(&root, &input.path)?;
@@ -742,6 +750,17 @@ impl ToolService {
                     }
                 }
                 return Ok(outcome);
+            }
+            Action::Skill { name } => {
+                ensure!(
+                    invocation.name == "load_skill" && invocation.input["name"] == *name,
+                    "prepared skill differs from the invocation"
+                );
+                let workspace = bound.workspace_root;
+                let name = name.clone();
+                return tokio::task::spawn_blocking(move || skill::load(&workspace, &name))
+                    .await
+                    .context("skill loader failed")?;
             }
             Action::Instructions { path, ancestors } => {
                 ensure!(

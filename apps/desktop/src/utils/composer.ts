@@ -2,6 +2,7 @@ import type { WorkbenchTab } from "../components/RightWorkbench";
 import type { TerminalSnapshot } from "../components/TerminalPane";
 import type { ClipboardImageDto, ReasoningEffort } from "../types/bob";
 import { formatBytes, modelProvider, shortModelName } from "./format";
+import type { ExpandPrompt } from "./promptCommands";
 
 export const REASONING_LEVELS: ReasoningEffort[] = ["off", "low", "medium", "high", "max"];
 
@@ -131,12 +132,13 @@ export type FormatSubmissionResult =
   | { ok: true; text: string }
   | { ok: false; error: string };
 
-export function formatSubmissionText(opts: {
+export async function formatSubmissionText(opts: {
   rawText: string;
+  expandPrompt?: ExpandPrompt;
   pendingTerminals: PendingTerminal[];
   workbenchTabs: WorkbenchTab[];
   readTerminalSnapshotById: (tabId?: string) => TerminalSnapshot | null;
-}): FormatSubmissionResult {
+}): Promise<FormatSubmissionResult> {
   let text = opts.rawText;
   const terminals = [...opts.pendingTerminals];
 
@@ -180,7 +182,8 @@ export function formatSubmissionText(opts: {
       .trim();
   }
 
-  let finalText = text;
+  // Only the user's own input may request terminal output, never a prompt template.
+  let finalText = opts.expandPrompt ? await opts.expandPrompt(text) : text;
   if (terminals.length > 0) {
     const blocks = terminals.map((t) => {
       const source = t.isSelection ? "selection" : "recent";

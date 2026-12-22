@@ -150,6 +150,7 @@ pub(super) fn display(name: &str, input: &Value) -> (String, String) {
         "write_file" | "create_file" => ("Write", arg(input, "path")),
         "edit_file" | "multi_edit" => ("Edit", arg(input, "path")),
         "project_instructions" => ("Instructions", arg(input, "path")),
+        "load_skill" => ("Load skill", arg(input, "name")),
         "lsp" => {
             let target = match aliased_arg(input, "filePath", "path") {
                 "" => arg(input, "query"),

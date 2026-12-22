@@ -7,7 +7,7 @@ import React, {
   useState,
 } from "react";
 import { createPortal } from "react-dom";
-import { Check, ChevronDown, Search } from "lucide-react";
+import { Check, ChevronDown, RefreshCw, Search } from "lucide-react";
 
 export interface SelectMenuOption<T extends string = string> {
   value: T;
@@ -37,6 +37,8 @@ export interface SelectMenuProps<T extends string = string> {
   maxHeight?: number;
   searchable?: boolean;
   searchPlaceholder?: string;
+  onRefresh?: () => void;
+  refreshing?: boolean;
 }
 
 interface MenuPos {
@@ -64,6 +66,8 @@ export function SelectMenu<T extends string = string>({
   maxHeight = 280,
   searchable = false,
   searchPlaceholder = "Filter…",
+  onRefresh,
+  refreshing,
 }: SelectMenuProps<T>) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -73,6 +77,7 @@ export function SelectMenu<T extends string = string>({
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
+  const refreshRef = useRef<HTMLButtonElement>(null);
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   const selected = useMemo(
@@ -82,12 +87,12 @@ export function SelectMenu<T extends string = string>({
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return options;
+    if (!searchable || !q) return options;
     return options.filter((opt) => {
       const hay = `${opt.label} ${opt.value} ${opt.description ?? ""} ${opt.badge ?? ""} ${opt.keywords ?? ""}`.toLowerCase();
       return hay.includes(q);
     });
-  }, [options, query]);
+  }, [options, query, searchable]);
 
   const computePos = useCallback(() => {
     const el = triggerRef.current;
@@ -231,6 +236,7 @@ export function SelectMenu<T extends string = string>({
           optionRefs.current[last]?.scrollIntoView({ block: "nearest" });
         }
       } else if (e.key === "Enter") {
+        if (e.target === refreshRef.current) return;
         const chosen = filtered[highlighted];
         if (chosen) {
           e.preventDefault();
@@ -238,6 +244,11 @@ export function SelectMenu<T extends string = string>({
           selectOption(chosen);
         }
       } else if (e.key === "Tab") {
+        if (refreshRef.current && !e.shiftKey && e.target !== refreshRef.current) {
+          e.preventDefault();
+          refreshRef.current.focus();
+          return;
+        }
         closeMenu(false);
       }
     };
@@ -312,8 +323,6 @@ export function SelectMenu<T extends string = string>({
         createPortal(
           <div
             ref={menuRef}
-            role="listbox"
-            aria-label={ariaLabel}
             className={`select-menu-popover ${pos.openedUp ? "up" : "down"}`}
             style={{
               left: pos.left,
@@ -342,6 +351,8 @@ export function SelectMenu<T extends string = string>({
             )}
 
             <div
+              role="listbox"
+              aria-label={ariaLabel}
               className="select-menu-list"
               style={{ maxHeight }}
             >
@@ -398,6 +409,20 @@ export function SelectMenu<T extends string = string>({
                 })
               )}
             </div>
+            {onRefresh && (
+              <button
+                ref={refreshRef}
+                type="button"
+                className="select-menu-item"
+                aria-disabled={refreshing}
+                onClick={refreshing ? undefined : onRefresh}
+              >
+                <RefreshCw size={12} className={refreshing ? "spin" : undefined} />
+                <span className="select-menu-label" aria-live="polite">
+                  {refreshing ? "Refreshing models…" : "Refresh models"}
+                </span>
+              </button>
+            )}
           </div>,
           document.body
         )}

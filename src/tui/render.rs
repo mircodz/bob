@@ -2223,7 +2223,11 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
                     ),
                     text().fg(Palette::ACCENT()),
                 ));
-            } else if let Some(context) = app.pane().and_then(|pane| pane.context.as_ref()) {
+            } else if let Some(context) = app
+                .pane()
+                .and_then(|pane| pane.context.as_ref())
+                .filter(|c| c.budget.context_window > 0)
+            {
                 let pct = context.budget.estimated_input_tokens.saturating_mul(100)
                     / context.budget.context_window.max(1);
                 let color = if pct >= 85 {
@@ -2238,7 +2242,14 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
             }
             if let Some((model_label, effort_label)) = status_model_badge(app) {
                 spans.push(separator());
-                spans.push(Span::styled(safe(&model_label), text().fg(Palette::DIM())));
+                if app.model_unavailable() {
+                    spans.push(Span::styled(
+                        format!("{} · /model", safe(&model_label)),
+                        text().fg(Palette::ERROR()),
+                    ));
+                } else {
+                    spans.push(Span::styled(safe(&model_label), text().fg(Palette::DIM())));
+                }
                 if let Some(effort) = effort_label {
                     spans.push(Span::styled(
                         format!(" · {effort}"),

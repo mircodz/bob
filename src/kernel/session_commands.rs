@@ -123,8 +123,29 @@ pub(crate) fn apply(
             expected_revision,
             ..
         } => {
-            validate_profile(profile, models)?;
             let session = thread_session(tx, thread)?;
+            validate_profile_fields(profile)?;
+            if !models.iter().any(|model| model.id == profile.model) {
+                // Resume can refresh instructions while keeping a retired model.
+                let saved: String = tx.query_row(
+                    "SELECT json_extract(profile,'$.model') FROM threads WHERE id=?1",
+                    [thread],
+                    |row| row.get(0),
+                )?;
+                ensure!(
+                    saved == profile.model,
+                    "unsupported model {}; select an advertised model",
+                    profile.model
+                );
+            }
+            if !profile.read_only {
+                let clamped: bool = tx.query_row(
+                    "SELECT parent_run IS NOT NULL AND json_extract(profile,'$.read_only') FROM threads WHERE id=?1",
+                    [thread],
+                    |row| row.get(0),
+                )?;
+                ensure!(!clamped, "child read-only restrictions cannot be removed");
+            }
             ensure!(tx.execute("UPDATE threads SET profile=?1,profile_revision=profile_revision+1 WHERE id=?2 AND profile_revision=?3",params![encode(profile)?,thread,expected_revision])? == 1,"profile changed; refresh before updating it");
             tx.execute(
                 "UPDATE sessions SET revision=revision+1 WHERE id=?1",

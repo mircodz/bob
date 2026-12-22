@@ -46,6 +46,33 @@ fn schema_upgrade_requires_exclusive_compatibility_guard() {
 }
 
 #[test]
+fn v18_preserves_v17_agents_without_custom_settings() {
+    let (dir, store, root, _) = fixture();
+    store
+        .db
+        .execute_batch(
+            "ALTER TABLE agents DROP COLUMN custom_agent;
+        ALTER TABLE agents DROP COLUMN allowed_tools;
+        PRAGMA user_version=17;",
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO agents(thread,role,blocking,subagent_type) VALUES(?1,'task',0,'reviewer')",
+            [&root.thread],
+        )
+        .unwrap();
+    drop(store);
+    let upgraded = Store::open(&dir.0.join("lab.db")).unwrap();
+    let unchanged: bool = upgraded.db.query_row(
+        "SELECT subagent_type='reviewer' AND custom_agent IS NULL AND allowed_tools IS NULL FROM agents WHERE thread=?1",
+        [&root.thread], |r| r.get(0),
+    ).unwrap();
+    assert!(unchanged);
+}
+
+#[test]
 fn v17_adds_nullable_thread_cwd_without_repeating_v16_compaction() {
     for previous in [9, 16] {
         let (dir, store, root, _) = fixture();

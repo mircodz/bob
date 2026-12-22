@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebview, type DragDropEvent } from "@tauri-apps/api/webview";
+import type { PromptCatalog } from "../utils/promptCommands";
 import type {
   ApprovalOptions,
   AttachmentData,
@@ -13,6 +14,7 @@ import type {
   LiveSnapshotDto,
   MemorySnapshotDto,
   MetadataSnapshot,
+  ModelInfo,
   OpenedSessionDto,
   PermissionGrant,
   PermissionMode,
@@ -483,6 +485,20 @@ export const api = {
       revision,
     }),
 
+  listPromptCommands: (sessionId: string) =>
+    invoke<PromptCatalog>("list_prompt_commands", {
+      hostId: resolveHostForSession(sessionId),
+      sessionId,
+    }),
+
+  expandPromptCommand: (sessionId: string, name: string, args: string) =>
+    invoke<string | null>("expand_prompt_command", {
+      hostId: resolveHostForSession(sessionId),
+      sessionId,
+      name,
+      args,
+    }),
+
   submitMessage: (
     threadId: string,
     text: string,
@@ -620,6 +636,13 @@ export const api = {
       hostId: resolveHostForSession(sessionId),
       sessionId: sessionId ?? null,
       enabled,
+    }),
+
+  listModels: (sessionId: string, refresh = false) =>
+    invoke<ModelInfo[]>("list_models", {
+      hostId: resolveHostForSession(sessionId),
+      sessionId,
+      refresh,
     }),
 
   setModel: (

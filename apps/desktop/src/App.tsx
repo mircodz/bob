@@ -31,6 +31,7 @@ import { useSidebarLayout } from "./hooks/useSidebarLayout";
 import { useVoiceDictation } from "./hooks/useVoiceDictation";
 import { useWorkbench } from "./hooks/useWorkbench";
 import type { JobSummary } from "./types/bob";
+import type { ExecuteSlashCommand } from "./utils/promptCommands";
 
 interface InspectorState {
   title: string;
@@ -91,9 +92,7 @@ export const App: React.FC = () => {
     onUnwindDraft: () => {},
     insertSpokenText: () => {},
   });
-  const executeSlashCommandRef = useRef<(raw: string) => Promise<boolean>>(
-    async () => false
-  );
+  const executeSlashCommandRef = useRef<ExecuteSlashCommand>(async () => false);
 
   const enterSessionsNav = useCallback(() => setNav("sessions"), []);
 
@@ -138,6 +137,7 @@ export const App: React.FC = () => {
     activeTabId: sessionTabs.activeTabId,
     view: sessionTabs.view,
     selectedThreadId: sessionTabs.selectedThreadId,
+    canSubmitToModel: sessionTabs.canSubmitToModel,
     sessions: sessionTabs.sessions,
     hasMoreAfterRef: sessionTabs.hasMoreAfterRef,
     workbenchTabsRef: workbench.workbenchTabsRef,
@@ -247,6 +247,7 @@ export const App: React.FC = () => {
 
   const commands = useCommandRegistry({
     composer,
+    paletteOpen,
     sessionTabs,
     workbench,
     layout,
@@ -570,6 +571,9 @@ export const App: React.FC = () => {
                         currentMode={sessionTabs.currentMode}
                         currentYolo={sessionTabs.currentYolo}
                         currentProfile={sessionTabs.currentProfile}
+                        isModelUnavailable={sessionTabs.isModelUnavailable}
+                        refreshingModels={sessionTabs.refreshingModels}
+                        onRefreshModels={sessionTabs.refreshModels}
                         composer={composer}
                         popovers={popovers}
                         commands={commands}

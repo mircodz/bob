@@ -1,35 +1,150 @@
-//! Markdown slash commands expand `$ARGUMENTS` and `$1`, `$2`, … into user turns.
-//!
-//! Search paths (a later one overrides an earlier same-named command):
-//!   1. `~/.bob/commands/*.md`      — personal, available in every project
-//!   2. `<repo-root>..=<cwd>/.bob/commands/*.md` — nearest project directory wins
-//!
-//! Optional YAML-ish frontmatter (between leading `---` fences) provides a
-//! `description`. Everything after the frontmatter is the prompt body.
+//! Markdown slash commands expand into ordinary user turns, never other commands.
 
-use super::project_context::ProjectContext;
-use std::path::Path;
+use super::customizations::Catalog;
+use crate::ui::commands::COMMANDS;
+use anyhow::{bail, ensure, Context, Result};
+use std::{collections::BTreeMap, path::Path};
+
+const EXPANSION_LIMIT: usize = 64 * 1024;
+
+#[derive(Debug, Default)]
+pub struct CommandCatalog {
+    pub commands: Vec<CustomCommand>,
+    pub diagnostics: Vec<String>,
+}
+
+pub fn command_catalog(cwd: &Path) -> CommandCatalog {
+    CommandCatalog::from(Catalog::discover(cwd))
+}
+
+impl From<Catalog> for CommandCatalog {
+    fn from(catalog: Catalog) -> Self {
+        let mut diagnostics = catalog.diagnostics;
+        let mut commands = Vec::new();
+        for (name, prompt) in catalog.prompts {
+            let source = prompt.source.display();
+            if reserved(&name) {
+                diagnostics.push(format!("{source}: /{name} is a built-in command; skipped"));
+                continue;
+            }
+            let blocked = if prompt.tools.is_some() {
+                Some(format!(
+                    "/{name}: per-prompt tools restrictions are not supported"
+                ))
+            } else {
+                prompt
+                    .agent
+                    .filter(|a| !a.eq_ignore_ascii_case("agent"))
+                    .map(|agent| format!("/{name}: cannot select agent '{agent}' for a prompt"))
+            };
+            if let Some(reason) = &blocked {
+                diagnostics.push(format!("{source}: {reason}"));
+            } else if let Some(model) = prompt.model {
+                diagnostics.push(format!(
+                    "{source}: /{name} uses the session model, not the prompt model '{model}'"
+                ));
+            }
+            commands.push(CustomCommand {
+                name,
+                description: blocked.clone().unwrap_or(prompt.description),
+                template: prompt.body,
+                legacy: prompt.legacy,
+                blocked,
+            });
+        }
+        Self {
+            commands,
+            diagnostics,
+        }
+    }
+}
+
+fn reserved(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    COMMANDS.iter().any(|(verb, _)| verb[1..] == name)
+        || matches!(
+            name.as_str(),
+            "quit"
+                | "approve"
+                | "deny"
+                | "resolve"
+                | "artifact"
+                | "diff"
+                | "settings"
+                | "providers"
+                | "pair"
+        )
+}
 
 #[derive(Clone, Debug)]
 pub struct CustomCommand {
     /// Command name WITHOUT the leading slash (e.g. "review").
     pub name: String,
     pub description: String,
-    /// The prompt template, with `$ARGUMENTS` / `$1`… placeholders intact.
-    pub template: String,
+    template: String,
+    legacy: bool,
+    blocked: Option<String>,
 }
 
 impl CustomCommand {
     /// `$ARGUMENTS` inserts the raw arguments; `$1`, `$2`, … use shell-style splitting.
     /// Missing positions expand to empty; arguments are appended only without placeholders.
-    pub fn expand(&self, args: &str) -> String {
+    /// Prompt files additionally bind `${input:name:hint}` in first-use order.
+    pub fn try_expand(&self, args: &str) -> Result<String> {
+        if let Some(reason) = &self.blocked {
+            bail!("{reason}");
+        }
+        let check_size = |size| {
+            ensure!(
+                size <= EXPANSION_LIMIT,
+                "Expanded command exceeds 64 KiB; draft preserved"
+            );
+            Ok(())
+        };
+        check_size(args.len())?;
         let positional = split_arguments(args);
+        let mut inputs = BTreeMap::new();
+        if !self.legacy {
+            for input in self.template.split("${input:").skip(1) {
+                let (spec, _) = input.split_once('}').context("Unclosed prompt input")?;
+                let (name, hint) = spec.split_once(':').unwrap_or((spec, ""));
+                ensure!(!name.trim().is_empty(), "Prompt input needs a name");
+                let next = inputs.len();
+                let position = *inputs.entry(name).or_insert(next);
+                if position >= positional.len() {
+                    let hint = if hint.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({hint})")
+                    };
+                    bail!(
+                        "/{}: missing input '{name}'{hint}; provide argument {}",
+                        self.name,
+                        position + 1
+                    );
+                }
+            }
+        }
         let mut out = String::new();
         let mut remaining = self.template.as_str();
         let mut references_args = false;
         while let Some(index) = remaining.find('$') {
+            check_size(out.len() + index)?;
             out.push_str(&remaining[..index]);
             remaining = &remaining[index + 1..];
+            if !inputs.is_empty() {
+                if let Some(input) = remaining.strip_prefix("{input:") {
+                    let (spec, rest) = input.split_once('}').context("Unclosed prompt input")?;
+                    let name = spec.split_once(':').map_or(spec, |(name, _)| name);
+                    out.push_str(if inputs.len() == 1 && positional.len() > 1 {
+                        args
+                    } else {
+                        &positional[inputs[name]]
+                    });
+                    remaining = rest;
+                    continue;
+                }
+            }
             if let Some(rest) = remaining.strip_prefix("ARGUMENTS") {
                 if !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
                     out.push_str(args);
@@ -51,11 +166,20 @@ impl CustomCommand {
                 out.push('$');
             }
         }
+        check_size(out.len() + remaining.len())?;
         out.push_str(remaining);
-        if !references_args && !args.is_empty() {
+        if !references_args && inputs.len() > 1 && positional.len() > inputs.len() {
+            bail!(
+                "/{}: expected {} inputs; quote values containing spaces",
+                self.name,
+                inputs.len()
+            );
+        }
+        if !references_args && inputs.is_empty() && !args.is_empty() {
+            check_size(out.trim_end().len() + 2 + args.len())?;
             out = format!("{}\n\n{}", out.trim_end(), args);
         }
-        out
+        Ok(out)
     }
 }
 
@@ -114,75 +238,7 @@ fn split_arguments(args: &str) -> Vec<String> {
     parts
 }
 
-/// Load global commands followed by bounded project ancestors, nearest last.
-pub fn load_custom_commands(cwd: &Path) -> Vec<CustomCommand> {
-    let global = crate::core::bob_home_dir().map(|dir| dir.join("commands"));
-    load_custom_commands_from(cwd, global.as_deref())
-}
-
-pub fn load_custom_commands_from(cwd: &Path, global: Option<&Path>) -> Vec<CustomCommand> {
-    use std::collections::BTreeMap;
-    let mut by_name: BTreeMap<String, CustomCommand> = BTreeMap::new();
-    if let Some(global) = global {
-        for command in load_dir(global, None) {
-            by_name.insert(command.name.clone(), command);
-        }
-    }
-    if let Ok(context) = ProjectContext::discover(cwd) {
-        for directory in context.directories() {
-            for command in load_dir(&directory.join(".bob/commands"), Some(&context)) {
-                by_name.insert(command.name.clone(), command);
-            }
-        }
-    }
-    by_name.into_values().collect()
-}
-
-fn load_dir(dir: &Path, context: Option<&ProjectContext>) -> Vec<CustomCommand> {
-    let mut out = Vec::new();
-    let bounded;
-    let dir = if let Some(context) = context {
-        bounded = match context.bounded_path(dir) {
-            Ok(path) => path,
-            Err(_) => return out,
-        };
-        bounded.as_path()
-    } else {
-        dir
-    };
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return out,
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if context.is_some_and(|context| context.bounded_path(&path).is_err()) {
-            continue;
-        }
-        if path.extension().and_then(|e| e.to_str()) != Some("md") {
-            continue;
-        }
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let (description, template) = parse_command(&text);
-        out.push(CustomCommand {
-            name: stem.to_string(),
-            description: if description.is_empty() {
-                format!("custom command ({}.md)", stem)
-            } else {
-                description
-            },
-            template,
-        });
-    }
-    out
-}
-
-fn parse_command(text: &str) -> (String, String) {
+pub(super) fn parse_command(text: &str) -> (String, String) {
     let trimmed = text.trim_start_matches(['\u{feff}']);
     if let Some(rest) = trimmed.strip_prefix("---") {
         if let Some(end) = rest.find("\n---") {
@@ -211,6 +267,8 @@ mod tests {
             name: "t".into(),
             description: String::new(),
             template: template.into(),
+            legacy: true,
+            blocked: None,
         }
     }
 
@@ -284,8 +342,91 @@ mod tests {
                 "pretwo wordspost/tail",
             ),
         ] {
-            assert_eq!(cmd(template).expand(args), expected, "{case}");
+            assert_eq!(cmd(template).try_expand(args).unwrap(), expected, "{case}");
         }
+    }
+
+    #[test]
+    fn prompt_inputs_bind_once_in_order_and_report_missing_values() {
+        let prompt = |body| CustomCommand {
+            legacy: false,
+            ..cmd(body)
+        };
+        let review = prompt("${input:path} (${input:focus:what to check}) ${input:path}");
+        assert_eq!(
+            review.try_expand("'my file' '${input:path}'").unwrap(),
+            "my file (${input:path}) my file"
+        );
+        let missing = review.try_expand("file").unwrap_err().to_string();
+        assert!(missing.contains("focus") && missing.contains("what to check"));
+        assert!(review.try_expand("one two three").is_err());
+        assert!(prompt("${input:}").try_expand("x").is_err());
+        assert!(prompt("${input:path").try_expand("x").is_err());
+        assert_eq!(
+            prompt("${input:topic}").try_expand("two words").unwrap(),
+            "two words"
+        );
+        assert_eq!(
+            cmd("${input:topic}").try_expand("x").unwrap(),
+            "${input:topic}\n\nx"
+        );
+    }
+
+    #[test]
+    fn expansion_limit_counts_bytes_and_bounds_repeated_substitution() {
+        let limit = "é".repeat(EXPANSION_LIMIT / 2);
+        assert_eq!(cmd("$1").try_expand(&limit).unwrap(), limit);
+        assert!(cmd("append").try_expand(&limit).is_err());
+        assert!(cmd(&"$ARGUMENTS".repeat(1024)).try_expand(&limit).is_err());
+        assert!(cmd("$1").try_expand(&(limit + "x")).is_err());
+    }
+
+    #[test]
+    fn catalog_reserves_builtins_and_rejects_unavailable_modes_and_tool_limits() {
+        let root = TestDir::new();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        root.write(
+            ".github/prompts/review.prompt.md",
+            "---\nagent: agent\nmodel: example\n---\nReview ${input:path}",
+        );
+        root.write(
+            ".bob/prompts/limited.prompt.md",
+            "---\ntools: []\n---\nNo tools",
+        );
+        root.write(
+            ".bob/prompts/ask.prompt.md",
+            "---\nagent: ask\n---\nRead only",
+        );
+        root.write(
+            ".bob/prompts/custom.prompt.md",
+            "---\nagent: reviewer\n---\nDelegate",
+        );
+        for reserved in ["quit", "model", "approve", "settings"] {
+            root.write(format!(".bob/commands/{reserved}.md"), "shadow");
+        }
+        let catalog = CommandCatalog::from(Catalog::discover_from(&root, None));
+        assert_eq!(catalog.commands.len(), 4, "{catalog:?}");
+        for command in catalog.commands {
+            match command.name.as_str() {
+                "review" => assert_eq!(command.try_expand("a").unwrap(), "Review a"),
+                "limited" => assert!(command
+                    .try_expand("")
+                    .unwrap_err()
+                    .to_string()
+                    .contains("tools")),
+                "ask" | "custom" => assert!(command
+                    .try_expand("")
+                    .unwrap_err()
+                    .to_string()
+                    .contains("agent")),
+                _ => panic!("unexpected command {command:?}"),
+            }
+        }
+        assert!(catalog
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("session model")));
+        assert!(catalog.diagnostics.iter().any(|d| d.contains("/quit")));
     }
 
     #[test]
@@ -296,17 +437,20 @@ mod tests {
             ".bob/commands",
             "nested/.bob/commands",
             "sibling/.bob/commands",
-            "personal",
+            "personal/commands",
         ] {
             std::fs::create_dir_all(root.join(directory)).unwrap();
         }
-        std::fs::write(root.join("personal/review.md"), "personal").unwrap();
+        std::fs::write(root.join("personal/commands/review.md"), "personal").unwrap();
         std::fs::write(root.join(".bob/commands/review.md"), "root").unwrap();
         std::fs::write(root.join(".bob/commands/build.md"), "build").unwrap();
         std::fs::write(root.join("nested/.bob/commands/review.md"), "nearest").unwrap();
         std::fs::write(root.join("sibling/.bob/commands/leak.md"), "sibling").unwrap();
-        let commands =
-            load_custom_commands_from(&root.join("nested"), Some(&root.join("personal")));
+        let commands = CommandCatalog::from(Catalog::discover_from(
+            &root.join("nested"),
+            Some(&root.join("personal")),
+        ))
+        .commands;
         assert_eq!(
             commands
                 .iter()
@@ -333,7 +477,9 @@ mod tests {
         std::fs::write(base.join("outside.md"), "outside").unwrap();
         std::os::unix::fs::symlink(base.join("outside.md"), root.join(".bob/commands/leak.md"))
             .unwrap();
-        assert!(load_custom_commands_from(&root, None).is_empty());
+        assert!(CommandCatalog::from(Catalog::discover_from(&root, None))
+            .commands
+            .is_empty());
     }
 
     #[test]
@@ -389,7 +535,11 @@ mod tests {
             ("before $ARGUMENTS after", "", "before  after"),
             ("$ARGUMENTS!", "hello", "hello!"),
         ] {
-            assert_eq!(cmd(template).expand(args), expected, "{template:?}");
+            assert_eq!(
+                cmd(template).try_expand(args).unwrap(),
+                expected,
+                "{template:?}"
+            );
         }
     }
 }

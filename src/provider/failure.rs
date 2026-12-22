@@ -16,6 +16,32 @@ impl fmt::Display for AdapterFailure {
 
 impl std::error::Error for AdapterFailure {}
 
+pub(super) fn unsupported_model(message: &str) -> bool {
+    fn unsupported(code: &str) -> bool {
+        matches!(
+            code,
+            "model_not_supported" | "unsupported_model" | "model_not_found"
+        )
+    }
+
+    // Responses emits `responses: <code>: <message>`; the other transports
+    // retain either the JSON error object or the entire HTTP response body.
+    if let Some((code, _)) = message
+        .strip_prefix("responses: ")
+        .and_then(|s| s.split_once(':'))
+    {
+        return unsupported(code);
+    }
+    let Some(start) = message.find('{') else {
+        return false;
+    };
+    let Ok(body) = serde_json::from_str::<serde_json::Value>(&message[start..]) else {
+        return false;
+    };
+    let error = body.get("error").unwrap_or(&body);
+    error["code"].as_str().is_some_and(unsupported)
+}
+
 pub(super) fn classify(error: &anyhow::Error) -> ModelFailureKind {
     if let Some(failure) = error.downcast_ref::<AdapterFailure>() {
         failure.kind

@@ -278,6 +278,7 @@ fn evaluate_inner(
         && (matches!(
             name,
             "read_file"
+                | "load_skill"
                 | "project_instructions"
                 | "list_dir"
                 | "glob"
@@ -695,18 +696,20 @@ mod tests {
                     mode,
                     ..Default::default()
                 };
-                assert_eq!(
-                    evaluate(
-                        &Policy::default(),
-                        &permissions,
-                        &profile,
-                        "project_instructions",
-                        &serde_json::json!({"path":"."}),
-                        &capability,
-                    ),
-                    RuleDecision::Allow,
-                    "{mode:?}, read_only={read_only}",
-                );
+                for tool in ["project_instructions", "load_skill"] {
+                    assert_eq!(
+                        evaluate(
+                            &Policy::default(),
+                            &permissions,
+                            &profile,
+                            tool,
+                            &Value::Null,
+                            &capability,
+                        ),
+                        RuleDecision::Allow,
+                        "{tool} {mode:?}, read_only={read_only}",
+                    );
+                }
                 assert_eq!(
                     evaluate(
                         &Policy::default(),

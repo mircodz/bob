@@ -31,7 +31,7 @@ export interface PaletteAction {
   argHint?: string;
   label: string;
   description: string;
-  category: "Session" | "Mode" | "View" | "Model";
+  category: "Session" | "Mode" | "View" | "Model" | "Prompt";
   shortcut?: string;
   disabled?: boolean;
   keywords?: string[];

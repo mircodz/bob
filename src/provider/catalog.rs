@@ -217,10 +217,42 @@ impl ProviderFactory for CoreFactory {
     }
 }
 
+async fn copilot_catalog(factory: &dyn ProviderFactory) -> Result<Vec<ModelBinding>> {
+    Ok(factory
+        .copilot_limits()
+        .await?
+        .iter()
+        .filter_map(|m| copilot_binding(m).ok())
+        .collect())
+}
+
+// Unlike startup discovery, refresh must not turn an enumeration outage into a
+// successful snapshot of just the requested models and static fallbacks.
+pub(super) async fn refresh(
+    seed: &Selection,
+    factory: &dyn ProviderFactory,
+    timeouts: StreamTimeouts,
+) -> Result<Vec<ModelBinding>> {
+    let models = if seed.provider == ProviderKind::Copilot {
+        copilot_catalog(factory).await?
+    } else {
+        let provider = factory.create(&seed.factory_spec(), timeouts).await?;
+        provider
+            .list_models_detailed()
+            .await?
+            .into_iter()
+            .map(|entry| normal_binding(seed.provider, entry))
+            .collect::<Result<Vec<_>>>()?
+    };
+    ensure!(!models.is_empty(), "no usable models returned");
+    Ok(models)
+}
+
 pub(super) async fn discover(
     selections: &[Selection],
     factory: &dyn ProviderFactory,
     timeouts: StreamTimeouts,
+    resuming: bool,
 ) -> Result<(Vec<ModelBinding>, Vec<(ProviderKind, String)>)> {
     let mut kinds = HashSet::new();
     let mut bindings = Vec::new();
@@ -246,12 +278,7 @@ pub(super) async fn discover(
             defaults.push((kind, active.id()));
         }
         let mut catalog = if kind == ProviderKind::Copilot {
-            factory
-                .copilot_limits()
-                .await?
-                .iter()
-                .filter_map(|m| copilot_binding(m).ok())
-                .collect::<Vec<_>>()
+            copilot_catalog(factory).await?
         } else {
             let mut entries =
                 tokio::time::timeout(timeouts.startup / 2, provider.list_models_detailed())
@@ -288,7 +315,13 @@ pub(super) async fn discover(
         };
         catalog.sort_by(|a, b| a.info.id.cmp(&b.info.id));
         catalog.dedup_by(|a, b| a.info.id == b.info.id);
-        for selection in &group {
+        let saved = selections.first().filter(|s| {
+            resuming && kind == ProviderKind::Copilot && !s.model.is_empty() && !catalog.is_empty()
+        });
+        for &selection in &group {
+            if Some(selection) == saved {
+                continue;
+            }
             let id = if selection.model.is_empty() {
                 active.id()
             } else {
@@ -305,11 +338,12 @@ pub(super) async fn discover(
                     .join(", ")
             );
         }
-        let binding = catalog
+        if let Some(binding) = catalog
             .iter_mut()
-            .find(|binding| binding.info.id == active.id())
-            .context("provider's active model is absent from its usable catalog")?;
-        binding.provider = OnceCell::new_with(Some(provider));
+            .find(|binding| binding.selection == active)
+        {
+            binding.provider = OnceCell::new_with(Some(provider));
+        }
         bindings.extend(catalog);
     }
     bindings.sort_by_key(|binding| {

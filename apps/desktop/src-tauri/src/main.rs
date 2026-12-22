@@ -334,6 +334,32 @@ async fn get_approval_options(
 }
 
 #[tauri::command]
+async fn list_prompt_commands(
+    state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
+    session_id: String,
+) -> CmdResult<bridge::PromptCatalog> {
+    state
+        .list_prompt_commands(host_id.as_deref(), &session_id)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn expand_prompt_command(
+    state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
+    session_id: String,
+    name: String,
+    args: String,
+) -> CmdResult<Option<String>> {
+    state
+        .expand_prompt_command(host_id.as_deref(), &session_id, &name, &args)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
 async fn submit_message(
     state: State<'_, Arc<DesktopState>>,
     host_id: Option<String>,
@@ -542,6 +568,19 @@ async fn set_yolo(
 ) -> CmdResult<Value> {
     state
         .set_yolo(host_id, session_id, enabled)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn list_models(
+    state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
+    session_id: String,
+    refresh: bool,
+) -> CmdResult<Value> {
+    state
+        .list_models(host_id, session_id, refresh)
         .await
         .map_err(err)
 }
@@ -1445,6 +1484,8 @@ fn main() {
             get_tool_output,
             get_attachment,
             get_approval_options,
+            list_prompt_commands,
+            expand_prompt_command,
             submit_message,
             steer_submission,
             recall_submission,
@@ -1460,6 +1501,7 @@ fn main() {
             decide_plan,
             set_permission_mode,
             set_yolo,
+            list_models,
             set_model,
             get_stats,
             get_diagnose,

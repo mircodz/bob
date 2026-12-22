@@ -16,7 +16,7 @@ interface AgentsSidebarProps {
 }
 
 function isTerminal(state: ThreadSummary["state"]): boolean {
-  return state === "completed" || state === "cancelled";
+  return state === "completed" || state === "cancelled" || state === "failed";
 }
 
 function dotClass(t: ThreadSummary): string {
@@ -65,15 +65,11 @@ export const AgentsSidebar: React.FC<AgentsSidebarProps> = ({
       const aUrgent =
         a.needs_approval || a.state === "held" || a.state === "interrupted"
           ? 0
-          : a.state === "failed"
-            ? 1
-            : 2;
+          : 1;
       const bUrgent =
         b.needs_approval || b.state === "held" || b.state === "interrupted"
           ? 0
-          : b.state === "failed"
-            ? 1
-            : 2;
+          : 1;
       return aUrgent - bUrgent;
     });
     return { activeGroup: active, doneGroup: done };
@@ -123,7 +119,7 @@ export const AgentsSidebar: React.FC<AgentsSidebarProps> = ({
             onSelect(t.id);
           }
         }}
-        title={`${label} (${t.model})`}
+        title={`${label} (${t.model}) · ${t.state}`}
       >
         <span className={`agent-dot ${dotClass(t)}`} />
         <span className="agent-name">{label}</span>
@@ -164,7 +160,7 @@ export const AgentsSidebar: React.FC<AgentsSidebarProps> = ({
       {activeGroup.map((t) => renderRow(t, false))}
       {doneGroup.length > 0 && (
         <div className="agent-done-section">
-          <div className="agent-section-label">Completed · {doneGroup.length}</div>
+          <div className="agent-section-label">Finished · {doneGroup.length}</div>
           {doneGroup.map((t) => renderRow(t, true))}
         </div>
       )}

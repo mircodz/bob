@@ -31,6 +31,7 @@ import {
   type PendingImage,
   type PendingTerminal,
 } from "../utils/composer";
+import type { ExecuteSlashCommand } from "../utils/promptCommands";
 import type { SlashArgContext, SlashInputState } from "./useCommandRegistry";
 import type { DraftAdapter } from "./useSessionTabs";
 
@@ -45,11 +46,12 @@ interface UseComposerStateParams {
   activeTabId: string | null;
   view: View | null;
   selectedThreadId: string;
+  canSubmitToModel: () => Promise<boolean>;
   sessions: SessionSummary[];
   hasMoreAfterRef: React.RefObject<boolean>;
   workbenchTabsRef: React.RefObject<WorkbenchTab[]>;
   readTerminalSnapshotById: (tabId?: string) => TerminalSnapshot | null;
-  executeSlashCommandRef: React.RefObject<(raw: string) => Promise<boolean>>;
+  executeSlashCommandRef: React.RefObject<ExecuteSlashCommand>;
   handleJumpToLatest: () => Promise<void>;
   refreshActiveThread: (threadOverride?: string) => Promise<void>;
   refreshSessionsList: (opts?: {
@@ -62,6 +64,7 @@ interface UseComposerStateParams {
 export function useComposerState({
   opened,
   selectedThreadId,
+  canSubmitToModel,
   sessions,
   hasMoreAfterRef,
   workbenchTabsRef,
@@ -415,30 +418,32 @@ export function useComposerState({
       ) {
         return;
       }
-      if (
-        text.startsWith("/") &&
-        images.length === 0 &&
-        terminals.length === 0
-      ) {
-        const handled = await executeSlashCommandRef.current(text);
-        if (handled) return;
-      }
-      if (opened.mode !== "live" || !selectedThreadId) return;
+      const slash = text.startsWith("/")
+        ? await executeSlashCommandRef.current(text, images.length + terminals.length > 0)
+        : false;
+      if (slash === true || opened.mode !== "live" || !selectedThreadId) return;
 
-      const formatted = formatSubmissionText({
-        rawText: text,
-        pendingTerminals: terminals,
-        workbenchTabs: workbenchTabsRef.current,
-        readTerminalSnapshotById,
-      });
-      if (!formatted.ok) {
-        onErrorRef.current(formatted.error);
-        return;
-      }
-
+      const draftIsCurrent = () =>
+        openedRef.current?.session.id === opened.session.id &&
+        draftRef.current === draft &&
+        pendingImagesRef.current === images &&
+        pendingTerminalsRef.current === pendingTerminals;
       setSending(true);
       onErrorRef.current(null);
       try {
+        const formatted = await formatSubmissionText({
+          rawText: text,
+          expandPrompt: slash || undefined,
+          pendingTerminals: terminals,
+          workbenchTabs: workbenchTabsRef.current,
+          readTerminalSnapshotById,
+        });
+        if (!draftIsCurrent()) return;
+        if (!formatted.ok) {
+          onErrorRef.current(formatted.error);
+          return;
+        }
+        if (!(await canSubmitToModel()) || !draftIsCurrent()) return;
         const payload: ImageAttachmentInput[] = images.map((img) => ({
           media_type: img.mediaType,
           filename: img.filename,
@@ -451,6 +456,7 @@ export function useComposerState({
           opened.session.id,
           payload
         );
+        if (!draftIsCurrent()) return;
         setDraft("");
         setPendingImages([]);
         setPendingTerminals([]);
@@ -464,12 +470,13 @@ export function useComposerState({
           void refreshSessionsList();
         }
       } catch (e) {
-        onErrorRef.current(String(e));
+        if (openedRef.current?.session.id === opened.session.id) onErrorRef.current(String(e));
       } finally {
         setSending(false);
       }
     },
     [
+      canSubmitToModel,
       draft,
       executeSlashCommandRef,
       handleJumpToLatest,

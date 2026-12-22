@@ -133,7 +133,7 @@ fn compact_request_manifest_round_trips_and_deduplicates_system_and_tools() {
     let spec = sample_spec();
 
     // Seed message artifacts as working context would.
-    let msg_ids: Vec<ArtifactId> = spec
+    let msg_ids: Vec<Option<ArtifactId>> = spec
         .messages
         .iter()
         .map(|m| {
@@ -143,6 +143,7 @@ fn compact_request_manifest_round_trips_and_deduplicates_system_and_tools() {
             )
             .unwrap()
         })
+        .map(Some)
         .collect();
 
     let mut manifests = Vec::new();

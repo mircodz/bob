@@ -100,7 +100,7 @@ impl Caller {
         let profile: Profile = decode(profile)?;
         let policy: Policy = decode(policy)?;
         let permissions = crate::kernel::policy::permissions(db, thread)?;
-        let role = crate::kernel::delegation::role(db, thread)?;
+        let scope = crate::kernel::delegation::Scope::load(db, thread)?;
         let decision = |name| {
             crate::kernel::policy::evaluate_in_workspace(
                 &policy,
@@ -119,8 +119,8 @@ impl Caller {
             parent: parent.map(ThreadId),
             send: decision("send_message"),
             stop: decision("stop_agent"),
-            send_role: crate::kernel::delegation::allowed(&role, "send_message"),
-            stop_role: crate::kernel::delegation::allowed(&role, "stop_agent"),
+            send_role: scope.allows("send_message"),
+            stop_role: scope.allows("stop_agent"),
         })
     }
 
@@ -741,10 +741,7 @@ pub(crate) fn wait(
     )?;
     ensure!(owned, "coordination operation identity mismatch");
     ensure!(
-        crate::kernel::delegation::allowed(
-            &crate::kernel::delegation::role(tx, source)?,
-            "wait_message"
-        ),
+        crate::kernel::delegation::Scope::load(tx, source)?.allows("wait_message"),
         "caller_role_denied"
     );
     let session = thread_session(tx, source)?;

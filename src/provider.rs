@@ -12,6 +12,7 @@ use crate::types::{Completion, GenerateOptions, StreamEvent};
 use anyhow::{bail, ensure, Context, Result};
 use catalog::{CoreFactory, ModelBinding, ProviderFactory, ProviderKind, Selection};
 use failure::AdapterFailure;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use tokio::sync::{watch, Mutex};
 
@@ -39,16 +40,61 @@ pub fn qualify_model_id(value: &str, current: &str) -> Result<String> {
 pub struct ProviderService {
     catalog: Arc<RwLock<Catalog>>,
     loading: Arc<Mutex<()>>,
+    changes: watch::Sender<u64>,
     timeouts: StreamTimeouts,
     factory: Arc<dyn ProviderFactory>,
 }
 
+#[derive(Default)]
 struct Catalog {
     models: Vec<Arc<ModelBinding>>,
     defaults: Vec<(ProviderKind, String)>,
+    requested: Vec<Selection>,
+    refresh_epoch: u64,
+    rejected_through: HashMap<Selection, u64>,
 }
 
 impl Catalog {
+    fn remember(&mut self, selection: Selection) {
+        if !self.requested.contains(&selection) {
+            self.requested.push(selection);
+        }
+    }
+
+    fn replace(&mut self, kind: ProviderKind, models: Vec<ModelBinding>) {
+        self.rejected_through.retain(|selection, through| {
+            selection.provider != kind || *through >= self.refresh_epoch
+        });
+        let mut incoming = BTreeMap::new();
+        for binding in models {
+            if !self.rejected_through.contains_key(&binding.selection) {
+                incoming.insert(binding.info.id.clone(), Arc::new(binding));
+            }
+        }
+        self.models.retain_mut(|existing| {
+            if existing.selection.provider != kind {
+                return true;
+            }
+            if let Some(binding) = incoming.remove(&existing.info.id) {
+                // Keep the initialized client when its limits didn't change.
+                if binding.info.context_window != existing.info.context_window
+                    || binding.capabilities.max_input_tokens
+                        != existing.capabilities.max_input_tokens
+                    || binding.capabilities.max_output_tokens
+                        != existing.capabilities.max_output_tokens
+                {
+                    *existing = binding;
+                }
+                return true;
+            }
+            // The other providers' listings can omit explicitly configured models.
+            kind != ProviderKind::Copilot
+                && (self.requested.contains(&existing.selection)
+                    || self.defaults.iter().any(|(_, id)| id == &existing.info.id))
+        });
+        self.models.extend(incoming.into_values());
+    }
+
     fn binding(&self, value: &str) -> Result<Arc<ModelBinding>> {
         let selection = Selection::parse(value)?;
         let id = if selection.model.is_empty() {
@@ -80,15 +126,31 @@ impl ProviderService {
         Self::create_with_factory(models, timeouts, Arc::new(CoreFactory)).await
     }
 
+    pub(crate) async fn create_resuming(
+        models: &[String],
+        timeouts: StreamTimeouts,
+    ) -> Result<Self> {
+        Self::load(models, timeouts, Arc::new(CoreFactory), true).await
+    }
+
     async fn create_with_factory(
         models: &[String],
         timeouts: StreamTimeouts,
         factory: Arc<dyn ProviderFactory>,
     ) -> Result<Self> {
+        Self::load(models, timeouts, factory, false).await
+    }
+
+    async fn load(
+        models: &[String],
+        timeouts: StreamTimeouts,
+        factory: Arc<dyn ProviderFactory>,
+        resuming: bool,
+    ) -> Result<Self> {
         let selections = catalog::requested_models(models)?;
         let (models, defaults) = tokio::time::timeout(
             timeouts.startup,
-            catalog::discover(&selections, factory.as_ref(), timeouts),
+            catalog::discover(&selections, factory.as_ref(), timeouts, resuming),
         )
         .await
         .map_err(|_| failure::timeout("catalog discovery"))??;
@@ -96,11 +158,73 @@ impl ProviderService {
             catalog: Arc::new(RwLock::new(Catalog {
                 models: models.into_iter().map(Arc::new).collect(),
                 defaults,
+                requested: selections,
+                ..Default::default()
             })),
             loading: Arc::new(Mutex::new(())),
+            changes: watch::channel(0).0,
             timeouts,
             factory,
         })
+    }
+
+    pub(crate) fn catalog_changes(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    /// Refresh only known providers. Successful listings are published even if
+    /// another provider fails, in which case its previous snapshot is retained.
+    pub async fn refresh_catalog(&self) -> Result<()> {
+        let _loading = self.loading.lock().await;
+        let seeds = {
+            let mut catalog = self.catalog.write().unwrap();
+            catalog.refresh_epoch += 1;
+            let mut seen = HashSet::new();
+            catalog
+                .requested
+                .iter()
+                .filter(|s| seen.insert(s.provider))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let results = futures::future::join_all(seeds.into_iter().map(|seed| async move {
+            let result = tokio::time::timeout(
+                self.timeouts.startup,
+                catalog::refresh(&seed, self.factory.as_ref(), self.timeouts),
+            )
+            .await
+            .unwrap_or_else(|_| Err(failure::timeout("catalog refresh")));
+            (seed.provider, result)
+        }))
+        .await;
+        let mut errors = Vec::new();
+        let mut catalog = self.catalog.write().unwrap();
+        for (kind, result) in results {
+            match result {
+                Ok(models) => catalog.replace(kind, models),
+                Err(error) => errors.push(format!("{}: {error:#}", kind.name())),
+            }
+        }
+        ensure!(
+            errors.is_empty(),
+            "catalog refresh failed: {}",
+            errors.join("; ")
+        );
+        Ok(())
+    }
+
+    fn reject_model(&self, selection: &Selection) {
+        let mut catalog = self.catalog.write().unwrap();
+        // The provider can still advertise a model it just rejected. Suppress
+        // it during any ongoing refresh and the one triggered by this event.
+        let through = catalog.refresh_epoch + 1;
+        if catalog.rejected_through.contains_key(selection) {
+            return;
+        }
+        catalog.rejected_through.insert(selection.clone(), through);
+        catalog.models.retain(|m| &m.selection != selection);
+        drop(catalog);
+        self.changes.send_modify(|version| *version += 1);
     }
 
     pub async fn ensure_model(&self, value: &str) -> Result<String> {
@@ -111,17 +235,35 @@ impl ProviderService {
                 binding
                     .provider(self.factory.as_ref(), self.timeouts)
                     .await?;
+                let mut catalog = self.catalog.write().unwrap();
+                catalog.binding(value)?;
+                catalog.remember(selection);
                 return Ok(binding.info.id.clone());
             }
-            let (models, defaults) =
-                catalog::discover(&[selection], self.factory.as_ref(), self.timeouts).await?;
+            let (models, defaults) = catalog::discover(
+                std::slice::from_ref(&selection),
+                self.factory.as_ref(),
+                self.timeouts,
+                false,
+            )
+            .await?;
             let discovered = Catalog {
                 models: models.into_iter().map(Arc::new).collect(),
                 defaults,
+                ..Default::default()
             };
-            let id = discovered.binding(value)?.info.id.clone();
+            let selected = discovered.binding(value)?;
+            let id = selected.info.id.clone();
             let mut catalog = self.catalog.write().unwrap();
+            ensure!(
+                !catalog.rejected_through.contains_key(&selected.selection),
+                "model {id:?} is unavailable"
+            );
+            catalog.remember(selection);
             for binding in discovered.models {
+                if catalog.rejected_through.contains_key(&binding.selection) {
+                    continue;
+                }
                 if let Some(existing) = catalog
                     .models
                     .iter_mut()
@@ -199,11 +341,17 @@ impl ProviderService {
                 .emit(ModelUpdate::Activity(ModelActivity::Waiting))
                 .await?;
             let mut events = tokio::time::timeout(self.timeouts.startup, async {
-                binding
+                let provider = binding
                     .provider(self.factory.as_ref(), self.timeouts)
-                    .await?
-                    .stream(options)
-                    .await
+                    .await?;
+                provider.stream(options).await.inspect_err(|error| {
+                    if error
+                        .chain()
+                        .any(|e| failure::unsupported_model(&e.to_string()))
+                    {
+                        self.reject_model(&binding.selection);
+                    }
+                })
             })
             .await
             .map_err(|_| failure::timeout("startup"))??;
@@ -236,6 +384,9 @@ impl ProviderService {
                     }
                     StreamEvent::MessageStop { completion } => return Ok(completion),
                     StreamEvent::Error { message } => {
+                        if failure::unsupported_model(&message) {
+                            self.reject_model(&binding.selection);
+                        }
                         bail!("provider stream failed: {message}")
                     }
                 }
@@ -338,6 +489,7 @@ mod tests {
     enum Mode {
         Stream,
         StartupError,
+        UnsupportedModel,
         StartupPending,
     }
 
@@ -372,6 +524,10 @@ mod tests {
             self.entered.notify_one();
             match self.mode {
                 Mode::StartupError => bail!("HTTP 429 fixture"),
+                Mode::UnsupportedModel => bail!(
+                    "{}",
+                    r#"openai 400 Bad Request: {"error":{"code":"model_not_supported"}}"#
+                ),
                 Mode::StartupPending => {
                     let _guard = StartupGuard(&self.startup_dropped);
                     std::future::pending().await
@@ -443,9 +599,11 @@ mod tests {
             ProviderService {
                 catalog: Arc::new(RwLock::new(Catalog {
                     models: vec![Arc::new(binding)],
-                    defaults: Vec::new(),
+                    requested: vec![Selection::parse("advertised").unwrap()],
+                    ..Default::default()
                 })),
                 loading: Arc::new(tokio::sync::Mutex::new(())),
+                changes: watch::channel(0).0,
                 timeouts: StreamTimeouts::default(),
                 factory: Arc::new(NoDiscovery),
             },
@@ -648,6 +806,52 @@ mod tests {
         let (provider, leaf, request, _sender) = with_leaf(Mode::StartupError);
         let mut harness = Harness::start(provider, request.clone()).await;
         assert!(harness.result().await.unwrap_err().contains("429"));
+        assert_exact_options(&leaf, &request);
+        harness.close().await;
+    }
+
+    #[tokio::test]
+    async fn only_unsupported_generation_errors_remove_the_model_and_notify() {
+        for mode in [Mode::UnsupportedModel, Mode::Stream, Mode::StartupError] {
+            let (provider, leaf, request, sender) = with_leaf(mode);
+            let changes = provider.catalog_changes();
+            let mut harness = Harness::start(provider.clone(), request.clone()).await;
+            if matches!(mode, Mode::Stream) {
+                sender
+                    .send(StreamEvent::Error {
+                        message: "responses: model_not_supported: retired".into(),
+                    })
+                    .await
+                    .unwrap();
+            }
+            let rejected = !matches!(mode, Mode::StartupError);
+            let error = harness.result().await.unwrap_err();
+            assert_eq!(error.contains("model_not_supported"), rejected);
+            assert_eq!(provider.models().is_empty(), rejected);
+            assert_eq!(changes.has_changed().unwrap(), rejected);
+            assert_exact_options(&leaf, &request);
+            harness.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_can_retire_a_model_without_interrupting_its_active_stream() {
+        let (mut provider, leaf, request, sender) = with_leaf(Mode::Stream);
+        provider.factory = Arc::new(catalog_tests::Factory::default());
+        let mut harness = Harness::start(provider.clone(), request.clone()).await;
+        bounded(leaf.entered.notified()).await;
+        provider.refresh_catalog().await.unwrap();
+        assert!(provider.binding(&request.model.id).is_err());
+        sender
+            .send(StreamEvent::MessageStop {
+                completion: completion("still active"),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            harness.result().await.unwrap().message.text(),
+            "still active"
+        );
         assert_exact_options(&leaf, &request);
         harness.close().await;
     }

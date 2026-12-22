@@ -449,12 +449,63 @@ fn late_writes_through_an_old_handle_never_reach_the_published_file() {
 }
 
 #[tokio::test]
+async fn load_skill_resolves_only_the_named_body_in_the_invoking_workspace() {
+    let executor = executor();
+    let first = TestDir::new();
+    let second = TestDir::new();
+    for (root, scope) in [(&first, ".bob"), (&second, ".github")] {
+        let base = root.file(scope).join("skills").join("doc-check");
+        let source = base.join("SKILL.md");
+        let body = format!("Check {scope} using [notes](references/notes.md).");
+        fs::create_dir_all(base.join("references")).unwrap();
+        fs::write(base.join("references/notes.md"), "not loaded").unwrap();
+        fs::write(
+            &source,
+            format!("---\nname: doc-check\ndescription: Check documentation.\n---\n{body}\n"),
+        )
+        .unwrap();
+        let invocation =
+            root.invocation(&ThreadId::new(), "load_skill", json!({"name":"doc-check"}));
+        let prepared = executor.prepare(invocation).await.unwrap();
+        let capabilities = executor.prepared_capabilities(&prepared).unwrap();
+        assert!(capabilities.plan_safe && !capabilities.requires_approval);
+        assert!(!capabilities.mutates_workspace && !capabilities.executes_process);
+        assert!(!prepared.specification.to_string().contains(&body));
+        let result = run(&executor, prepared).await;
+        assert!(!result.is_error, "{}", result.text);
+        let value: Value = serde_json::from_str(&result.text).unwrap();
+        assert_eq!(value["name"], "doc-check");
+        assert_eq!(value["context"], skill::CONTRACT);
+        assert_eq!(value["source"], json!(dunce::simplified(&source)));
+        assert_eq!(value["base_path"], json!(dunce::simplified(&base)));
+        assert_eq!(value["instructions"].as_str().unwrap().trim(), body);
+        assert!(!result.text.contains("not loaded"));
+        assert!(executor.files.lock().await.reads.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn load_skill_reports_an_unknown_name_without_treating_it_as_a_file() {
+    let root = TestDir::new();
+    fs::write(root.file("missing"), "not a skill").unwrap();
+    let executor = executor();
+    let invocation = root.invocation(&ThreadId::new(), "load_skill", json!({"name":"missing"}));
+    let result = run(&executor, executor.prepare(invocation).await.unwrap()).await;
+    assert!(result.is_error && result.text.contains("unknown skill"));
+    assert!(!result.text.contains("not a skill"));
+}
+
+#[tokio::test]
 async fn strict_inputs_reject_unknown_fields_and_wrong_types() {
     let root = TestDir::new();
     let executor = executor();
     let thread = ThreadId::new();
     for (name, input) in [
         ("read_file", json!({"path":"source.txt", "offset":"1"})),
+        ("load_skill", json!({"name":"doc-check", "path":"."})),
+        ("load_skill", json!({"name":"../doc-check"})),
+        ("load_skill", json!({"name":""})),
+        ("load_skill", json!({"name":42})),
         (
             "edit_file",
             json!({"path":"source.txt", "old_string":"x", "new_string":"y", "replace_all":"true"}),
@@ -475,7 +526,7 @@ async fn strict_inputs_reject_unknown_fields_and_wrong_types() {
             tool.effect,
             if matches!(
                 tool.spec.name.as_str(),
-                "read_file" | "list_dir" | "glob" | "grep" | "project_instructions"
+                "read_file" | "list_dir" | "glob" | "grep" | "project_instructions" | "load_skill"
             ) {
                 EffectClass::Read
             } else {

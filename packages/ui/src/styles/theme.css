@@ -4746,6 +4746,10 @@ button {
 .composer-select-value.model {
   max-width: 170px;
 }
+.composer-select-wrap:has(.model.unavailable):not(.disabled) {
+  background: var(--red-bg);
+  color: var(--red-text);
+}
 
 /* Custom Borderless Tonal SelectMenu (Form Fields & Composer Popovers) */
 .select-field-trigger {

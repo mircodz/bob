@@ -23,8 +23,7 @@ pub(crate) fn notify_interrupted_children(
     run: &RunId,
     parent: &ThreadId,
 ) -> anyhow::Result<bool> {
-    let role = crate::kernel::delegation::role(tx, parent)?;
-    if !crate::kernel::delegation::allowed(&role, "send_message") {
+    if !crate::kernel::delegation::Scope::load(tx, parent)?.allows("send_message") {
         return Ok(false);
     }
     let (workspace, policy, profile): (String, String, String) = tx.query_row(
