@@ -73,7 +73,7 @@ pub fn github_token() -> Option<String> {
 }
 
 /// `/models` limits; embedding models may omit them.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModelLimits {
     pub id: String,
     /// Total context window (input + output) the backend advertises.
@@ -83,6 +83,7 @@ pub struct ModelLimits {
     pub max_output_tokens: Option<usize>,
     /// `reasoning_effort` values the backend accepts, lowest to highest.
     pub reasoning_efforts: Vec<String>,
+    pub supports_messages: bool,
 }
 
 /// Returns no limits on failure so callers can use static heuristics.
@@ -105,6 +106,10 @@ pub async fn fetch_model_limits(copilot_token: &str, api_base: &str) -> Vec<Mode
     let Ok(v) = res.json::<serde_json::Value>().await else {
         return Vec::new();
     };
+    parse_model_limits(&v)
+}
+
+fn parse_model_limits(v: &serde_json::Value) -> Vec<ModelLimits> {
     v["data"]
         .as_array()
         .map(|arr| {
@@ -119,6 +124,9 @@ pub async fn fetch_model_limits(copilot_token: &str, api_base: &str) -> Vec<Mode
                             .map(|n| n as usize),
                         max_prompt_tokens: limits["max_prompt_tokens"].as_u64().map(|n| n as usize),
                         max_output_tokens: limits["max_output_tokens"].as_u64().map(|n| n as usize),
+                        supports_messages: m["supported_endpoints"]
+                            .as_array()
+                            .is_some_and(|paths| paths.iter().any(|path| path == "/v1/messages")),
                         reasoning_efforts: m["capabilities"]["supports"]["reasoning_effort"]
                             .as_array()
                             .map(|levels| {
@@ -133,4 +141,32 @@ pub async fn fetch_model_limits(copilot_token: &str, api_base: &str) -> Vec<Mode
                 .collect()
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn messages_requires_an_exact_advertised_endpoint() {
+        let models = parse_model_limits(&json!({"data": [
+            {
+                "id": "claude-sonnet-4.6",
+                "supported_endpoints": ["/chat/completions", "/v1/messages"],
+                "capabilities": {
+                    "limits": {"max_prompt_tokens": 12345},
+                    "supports": {"reasoning_effort": ["low", "high"]}
+                }
+            },
+            {"id": "missing"},
+            {"id": "malformed", "supported_endpoints": "/v1/messages"},
+            {"id": "other", "supported_endpoints": [null, "/v1/messages/count_tokens"]}
+        ]}));
+        assert_eq!(models.len(), 4);
+        assert!(models[0].supports_messages);
+        assert_eq!(models[0].max_prompt_tokens, Some(12345));
+        assert_eq!(models[0].reasoning_efforts, ["low", "high"]);
+        assert!(models[1..].iter().all(|model| !model.supports_messages));
+    }
 }

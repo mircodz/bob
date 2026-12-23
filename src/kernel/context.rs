@@ -153,42 +153,86 @@ pub(crate) fn snapshot_with_budget(
     })
 }
 
-/// Only an uninterrupted suffix from this model can replay signed reasoning.
+pub(crate) fn thinking_prefix(spec: &RequestSpec) -> anyhow::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    serde_json::to_writer(&mut hash, &(&spec.system, &spec.tools))?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+pub(crate) fn bound_thinking(block: &ContentBlock) -> bool {
+    match block {
+        ContentBlock::Thinking { signature, .. } => !signature.is_empty(),
+        ContentBlock::RedactedThinking { .. } => true,
+        _ => false,
+    }
+}
+
+/// Only the uninterrupted same-model suffix is portable. Within it, signed
+/// thinking also needs the original prefix and no intervening binding rejection.
 /// Checkpoint copies have no matching operation result: their prefix changed.
 #[derive(Default)]
 pub(crate) struct HistoryProjection {
-    compatible: HashSet<String>,
+    compatible: HashMap<String, bool>,
     call_aliases: HashMap<String, String>,
 }
 
 impl HistoryProjection {
-    pub(crate) fn new(db: &Connection, thread: &ThreadId, model: &str) -> anyhow::Result<Self> {
+    pub(crate) fn new(
+        db: &Connection,
+        thread: &ThreadId,
+        model: &str,
+        prefix: &str,
+    ) -> anyhow::Result<Self> {
         let mut stmt = db.prepare(
-            "SELECT result,json_extract(input,'$.model') IS ?2 FROM operations
-             WHERE thread=?1 AND name='model' AND kind='model'
-             AND result IN (SELECT model FROM working WHERE thread=?1)
+            "SELECT result, json_extract(input,'$.model') IS ?2,
+                    json_extract(input,'$.thinking_prefix') IS ?3, state='failed',
+                    json_extract(input,'$.replayed_thinking') IS 0
+             FROM operations WHERE thread=?1 AND name='model' AND kind='model'
+             AND (result IN (SELECT model FROM working WHERE thread=?1)
+                  OR (state='failed' AND json_extract(input,'$.thinking_rejected')=1))
              ORDER BY rowid DESC",
         )?;
-        let mut rows = stmt.query(params![thread, model])?;
+        let mut rows = stmt.query(params![thread, model, prefix])?;
         let mut history = Self::default();
+        // Copilot Chat can immediately reject fresh signatures after a successful
+        // retry. Limit suppression to that turn, not the whole conversation.
+        let mut prefix_matches = !model.starts_with("copilot:claude-")
+            || !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM operations o JOIN runs r ON r.id=o.run
+                 WHERE o.thread=?1 AND o.name='model' AND o.kind='model' AND o.state='failed'
+                 AND r.state='active' AND r.epoch=o.epoch
+                 AND json_extract(o.input,'$.model')=?2 AND json_extract(o.input,'$.thinking_rejected')=1)",
+                params![thread, model],
+                |r| r.get::<_, bool>(0),
+            )?;
         while let Some(row) = rows.next()? {
+            if row.get::<_, bool>(3)? {
+                prefix_matches = false;
+                continue;
+            }
             if !row.get::<_, bool>(1)? {
                 break;
             }
-            history.compatible.insert(row.get(0)?);
+            prefix_matches &= row.get::<_, bool>(2)?;
+            history.compatible.insert(row.get(0)?, prefix_matches);
+            // Never reinsert older blocks ahead of a response created without them.
+            prefix_matches &= !row.get::<_, bool>(4)?;
         }
         Ok(history)
     }
 
     /// Returns whether the original artifact still exactly represents the request message.
     pub(crate) fn project(&mut self, source: &ArtifactId, message: &mut Message) -> bool {
-        let compatible = self.compatible.contains(&source.0);
+        let same_model = self.compatible.get(&source.0).copied();
         let before = message.content.len();
-        if message.role == Role::Assistant && !compatible {
+        if message.role == Role::Assistant && same_model != Some(true) {
             message.content.retain(|block| match block {
                 ContentBlock::Thinking { .. }
                 | ContentBlock::RedactedThinking { .. }
-                | ContentBlock::ReasoningItem { .. } => false,
+                | ContentBlock::ReasoningItem { .. } => {
+                    same_model.is_some() && !bound_thinking(block)
+                }
                 ContentBlock::Text { text } => !text.trim().is_empty(),
                 _ => true,
             });
@@ -199,7 +243,7 @@ impl HistoryProjection {
                 // Only replace foreign IDs outside the portable wire format. Bind the
                 // result to the same alias without changing the persisted exchange.
                 ContentBlock::ToolUse { id, .. }
-                    if !compatible
+                    if same_model.is_none()
                         && (id.is_empty()
                             || id.len() > 64
                             || !id

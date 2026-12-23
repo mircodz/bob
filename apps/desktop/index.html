@@ -11,14 +11,11 @@
     <title>bob</title>
     <script>
       try {
-        const saved = localStorage.getItem("bob-theme");
-        const theme =
-          saved === "light" || saved === "dark"
-            ? saved
-            : window.matchMedia("(prefers-color-scheme: light)").matches
-              ? "light"
-              : "dark";
-        document.documentElement.dataset.theme = theme;
+        let saved;
+        try { saved = localStorage.getItem("bob-theme"); } catch {}
+        document.documentElement.dataset.theme = ["light", "dark", "black", "midnight", "parchment"].includes(saved)
+          ? saved
+          : window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
         const ua = (navigator.userAgent || "").toLowerCase();
         const plat = (navigator.platform || "").toLowerCase();
         document.documentElement.dataset.platform = plat.includes("mac")

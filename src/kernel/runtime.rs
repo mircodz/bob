@@ -2023,7 +2023,7 @@ impl Actor {
                 [&run],
                 |r| r.get::<_, bool>(0),
             )?;
-        let live_error = self.error.clone().or_else(|| match &result {
+        let mut live_error = self.error.clone().or_else(|| match &result {
             Err(_) if cancelled => None,
             Err(error) => Some(format!("{error:#}")),
             Ok(Output::Model(completion))
@@ -2229,8 +2229,9 @@ impl Actor {
                 )?;
                 if name == "memory" && !result.is_error && !result.interrupted {
                     tx.execute(
-                        "DELETE FROM model_context WHERE thread IN (SELECT id FROM threads WHERE session=(SELECT session FROM threads WHERE id=?1))",
-                        [&thread],
+                        "DELETE FROM model_context WHERE thread IN (SELECT id FROM threads WHERE session=(SELECT session FROM threads WHERE id=?1))
+                         AND (SELECT json_extract(input,'$.action') FROM operations WHERE id=?2) IS NOT 'list'",
+                        params![thread, opid],
                     )?;
                 }
                 if result.interrupted {
@@ -2421,6 +2422,11 @@ impl Actor {
                             "Model request cancelled".to_owned()
                         } else if !retry {
                             "Model request failed".to_owned()
+                        } else if retry_kind == Some(ModelFailureKind::ThinkingBinding) {
+                            // Keep the diagnostic in the trace, not the retired live attempt.
+                            live_error = None;
+                            "Model request interrupted · retrying without rejected thinking blocks"
+                                .to_owned()
                         } else if retry_kind == Some(ModelFailureKind::ContextOverflow) {
                             "Model request interrupted · compacting the context before retrying"
                                 .to_owned()

@@ -49,6 +49,22 @@ test("drop superseded drafts without blocking streaming or a new instance", () =
   assert.equal(selectLiveAttempt(live, "s", "main", 12, new Set(), "active"), live.attempts[0]);
 });
 
+test("provider retry notices stay concise and distinguish active from historical retries", async () => {
+  const { formatRecoveryNotice } = await vite.ssrLoadModule("/../../packages/ui/src/utils/format.ts");
+  const detail = 'provider stream failed: copilot 400 Bad Request: {"error":{"message":"provider detail"}}';
+  for (const summary of ["Model request interrupted · retrying without rejected thinking blocks", "Model rejected earlier thinking · retrying without those blocks"]) {
+    const text = `${summary}\n${detail}`;
+    const notice = formatRecoveryNotice(text, true);
+    assert.equal(notice.provider, true);
+    assert.match(notice.title, /retrying/i);
+    assert.doesNotMatch(JSON.stringify(notice), /provider detail/);
+    assert.match(formatRecoveryNotice(text, false).title, /retried/i);
+  }
+  const failed = formatRecoveryNotice(`Model request failed\n${detail}`);
+  assert.equal(failed.tone, "failed");
+  assert.doesNotMatch(JSON.stringify(failed), /provider detail/);
+});
+
 test("failed agents stay inspectable with resume but are not listed as running", async () => {
   const { AgentsSidebar } = await vite.ssrLoadModule("/../../packages/ui/src/components/AgentsSidebar.tsx");
   const html = renderToStaticMarkup(createElement(AgentsSidebar, {

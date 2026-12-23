@@ -617,7 +617,7 @@ pub(crate) fn diagnosis(db: &Connection, session: &SessionId) -> anyhow::Result<
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )?;
     diagnosis.retries = db.query_row(
-        "SELECT COUNT(*) FROM entries e JOIN threads t ON t.id=e.thread WHERE t.session=?1 AND e.kind='recovery' AND e.text LIKE 'Model request interrupted%'",
+        "SELECT COUNT(*) FROM entries e JOIN threads t ON t.id=e.thread WHERE t.session=?1 AND e.kind='recovery' AND (e.text LIKE 'Model request interrupted%' OR e.text LIKE 'Model rejected earlier thinking%')",
         [session],
         |r| r.get(0),
     )?;
@@ -1129,12 +1129,18 @@ pub(crate) fn session_trace(
             ))
         })? {
             let (op_id, kind, text) = row?;
-            if kind == "recovery" && text.starts_with("Model request interrupted") {
-                thread_retries += 1;
+            if kind == "recovery" {
+                if text.starts_with("Model request interrupted")
+                    || text.starts_with("Model rejected earlier thinking")
+                {
+                    thread_retries += 1;
+                }
+                op_errors.entry(op_id).or_insert(text);
+            } else {
+                op_errors
+                    .entry(op_id)
+                    .or_insert_with(|| short_line(&text, 200));
             }
-            op_errors
-                .entry(op_id)
-                .or_insert_with(|| short_line(&text, 200));
         }
     }
 
@@ -1321,10 +1327,10 @@ pub(crate) fn session_trace(
                 if failed {
                     trace.failed_requests += 1;
                     turn_errors += 1;
-                    if error
-                        .as_deref()
-                        .is_some_and(|e| e.starts_with("Model request interrupted"))
-                    {
+                    if error.as_deref().is_some_and(|e| {
+                        e.starts_with("Model request interrupted")
+                            || e.starts_with("Model rejected earlier thinking")
+                    }) {
                         turn_retries += 1;
                     }
                 }
@@ -1408,7 +1414,7 @@ pub(crate) fn session_trace(
                     cache_read_tokens: op.cache_read_tokens,
                     cache_write_tokens: op.cache_write_tokens,
                     output_tokens: op.output_tokens,
-                    error: error.clone(),
+                    error: error.as_deref().map(|text| short_line(text, 200)),
                 });
 
                 spans.push(TraceSpan {

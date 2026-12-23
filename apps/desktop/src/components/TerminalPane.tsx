@@ -4,6 +4,7 @@ import { Terminal as XTerm, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { api } from "../api/tauri";
+import { themeMode, type Palette } from "../utils/themes";
 
 export interface TerminalSnapshot {
   tabId: string;
@@ -22,7 +23,7 @@ interface TerminalPaneProps {
   title: string;
   workspace: string;
   hostId?: string;
-  theme: "dark" | "light";
+  theme: Palette;
   visible: boolean;
   onTitleChange?: (shellName: string) => void;
   onRegisterHandle?: (tabId: string, handle: TerminalPaneHandle | null) => void;
@@ -76,6 +77,21 @@ const LIGHT_THEME: ITheme = {
   brightCyan: "#06b6d4",
   brightWhite: "#0f172a",
 };
+
+function terminalTheme(palette: Palette): ITheme {
+  if (palette === "dark") return DARK_THEME;
+  if (palette === "light") return LIGHT_THEME;
+  const style = getComputedStyle(document.documentElement);
+  const token = (name: string) => style.getPropertyValue(name).trim();
+  return {
+    ...(themeMode(palette) === "light" ? LIGHT_THEME : DARK_THEME),
+    background: token("--bg-canvas"),
+    foreground: token("--text"),
+    cursor: token("--terminal-cursor") || token("--accent-text"),
+    cursorAccent: token("--bg-canvas"),
+    selectionBackground: token("--terminal-selection") || token("--focus-ring"),
+  };
+}
 
 const IS_MAC =
   typeof navigator !== "undefined" &&
@@ -236,7 +252,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       lineHeight: 1.38,
       cursorBlink: true,
       scrollback: 5000,
-      theme: theme === "dark" ? DARK_THEME : LIGHT_THEME,
+      theme: terminalTheme(theme),
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
@@ -428,10 +444,10 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [workspace, hostId, spawnNonce]);
 
-  // React to light/dark theme flips without restarting shell
+  // Update the palette without restarting the shell.
   useEffect(() => {
     if (termRef.current) {
-      termRef.current.options.theme = theme === "dark" ? DARK_THEME : LIGHT_THEME;
+      termRef.current.options.theme = terminalTheme(theme);
     }
   }, [theme]);
 

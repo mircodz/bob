@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { Palette } from "../utils/themes";
 import {
   FileDiff,
   FolderTree,
@@ -63,7 +64,7 @@ interface RightWorkbenchProps {
   visible: boolean;
   workspace: string;
   hostId?: string;
-  theme: "dark" | "light";
+  theme: Palette;
   tabs: WorkbenchTab[];
   activeTabId: string | null;
   onSelectTab: (id: string | null) => void;

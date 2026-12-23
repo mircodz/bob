@@ -1083,8 +1083,8 @@ export const api = {
       handler(event.payload)
     ),
 
-  syncWindowTheme: (theme: "dark" | "light") =>
-    invoke<void>("sync_window_theme", { theme }),
+  syncWindowTheme: (theme: "dark" | "light" | "system", background: number[]) =>
+    invoke<void>("sync_window_theme", { theme, background }),
 
   windowMinimize: () => invoke<void>("window_minimize"),
 

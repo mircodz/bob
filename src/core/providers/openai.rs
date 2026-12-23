@@ -158,10 +158,10 @@ impl OpenAiProvider {
     }
 
     fn label(&self) -> &'static str {
-        if self.dialect == Dialect::DeepSeek {
-            "deepseek"
-        } else {
-            "openai"
+        match self.dialect {
+            Dialect::OpenAi => "openai",
+            Dialect::DeepSeek => "deepseek",
+            Dialect::Copilot => "copilot",
         }
     }
 
@@ -443,7 +443,7 @@ impl Provider for OpenAiProvider {
                             if let Some(args) = tc["function"].get("arguments") {
                                 let Some(args) = args.as_str() else {
                                     protocol_error = Some(format!(
-                                        "openai: arguments for {} must be a JSON string",
+                                        "{label}: arguments for {} must be a JSON string",
                                         entry.1
                                     ));
                                     return ControlFlow::Break(());
@@ -982,6 +982,8 @@ mod tests {
                 Arc::new(crate::core::auth::StaticKey("test".into())),
             );
             let copilot = openai.clone().with_copilot_dialect();
+            assert_eq!(openai.name(), "openai");
+            assert_eq!(copilot.name(), "copilot");
             let assistant = |provider: &OpenAiProvider, signature: &str| {
                 let message = Message {
                     role: Role::Assistant,

@@ -76,8 +76,9 @@ impl Catalog {
                 return true;
             }
             if let Some(binding) = incoming.remove(&existing.info.id) {
-                // Keep the initialized client when its limits didn't change.
-                if binding.info.context_window != existing.info.context_window
+                // Endpoint and reasoning capabilities can change independently of token limits.
+                if binding.copilot_limits() != existing.copilot_limits()
+                    || binding.info.context_window != existing.info.context_window
                     || binding.capabilities.max_input_tokens
                         != existing.capabilities.max_input_tokens
                     || binding.capabilities.max_output_tokens
@@ -269,7 +270,9 @@ impl ProviderService {
                     .iter_mut()
                     .find(|m| m.info.id == binding.info.id)
                 {
-                    if existing.provider.get().is_none() && binding.provider.get().is_some() {
+                    if binding.copilot_limits() != existing.copilot_limits()
+                        || (existing.provider.get().is_none() && binding.provider.get().is_some())
+                    {
                         *existing = binding;
                     }
                 } else {
@@ -464,9 +467,13 @@ mod tests {
     use std::time::Duration;
     use tokio::sync::{mpsc, Notify, OnceCell};
 
+    fn copilot_binding(limits: &ModelLimits) -> Result<ModelBinding> {
+        catalog::copilot_binding(Arc::from([limits.clone()]), 0)
+    }
+
     #[test]
     fn copilot_bindings_use_advertised_limits_not_family_guesses() {
-        let binding = catalog::copilot_binding(&ModelLimits {
+        let binding = copilot_binding(&ModelLimits {
             id: "m".into(),
             max_context_window_tokens: Some(12345),
             max_prompt_tokens: Some(12000),
@@ -478,7 +485,7 @@ mod tests {
         assert_eq!(binding.info.context_window, 12345);
         assert_eq!(binding.capabilities.max_input_tokens, Some(12000));
         assert_eq!(binding.capabilities.max_output_tokens, 1000);
-        assert!(catalog::copilot_binding(&ModelLimits {
+        assert!(copilot_binding(&ModelLimits {
             id: "no-limit".into(),
             ..Default::default()
         })
@@ -579,7 +586,7 @@ mod tests {
             max_output_tokens: Some(2000),
             ..Default::default()
         };
-        let mut binding = catalog::copilot_binding(&limits).unwrap();
+        let mut binding = copilot_binding(&limits).unwrap();
         binding.provider = OnceCell::new_with(Some(leaf.clone() as Arc<dyn Provider>));
         let info = binding.info.clone();
         let request = RequestSpec {

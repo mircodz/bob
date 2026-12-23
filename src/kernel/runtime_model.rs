@@ -335,8 +335,12 @@ impl Actor {
         let mut bytes = 0;
         let mut over = false;
         let mut message_ids = Vec::new();
-        let mut history =
-            crate::kernel::context::HistoryProjection::new(&self.store.db, thread, &spec.model.id)?;
+        let mut history = crate::kernel::context::HistoryProjection::new(
+            &self.store.db,
+            thread,
+            &spec.model.id,
+            &crate::kernel::context::thinking_prefix(&spec)?,
+        )?;
         loop {
             let row:Option<(i64,String)>=self.store.db.query_row("SELECT ordinal,model FROM working WHERE thread=?1 AND ordinal>?2 ORDER BY ordinal LIMIT 1",params![thread,cursor],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
             let Some((ordinal, id)) = row else { break };
@@ -487,6 +491,9 @@ impl Actor {
         let input = encode(&json!({
             "manifest": manifest,
             "model": spec.model.id,
+            "thinking_prefix": crate::kernel::context::thinking_prefix(&spec)?,
+            "replayed_thinking": spec.messages.iter().filter(|m| m.role == Role::Assistant)
+                .flat_map(|m| &m.content).any(crate::kernel::context::bound_thinking),
             "context_window": spec.model.context_window,
             "max_tokens": spec.max_tokens,
             "next": next,
@@ -980,6 +987,16 @@ pub(super) fn retry_model_with_hint(
     retry_after_ms: Option<u64>,
 ) -> anyhow::Result<bool> {
     let (run,thread,name,input,retries):(String,String,String,String,u32)=tx.query_row("SELECT o.run,o.thread,o.name,o.input,r.retry_count FROM operations o JOIN runs r ON r.id=o.run WHERE o.id=?1",[operation],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
+    if failure == ModelFailureKind::ThinkingBinding && name != "compact" {
+        // The failed operation fences all older signatures, including on reopen.
+        // A rebuilt request contains none, so another rejection cannot loop.
+        return Ok(tx.execute(
+            "UPDATE operations SET input=json_set(input,'$.thinking_rejected',1)
+             WHERE id=?1 AND name='model' AND state='failed'
+             AND json_extract(input,'$.replayed_thinking')=1",
+            [operation],
+        )? == 1);
+    }
     if name == "compact" {
         let raw: Option<String> = tx
             .query_row(

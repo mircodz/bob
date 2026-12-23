@@ -25,6 +25,7 @@ interface SessionDiagnosticsViewProps {
   sessionId: string | null;
   sessionTitle?: string | null;
   initialThreadId?: string | null;
+  initialOperationId?: string;
 }
 
 type TurnFilter = "all" | "slow" | "issues";
@@ -38,7 +39,10 @@ export const SessionDiagnosticsView: React.FC<SessionDiagnosticsViewProps> = ({
   sessionId,
   sessionTitle,
   initialThreadId,
+  initialOperationId,
 }) => {
+  const targetOperation = useRef(initialOperationId);
+  const inspectorRef = useRef<HTMLDivElement>(null);
   const [threadOverride, setThreadOverride] = useState<{
     sessionId: string | null;
     threadId: string;
@@ -82,21 +86,21 @@ export const SessionDiagnosticsView: React.FC<SessionDiagnosticsViewProps> = ({
       const next = await api.getSessionTrace(sessionId, effectiveThreadId);
       if (traceReqIdRef.current !== reqId) return;
       setTrace(next);
-      setExpandedTurns(new Set());
-      // Auto-select latest model span so the inspector starts populated.
+      const target = targetOperation.current;
       let picked: { turnIndex: number; span: TraceSpan } | null = null;
       for (let i = next.turns.length - 1; i >= 0 && !picked; i--) {
         const turn = next.turns[i];
         for (let j = turn.spans.length - 1; j >= 0; j--) {
-          if (turn.spans[j].kind !== "tool") {
+          if (target ? turn.spans[j].operation_id === target : turn.spans[j].kind !== "tool") {
             picked = { turnIndex: turn.index, span: turn.spans[j] };
             break;
           }
         }
-        if (!picked && turn.spans.length > 0) {
+        if (!target && !picked && turn.spans.length > 0) {
           picked = { turnIndex: turn.index, span: turn.spans[turn.spans.length - 1] };
         }
       }
+      setExpandedTurns(new Set(target && picked ? [picked.turnIndex] : []));
       setSelectedSpan(picked);
       setShowManifest(false);
       setManifest(null);
@@ -117,7 +121,14 @@ export const SessionDiagnosticsView: React.FC<SessionDiagnosticsViewProps> = ({
     void loadTrace();
   }, [loadTrace]);
 
+  useEffect(() => {
+    if (selectedSpan && selectedSpan.span.operation_id === targetOperation.current) {
+      inspectorRef.current?.scrollIntoView({ block: "start" });
+    }
+  }, [selectedSpan]);
+
   const handleSelectSpan = useCallback((turnIndex: number, span: TraceSpan) => {
+    targetOperation.current = undefined;
     manifestReqIdRef.current += 1;
     setSelectedSpan({ turnIndex, span });
     setShowManifest(false);
@@ -354,6 +365,9 @@ export const SessionDiagnosticsView: React.FC<SessionDiagnosticsViewProps> = ({
             {trace.total_tool_calls} tools
             {trace.database_bytes > 0 ? ` · db ${formatBytes(trace.database_bytes)}` : ""}
           </div>
+          {targetOperation.current && !selectedSpan && (
+            <div role="status">The requested operation is not in this trace.</div>
+          )}
         </div>
 
         <div className="diag-head-actions">
@@ -361,7 +375,12 @@ export const SessionDiagnosticsView: React.FC<SessionDiagnosticsViewProps> = ({
             <select
               className="diag-thread-select mono"
               value={trace.thread_id}
-              onChange={(e) => setThreadOverride({ sessionId, threadId: e.target.value })}
+              onChange={(e) => {
+                targetOperation.current = undefined;
+                setSelectedSpan(null);
+                setTrace(null);
+                setThreadOverride({ sessionId, threadId: e.target.value });
+              }}
               title="Switch inspected thread (root or subagent)"
             >
               {trace.threads.map((t) => (
@@ -756,7 +775,7 @@ export const SessionDiagnosticsView: React.FC<SessionDiagnosticsViewProps> = ({
 
         {/* Quick Inspector for Selected Span */}
         {selectedSpan && (
-          <div className="wf-inspector">
+          <div className="wf-inspector" ref={inspectorRef}>
             <div className="wf-inspector-top">
               <div className="wf-inspector-title mono">
                 {selectedSpan.span.kind === "tool"

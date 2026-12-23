@@ -39,6 +39,7 @@ import {
   formatToolTitle,
   isEntryVisible,
   isFullContrastNotice,
+  isProviderRetry,
   parseChildReportAlert,
   resolveAgentThread,
   summarizeToolGroup,
@@ -119,6 +120,7 @@ interface TranscriptViewProps {
   threadId: string;
   threads?: ThreadSummary[];
   onSelectThread?: (threadId: string) => void;
+  onOpenDiagnostics?: (threadId: string, operationId: string) => void;
   liveAttempt: LiveAttemptDto | null;
   isBusy: boolean;
   isStopping: boolean;
@@ -283,10 +285,7 @@ function itemMatchesFilter(item: DisplayItem, filter: FindFilter): boolean {
 
 function isRetryNotice(entry: Entry): boolean {
   if (entry.kind !== "notice" && entry.kind !== "recovery") return false;
-  return (
-    /retrying in \d+s/i.test(entry.text) ||
-    /transient provider failure/i.test(entry.text)
-  );
+  return isProviderRetry(entry.text);
 }
 
 function isThinkingOnly(entry: Entry): boolean {
@@ -320,13 +319,17 @@ function isCollapsibleTool(entry: Entry): boolean {
 }
 
 const RecoveryRow: React.FC<{
-  entry: Entry;
+  entry: Pick<Entry, "thread" | "operation" | "text">;
   count?: number;
-  initialOpen?: boolean;
-  onOpenChange?: (open: boolean) => void;
-}> = React.memo(({ entry, count = 1, initialOpen = false, onOpenChange }) => {
-  const [open, setOpen] = useState(initialOpen);
-  const parsed = useMemo(() => formatRecoveryNotice(entry.text), [entry.text]);
+  retrying?: boolean;
+  onOpenDiagnostics?: TranscriptViewProps["onOpenDiagnostics"];
+}> = React.memo(({ entry, count = 1, retrying, onOpenDiagnostics }) => {
+  const [open, setOpen] = useState(false);
+  const parsed = formatRecoveryNotice(entry.text, retrying);
+  const { thread, operation } = entry;
+  const inspect = parsed?.provider && operation && onOpenDiagnostics
+    ? () => onOpenDiagnostics(thread, operation)
+    : null;
 
   if (!parsed) {
     return (
@@ -340,24 +343,9 @@ const RecoveryRow: React.FC<{
     );
   }
 
-  const hasDetail = Boolean(parsed.detail && parsed.detail !== entry.text);
-
   return (
     <div className={`tool-row ${parsed.tone === "failed" ? "error" : ""}`}>
-      <button
-        type="button"
-        className="tool-head"
-        onClick={() => {
-          if (!hasDetail) return;
-          setOpen((v) => {
-            const next = !v;
-            onOpenChange?.(next);
-            return next;
-          });
-        }}
-        style={hasDetail ? undefined : { cursor: "default" }}
-        title={hasDetail ? "Click to inspect error details" : undefined}
-      >
+      <div className="tool-head">
         <div className="tool-head-left">
           <span className={`tool-bullet ${parsed.tone}`} />
           <span className="tool-verb">{parsed.title}</span>
@@ -368,17 +356,22 @@ const RecoveryRow: React.FC<{
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
           {count > 1 && <span className="recovery-attempt mono">attempt {count}</span>}
-          {hasDetail &&
-            (open ? (
-              <ChevronDown size={13} color="var(--text-3)" />
-            ) : (
-              <ChevronRight size={13} color="var(--text-3)" />
-            ))}
+          {(inspect || entry.text !== parsed.title) && (
+            <button
+              type="button"
+              className="btn-secondary"
+              style={{ height: 24, fontSize: 11.5 }}
+              onClick={inspect ?? (() => setOpen((v) => !v))}
+              aria-expanded={inspect ? undefined : open}
+            >
+              {inspect ? "Diagnostics" : open ? "Hide details" : "Details"}
+            </button>
+          )}
         </div>
-      </button>
-      {open && hasDetail && (
+      </div>
+      {!inspect && open && (
         <div className="tool-body">
-          <pre className="tool-output-pre">{parsed.detail}</pre>
+          <pre className="tool-output-pre">{entry.text}</pre>
         </div>
       )}
     </div>
@@ -1076,6 +1069,8 @@ interface VirtualRowItemProps {
   isRootThread: boolean;
   threads: ThreadSummary[];
   onSelectThread?: (threadId: string) => void;
+  onOpenDiagnostics?: TranscriptViewProps["onOpenDiagnostics"];
+  retrying: boolean;
   rowHighlightClass: string;
   isActiveFind: boolean;
   isJumpPulse: boolean;
@@ -1098,6 +1093,8 @@ const VirtualRowItem = React.memo<VirtualRowItemProps>(
     isRootThread,
     threads,
     onSelectThread,
+    onOpenDiagnostics,
+    retrying,
     rowHighlightClass,
     isActiveFind,
     isJumpPulse,
@@ -1144,8 +1141,8 @@ const VirtualRowItem = React.memo<VirtualRowItemProps>(
         <RecoveryRow
           entry={item.entry}
           count={item.count}
-          initialOpen={initialOpen}
-          onOpenChange={handleOpenChange}
+          retrying={retrying}
+          onOpenDiagnostics={onOpenDiagnostics}
         />
       );
     } else {
@@ -1214,12 +1211,15 @@ const VirtualRowItem = React.memo<VirtualRowItemProps>(
             onNavigateThread={onSelectThread}
           />
         );
-      } else if (entry.kind === "recovery") {
+      } else if (
+        entry.kind === "recovery" ||
+        (entry.kind === "notice" && formatRecoveryNotice(entry.text)?.provider)
+      ) {
         content = (
           <RecoveryRow
             entry={entry}
-            initialOpen={initialOpen}
-            onOpenChange={handleOpenChange}
+            retrying={retrying}
+            onOpenDiagnostics={onOpenDiagnostics}
           />
         );
       } else if (entry.kind === "agent_started" || isFullContrastNotice(entry)) {
@@ -1296,6 +1296,7 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
   threadId,
   threads = EMPTY_THREADS,
   onSelectThread,
+  onOpenDiagnostics,
   liveAttempt,
   isBusy,
   isStopping,
@@ -2228,6 +2229,8 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
                 isRootThread={isRootThread}
                 threads={threads}
                 onSelectThread={onSelectThread}
+                onOpenDiagnostics={onOpenDiagnostics}
+                retrying={isBusy && !isStopping && !hasMoreAfter && absIdx === items.length - 1}
                 rowHighlightClass={rowHighlightClass}
                 isActiveFind={isActiveFind}
                 isJumpPulse={isJumpPulse}
@@ -2296,9 +2299,15 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
 
                 {liveAttempt.text && <Markdown content={liveAttempt.text} />}
                 {liveAttempt.error && (
-                  <div style={{ color: "var(--red-text)", fontSize: 12.5 }}>
-                    {liveAttempt.error}
-                  </div>
+                  <RecoveryRow
+                    key={liveAttempt.operation}
+                    entry={{
+                      thread: liveAttempt.thread,
+                      operation: liveAttempt.operation,
+                      text: `Model request failed: ${liveAttempt.error}`,
+                    }}
+                    onOpenDiagnostics={onOpenDiagnostics}
+                  />
                 )}
               </div>
             )}

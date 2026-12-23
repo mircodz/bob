@@ -521,7 +521,13 @@ async fn model_switch_projects_checkpoint_tail_without_rewriting_history() {
         db.execute(
             "INSERT INTO operations(id,run,thread,name,kind,input,state,result)
              VALUES(?1,?2,?3,'model','model',?4,'done',?5)",
-            params![op, run, thread, json!({"model":model}).to_string(), result],
+            params![
+                op,
+                run,
+                thread,
+                json!({"model":model,"thinking_prefix":"A"}).to_string(),
+                result
+            ],
         )
         .unwrap();
         entry(
@@ -592,11 +598,17 @@ async fn model_switch_projects_checkpoint_tail_without_rewriting_history() {
         },
     )
     .unwrap();
-    let mut same = crate::kernel::context::HistoryProjection::new(db, thread, "old").unwrap();
+    let mut same = crate::kernel::context::HistoryProjection::new(db, thread, "old", "A").unwrap();
     let mut message = load_message(db, &original).unwrap();
     assert!(same.project(&original, &mut message));
     assert_eq!(message.content.len(), 5);
-    let mut back = crate::kernel::context::HistoryProjection::new(db, thread, "test").unwrap();
+    let mut changed =
+        crate::kernel::context::HistoryProjection::new(db, thread, "old", "B").unwrap();
+    assert!(!changed.project(&original, &mut message));
+    assert!(
+        matches!(&message.content[..], [ContentBlock::ReasoningItem { .. }, ContentBlock::Text { .. }, ContentBlock::ToolUse { id, .. }] if id == "foreign:1")
+    );
+    let mut back = crate::kernel::context::HistoryProjection::new(db, thread, "test", "A").unwrap();
     let mut message = load_message(db, &earlier).unwrap();
     assert!(!back.project(&earlier, &mut message));
     assert_eq!(message.content.len(), 1);

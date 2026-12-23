@@ -1,18 +1,27 @@
 //! Anthropic Messages API with prompt caching.
 
+use crate::core::auth::AuthProvider;
 use crate::core::providers::codec::BlockWire;
-use crate::core::providers::provider::{Provider, StreamTimeouts};
+use crate::core::providers::provider::{
+    context_window_for, has_status_code, send_once, Provider, StreamTimeouts,
+};
 use crate::core::providers::sse::{parse_provider_sse, SseEvent};
 use crate::core::types::*;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
+use std::sync::Arc;
 use tokio::sync::mpsc;
 
 const API_URL: &str = "https://api.anthropic.com/v1/messages";
 const API_VERSION: &str = "2023-06-01";
 const OAUTH_BETA: &str = "oauth-2025-04-20";
+const INTERLEAVED_BETA: &str = "interleaved-thinking-2025-05-14";
+const BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
+
+#[cfg(test)]
+mod copilot_tests;
 
 /// Prefer stored OAuth over `ANTHROPIC_API_KEY`.
 pub(crate) async fn create_with_options(
@@ -28,7 +37,12 @@ pub(crate) async fn create_with_options(
 enum AuthMode {
     ApiKey(String),
     /// Subscription OAuth requires Bearer auth and the OAuth beta header.
-    Oauth(std::sync::Arc<dyn crate::core::auth::AuthProvider>),
+    Oauth(Arc<dyn AuthProvider>),
+    Copilot {
+        source: Arc<dyn AuthProvider>,
+        window: Option<usize>,
+        efforts: Vec<String>,
+    },
 }
 
 #[derive(Clone)]
@@ -58,19 +72,7 @@ impl AnthropicProvider {
         if api_key.is_empty() {
             anyhow::bail!("no Anthropic auth — sign in with Claude or set an Anthropic API key");
         }
-        let base_url = match stored_base_url {
-            Some(url) => {
-                let trimmed = url.trim_end_matches('/');
-                if trimmed.ends_with("/messages") {
-                    trimmed.to_string()
-                } else if trimmed.ends_with("/v1") {
-                    format!("{trimmed}/messages")
-                } else {
-                    format!("{trimmed}/v1/messages")
-                }
-            }
-            None => API_URL.to_string(),
-        };
+        let base_url = messages_url(stored_base_url.as_deref().unwrap_or(API_URL));
         Ok(AnthropicProvider {
             auth: AuthMode::ApiKey(api_key),
             model: model.unwrap_or_else(|| "claude-sonnet-4-5-20250929".to_string()),
@@ -80,167 +82,198 @@ impl AnthropicProvider {
         })
     }
 
+    pub(super) fn for_copilot(
+        model: String,
+        api_base: String,
+        source: Arc<dyn AuthProvider>,
+        window: Option<usize>,
+        efforts: Vec<String>,
+        timeouts: StreamTimeouts,
+    ) -> Self {
+        Self {
+            auth: AuthMode::Copilot {
+                source,
+                window,
+                efforts,
+            },
+            model,
+            base_url: messages_url(&api_base),
+            client: super::openai::http_client(),
+            timeouts,
+        }
+    }
+
     pub fn with_stream_timeouts(mut self, timeouts: StreamTimeouts) -> Self {
         self.timeouts = timeouts;
         self
     }
 
     fn build_body(&self, opts: &GenerateOptions, stream: bool) -> Value {
-        let cache = opts.cache;
-        let cc = json!({ "cache_control": { "type": "ephemeral" } });
-
-        // System prompt as text blocks so we can attach a cache breakpoint before the
-        // per-thread `# Session identity` tail (keeping prefix caches hot across subagents).
-        const IDENTITY_MARKER: &str = "\n\n# Session identity\n";
-        let system = opts.system.as_ref().map(|s| {
-            if cache {
-                if let Some(pos) = s.rfind(IDENTITY_MARKER) {
-                    let (prefix, tail) = s.split_at(pos);
-                    if !prefix.is_empty() {
-                        let mut static_block = json!({ "type": "text", "text": prefix });
-                        merge_into(&mut static_block, &cc);
-                        let tail_block = json!({ "type": "text", "text": tail });
-                        return json!([static_block, tail_block]);
-                    }
-                }
-            }
-            let mut block = json!({ "type": "text", "text": s });
-            if cache {
-                merge_into(&mut block, &cc);
-            }
-            json!([block])
+        let max_tokens = opts.max_tokens.unwrap_or_else(|| {
+            crate::core::providers::provider::max_output_tokens_for(&self.model)
         });
-
-        // Tools: cache the whole set by marking the LAST tool.
-        let n_tools = opts.tools.len();
-        let tools: Vec<Value> = opts
+        let mut tools: Vec<_> = opts
             .tools
             .iter()
-            .enumerate()
-            .map(|(i, t)| {
-                let mut v = json!({
+            .map(|t| {
+                json!({
                     "name": t.name,
                     "description": t.description,
                     "input_schema": t.input_schema,
-                });
-                if cache && i == n_tools - 1 {
-                    merge_into(&mut v, &cc);
-                }
-                v
+                })
             })
             .collect();
-
-        // History: cache the growing prefix by marking the last block of the
-        // second-to-last message.
-        let mut messages: Vec<Value> = opts.messages.iter().map(to_api_message).collect();
-        if cache && messages.len() >= 2 {
-            let idx = messages.len() - 2;
-            if let Some(blocks) = messages[idx]
-                .get_mut("content")
-                .and_then(|c| c.as_array_mut())
+        let mut messages = api_messages(&opts.messages);
+        if opts.cache {
+            if let Some(tool) = tools.last_mut() {
+                mark_cached(tool);
+            }
+            // Cache the prefix before the newest turn, never a signed block.
+            if let Some(block) = messages
+                .iter_mut()
+                .rev()
+                .nth(1)
+                .and_then(|m| m["content"].as_array_mut())
+                .and_then(|blocks| blocks.last_mut())
             {
-                if let Some(last) = blocks.last_mut() {
-                    merge_into(last, &cc);
-                }
+                mark_cached(block);
             }
         }
 
         let mut body = json!({
             "model": self.model,
-            "max_tokens": opts.max_tokens.unwrap_or_else(|| {
-                crate::core::providers::provider::max_output_tokens_for(&self.model)
-            }),
+            "max_tokens": max_tokens,
             "stream": stream,
-            "messages": messages,
-            "tools": tools,
         });
-        // Extended thinking. When enabled, max_tokens must exceed the budget and
-        // temperature must be unset (the API requires temperature=1 with thinking).
-        if let Some(budget) = opts.reasoning.thinking_budget() {
-            body["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
-            let floor = budget + 4096;
-            if body["max_tokens"].as_u64().unwrap_or(0) < floor as u64 {
-                body["max_tokens"] = json!(floor);
+        body["messages"] = Value::Array(messages);
+        body["tools"] = Value::Array(tools);
+        if let Some(system) = &opts.system {
+            body["system"] = system_blocks(system, opts.cache);
+        }
+        self.apply_reasoning(&mut body, opts, max_tokens);
+        body
+    }
+
+    fn apply_reasoning(&self, body: &mut Value, opts: &GenerateOptions, max_tokens: u32) {
+        let version = claude_version(&self.model);
+        if version >= (4, 6) {
+            if opts.reasoning != ReasoningEffort::Off {
+                body["thinking"] = json!({"type":"adaptive", "display":"summarized"});
+                if version >= (5, 1) {
+                    body["thinking"]["block_binding"] =
+                        json!({"prefix_mismatch_behavior":"drop_block"});
+                }
+                let efforts = match &self.auth {
+                    AuthMode::Copilot { efforts, .. } => efforts.as_slice(),
+                    _ => &[],
+                };
+                let effort = adaptive_effort(opts.reasoning, efforts);
+                body["output_config"] = json!({"effort": effort});
+            }
+        } else if let Some(budget) = opts.reasoning.thinking_budget() {
+            // The kernel has already reserved the output allowance against the context window.
+            if max_tokens > 1024 {
+                let budget = budget.min(max_tokens.saturating_sub(4096).max(1024));
+                body["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
             }
         } else if let Some(t) = opts.temperature {
             body["temperature"] = json!(t);
         }
-        if let Some(s) = system {
-            body["system"] = s;
-        }
-        body
     }
 
-    async fn apply_auth(
+    async fn authorized(
         &self,
-        req: reqwest::RequestBuilder,
-    ) -> anyhow::Result<reqwest::RequestBuilder> {
-        Ok(match &self.auth {
-            AuthMode::ApiKey(key) => req.header("x-api-key", key),
-            AuthMode::Oauth(source) => {
-                let token = source.token().await?;
-                req.header("authorization", format!("Bearer {}", token))
-                    .header("anthropic-beta", OAUTH_BETA)
+        mut req: reqwest::RequestBuilder,
+        body: Option<&Value>,
+    ) -> anyhow::Result<(reqwest::RequestBuilder, Option<String>)> {
+        let mut betas = Vec::new();
+        let token = match &self.auth {
+            AuthMode::ApiKey(key) => {
+                req = req.header("x-api-key", key);
+                None
             }
-        })
+            AuthMode::Oauth(source) => {
+                betas.push(OAUTH_BETA);
+                Some(source.token().await?)
+            }
+            AuthMode::Copilot { source, .. } => {
+                for (key, value) in source.extra_headers() {
+                    req = req.header(key, value);
+                }
+                if let Some(body) = body {
+                    betas.push(INTERLEAVED_BETA);
+                    if body["messages"].as_array().into_iter().flatten().any(|m| {
+                        m["content"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|b| b["type"] == "image")
+                    }) {
+                        req = req.header("copilot-vision-request", "true");
+                    }
+                }
+                Some(source.token().await?)
+            }
+        };
+        if let Some(token) = &token {
+            req = req.bearer_auth(token);
+        }
+        if body.is_some_and(|b| b["thinking"].get("block_binding").is_some()) {
+            betas.push(BINDING_BETA);
+        }
+        if !betas.is_empty() {
+            req = req.header("anthropic-beta", betas.join(","));
+        }
+        Ok((req, token))
     }
 
-    #[cfg(test)]
-    async fn request(&self, body: Value) -> anyhow::Result<reqwest::RequestBuilder> {
+    async fn request(
+        &self,
+        body: &Value,
+    ) -> anyhow::Result<(reqwest::RequestBuilder, Option<String>)> {
         let req = self
             .client
             .post(&self.base_url)
-            .header("content-type", "application/json")
-            .header("anthropic-version", API_VERSION);
-        Ok(self.apply_auth(req).await?.json(&body))
+            .header("anthropic-version", API_VERSION)
+            .json(body);
+        self.authorized(req, Some(body)).await
     }
 
     async fn send_authed(&self, body: &Value) -> anyhow::Result<reqwest::Response> {
-        let base = || {
-            self.client
-                .post(&self.base_url)
-                .header("content-type", "application/json")
-                .header("anthropic-version", API_VERSION)
-                .json(body)
-        };
-        match &self.auth {
-            AuthMode::ApiKey(key) => {
-                crate::core::providers::provider::send_once(
-                    base().header("x-api-key", key),
-                    "anthropic",
-                )
-                .await
-            }
-            AuthMode::Oauth(source) => {
-                let token = source.token().await?;
-                let req = base()
-                    .header("authorization", format!("Bearer {}", token))
-                    .header("anthropic-beta", OAUTH_BETA);
-                match crate::core::providers::provider::send_once(req, "anthropic").await {
-                    Ok(res) => Ok(res),
-                    Err(error)
-                        if crate::core::providers::provider::has_status_code(
-                            &format!("{error:#}").to_ascii_lowercase(),
-                            "401",
-                        ) && source.invalidate(&token).await =>
-                    {
-                        let fresh = source.token().await?;
-                        let retry = base()
-                            .header("authorization", format!("Bearer {}", fresh))
-                            .header("anthropic-beta", OAUTH_BETA);
-                        crate::core::providers::provider::send_once(retry, "anthropic").await
-                    }
-                    Err(error) => Err(error),
-                }
+        let (req, token) = self.request(body).await?;
+        let result = send_once(req, self.name()).await;
+        if let (Err(error), Some(token)) = (&result, token) {
+            let source = match &self.auth {
+                AuthMode::Oauth(source) | AuthMode::Copilot { source, .. } => source,
+                AuthMode::ApiKey(_) => return result,
+            };
+            if has_status_code(&format!("{error:#}").to_ascii_lowercase(), "401")
+                && source.invalidate(&token).await
+            {
+                return send_once(self.request(body).await?.0, self.name()).await;
             }
         }
+        result
     }
 }
 
 #[async_trait]
 impl Provider for AnthropicProvider {
     fn name(&self) -> &str {
-        "anthropic"
+        if matches!(self.auth, AuthMode::Copilot { .. }) {
+            "copilot"
+        } else {
+            "anthropic"
+        }
+    }
+    fn context_window(&self) -> usize {
+        match &self.auth {
+            AuthMode::Copilot {
+                window: Some(window),
+                ..
+            } => *window,
+            _ => context_window_for(&self.model),
+        }
     }
     fn model(&self) -> &str {
         &self.model
@@ -445,7 +478,7 @@ impl Provider for AnthropicProvider {
                         "error" => {
                             stopped = true;
                             let _ = tx.send(StreamEvent::Error {
-                                message: format!("anthropic: {}", data["error"]),
+                                message: format!("{}: {}", provider.name(), data["error"]),
                             });
                         }
                         _ => {}
@@ -465,8 +498,8 @@ impl Provider for AnthropicProvider {
             };
             if !stopped {
                 let message = match sse {
-                    Err(error) => format!("anthropic stream ended: {error:#}"),
-                    Ok(_) => "anthropic stream ended without message_stop".into(),
+                    Err(error) => format!("{} stream ended: {error:#}", provider.name()),
+                    Ok(_) => format!("{} stream ended without message_stop", provider.name()),
                 };
                 let _ = tx.send(StreamEvent::Error { message });
             }
@@ -478,12 +511,24 @@ impl Provider for AnthropicProvider {
     async fn list_models_detailed(
         &self,
     ) -> anyhow::Result<Vec<crate::core::providers::provider::ModelEntry>> {
+        if let AuthMode::Copilot { source, .. } = &self.auth {
+            let base = self.base_url.trim_end_matches("/v1/messages");
+            let limits =
+                crate::core::auth::copilot::fetch_model_limits(&source.token().await?, base).await;
+            return Ok(limits
+                .into_iter()
+                .map(|m| super::provider::ModelEntry {
+                    id: m.id,
+                    context_window: m.max_prompt_tokens.or(m.max_context_window_tokens),
+                })
+                .collect());
+        }
         let url = self.base_url.replace("/messages", "/models");
         let req = self
             .client
             .get(&url)
             .header("anthropic-version", API_VERSION);
-        let res = self.apply_auth(req).await?.send().await?;
+        let res = self.authorized(req, None).await?.0.send().await?;
         if !res.status().is_success() {
             anyhow::bail!(
                 "models {}: {}",
@@ -513,6 +558,56 @@ impl Provider for AnthropicProvider {
             })
             .collect())
     }
+}
+
+fn messages_url(base: &str) -> String {
+    let base = base.trim_end_matches('/');
+    if base.ends_with("/messages") {
+        base.to_owned()
+    } else if base.ends_with("/v1") {
+        format!("{base}/messages")
+    } else {
+        format!("{base}/v1/messages")
+    }
+}
+
+// Copilot uses dotted versions; Anthropic uses dashes and may append a snapshot date.
+fn claude_version(model: &str) -> (u8, u8) {
+    let model = model.to_ascii_lowercase();
+    let Some((_, version)) = model
+        .strip_prefix("claude-")
+        .and_then(|s| s.split_once('-'))
+    else {
+        return (0, 0);
+    };
+    let mut parts = version.split(['.', '-']);
+    let major = parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_default();
+    let minor = parts
+        .next()
+        .filter(|s| s.len() <= 2)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_default();
+    (major, minor)
+}
+
+fn adaptive_effort(effort: ReasoningEffort, advertised: &[String]) -> &str {
+    let requested = effort.label();
+    if advertised.is_empty() {
+        return effort.as_str().unwrap_or("high");
+    }
+    let levels = ["low", "medium", "high", "xhigh", "max"];
+    let eligible = |level: &&str| advertised.iter().any(|s| s == *level);
+    let target = levels.iter().position(|s| *s == requested).unwrap_or(2);
+    levels[..=target]
+        .iter()
+        .rev()
+        .copied()
+        .find(eligible)
+        .or_else(|| levels.into_iter().find(eligible))
+        .unwrap_or("high")
 }
 
 fn ensure_len(blocks: &mut Vec<Option<ContentBlock>>, tool_json: &mut Vec<String>, idx: usize) {
@@ -553,30 +648,60 @@ fn finalize(
     })
 }
 
-fn merge_into(target: &mut Value, extra: &Value) {
-    if let (Some(t), Some(e)) = (target.as_object_mut(), extra.as_object()) {
-        for (k, v) in e {
-            t.insert(k.clone(), v.clone());
-        }
+fn mark_cached(block: &mut Value) {
+    if !matches!(
+        block["type"].as_str(),
+        Some("thinking" | "redacted_thinking")
+    ) {
+        block["cache_control"] = json!({"type": "ephemeral"});
     }
+}
+
+fn system_blocks(system: &str, cache: bool) -> Value {
+    // Keep per-thread identity outside the shared cache prefix.
+    const IDENTITY: &str = "\n\n# Session identity\n";
+    let split = system.rfind(IDENTITY).filter(|&i| cache && i > 0);
+    let (prefix, tail) = system.split_at(split.unwrap_or(system.len()));
+    let mut block = json!({"type": "text", "text": prefix});
+    if cache {
+        mark_cached(&mut block);
+    }
+    let mut blocks = vec![block];
+    if !tail.is_empty() {
+        blocks.push(json!({"type": "text", "text": tail}));
+    }
+    Value::Array(blocks)
 }
 
 fn map_stop_reason(reason: &str) -> StopReason {
     crate::core::providers::codec::map_stop_reason(reason)
 }
 
-fn to_api_message(m: &Message) -> Value {
-    let role = match m.role {
+fn api_messages(history: &[Message]) -> Vec<Value> {
+    // Anthropic requires all parallel tool results together in the next user turn.
+    history
+        .chunk_by(|a, b| a.role == Role::Tool && b.role == Role::Tool)
+        .filter_map(to_api_message)
+        .collect()
+}
+
+fn to_api_message(group: &[Message]) -> Option<Value> {
+    let role = match group.first()?.role {
         Role::System => "system",
         Role::User | Role::Tool => "user",
         Role::Assistant => "assistant",
     };
-    let content: Vec<Value> = m
-        .content
+    let content: Vec<Value> = group
         .iter()
+        .flat_map(|m| &m.content)
         .filter_map(|b| block_to_wire(b).into_value())
         .collect();
-    json!({ "role": role, "content": content })
+    if content.is_empty() {
+        return None;
+    }
+    let mut message = json!({"role": role});
+    message["content"] = Value::Array(content);
+    Some(message)
 }
 
 fn block_to_wire(b: &ContentBlock) -> BlockWire {
@@ -663,9 +788,10 @@ mod tests {
                         ..Default::default()
                     };
                     let request = provider
-                        .request(provider.build_body(&opts, stream))
+                        .request(&provider.build_body(&opts, stream))
                         .await
                         .unwrap()
+                        .0
                         .build()
                         .unwrap();
                     assert_eq!(request.url().as_str(), API_URL);
@@ -698,7 +824,7 @@ mod tests {
                     },
                 ],
             };
-            let v = to_api_message(&msg);
+            let v = to_api_message(&[msg]).unwrap();
             let blocks = v["content"].as_array().unwrap();
             assert_eq!(blocks[0]["type"], "thinking");
             assert_eq!(blocks[0]["thinking"], "let me reason");
@@ -720,7 +846,7 @@ mod tests {
                     },
                 ],
             };
-            let v = to_api_message(&msg);
+            let v = to_api_message(&[msg]).unwrap();
             let blocks = v["content"].as_array().unwrap();
             assert_eq!(blocks.len(), 1);
             assert_eq!(blocks[0]["type"], "text");
@@ -739,7 +865,7 @@ mod tests {
                     },
                 ],
             };
-            let v = to_api_message(&msg);
+            let v = to_api_message(&[msg]).unwrap();
             let blocks = v["content"].as_array().unwrap();
             assert_eq!(blocks.len(), 1);
             assert_eq!(blocks[0]["type"], "text");
@@ -768,14 +894,13 @@ mod tests {
                     }
                     ContentBlock::ReasoningItem { .. } => None,
                 };
-                let expected_content: Vec<Value> = expected.into_iter().collect();
                 let message = Message {
                     role: Role::Assistant,
                     content: vec![block],
                 };
                 assert_eq!(
-                    to_api_message(&message),
-                    json!({"role":"assistant","content":expected_content})
+                    to_api_message(&[message]),
+                    expected.map(|block| json!({"role":"assistant","content":[block]}))
                 );
             }
         }
@@ -791,21 +916,28 @@ mod tests {
         }
 
         #[test]
-        fn thinking_budget_sets_a_floor_without_lowering_explicit_caps() {
-            let provider = request_provider();
+        fn thinking_budget_respects_explicit_caps() {
+            let mut provider = request_provider();
             assert_eq!(
                 provider.build_body(&GenerateOptions::default(), false),
                 json!({
                     "model":"claude-sonnet-5","max_tokens":64000,"stream":false,"messages":[],"tools":[]
                 })
             );
+            provider.model = "claude-sonnet-4-5-20250929".into();
             for (effort, budget, floor) in [
                 (ReasoningEffort::Low, 4000, 8096),
                 (ReasoningEffort::Medium, 10000, 14096),
                 (ReasoningEffort::High, 24000, 28096),
                 (ReasoningEffort::Max, 48000, 52096),
             ] {
-                for (cap, expected) in [(1, floor), (floor, floor), (64000, 64000)] {
+                for (cap, expected) in [
+                    (1, 0),
+                    (1024, 0),
+                    (1025, 1024),
+                    (floor, budget),
+                    (64000, budget),
+                ] {
                     let body = provider.build_body(
                         &GenerateOptions {
                             reasoning: effort,
@@ -815,11 +947,15 @@ mod tests {
                         },
                         true,
                     );
-                    assert_eq!(
-                        body["thinking"],
-                        json!({"type":"enabled","budget_tokens":budget})
-                    );
-                    assert_eq!(body["max_tokens"], expected);
+                    if expected == 0 {
+                        assert!(body.get("thinking").is_none());
+                    } else {
+                        assert_eq!(
+                            body["thinking"],
+                            json!({"type":"enabled","budget_tokens":expected})
+                        );
+                    }
+                    assert_eq!(body["max_tokens"], cap);
                     assert!(body.get("temperature").is_none());
                 }
             }
@@ -923,9 +1059,10 @@ mod tests {
             };
             for stream in [false, true] {
                 let request = provider
-                    .request(provider.build_body(&options, stream))
+                    .request(&provider.build_body(&options, stream))
                     .await
                     .unwrap()
+                    .0
                     .build()
                     .unwrap();
                 let body: Value =
@@ -961,7 +1098,7 @@ mod tests {
                 ],
             };
             assert_eq!(
-                to_api_message(&message),
+                to_api_message(&[message]).unwrap(),
                 json!({"role":"user","content":[
                     {"type":"tool_result","tool_use_id":"call-2","content":"日本語\nnot found","is_error":true},
                     {"type":"tool_result","tool_use_id":"call-1","content":"😀","is_error":false}

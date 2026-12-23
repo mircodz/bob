@@ -971,12 +971,12 @@ export interface FormattedRecoveryNotice {
   title: string;
   cause: string;
   next: string;
-  detail: string;
+  provider?: boolean;
   tone: "failed" | "approval" | "neutral";
 }
 
 function summarizeFailureCause(detail: string): string {
-  const lower = detail.toLowerCase();
+  const lower = ` ${detail.toLowerCase().replace(/[^a-z0-9_]+/g, " ")} `;
   const known: Array<[string, string]> = [
     ["connection reset", "connection reset"],
     ["connection refused", "connection refused"],
@@ -989,6 +989,9 @@ function summarizeFailureCause(detail: string): string {
     ["context_length_exceeded", "context too long"],
     ["maximum context length", "context too long"],
     ["prompt is too long", "context too long"],
+    ["insufficient_quota", "provider quota exhausted"],
+    ["invalid_api_key", "invalid API key"],
+    ["model_not_found", "model unavailable"],
     [" 400 ", "bad request (400)"],
     [" 401 ", "not authorized (401)"],
     [" 403 ", "forbidden (403)"],
@@ -1010,30 +1013,48 @@ function summarizeFailureCause(detail: string): string {
     .trim()
     .replace(/^provider stream failed:\s*/i, "")
     .replace(/;\s*no retry attempted$/i, "");
-  return firstLine.length > 120 ? `${firstLine.slice(0, 119)}…` : firstLine;
+  return /^[\w .,:;()'!-]{1,100}$/.test(firstLine) ? firstLine : "";
 }
 
-export function formatRecoveryNotice(text: string): FormattedRecoveryNotice | null {
-  if (text.startsWith("Model request ")) {
-    const nl = text.indexOf("\n");
-    const first = nl >= 0 ? text.slice(0, nl) : text;
-    const colon = first.indexOf(": ");
-    let summary = first;
-    let detail = nl >= 0 ? text.slice(nl + 1).trim() : "";
-    if (colon >= 0) {
-      summary = first.slice(0, colon);
-      detail = text.slice(colon + 2).trim();
-    }
-    const dot = summary.indexOf(" · ");
-    const title = dot >= 0 ? summary.slice(0, dot) : summary;
-    const next = dot >= 0 ? summary.slice(dot + 3) : "";
-    const tone: FormattedRecoveryNotice["tone"] = title.endsWith("failed")
-      ? "failed"
-      : title.endsWith("cancelled")
-        ? "neutral"
-        : "approval";
-    const cause = tone !== "neutral" && detail ? summarizeFailureCause(detail) : "";
-    return { title, cause, next, detail, tone };
+export function isProviderRetry(text: string): boolean {
+  return /^(?:Model request interrupted · |Model rejected earlier thinking · retrying|Transient provider failure\b)/i.test(
+    text
+  );
+}
+
+export function formatRecoveryNotice(
+  text: string,
+  retrying = false
+): FormattedRecoveryNotice | null {
+  if (isProviderRetry(text)) {
+    return {
+      title: retrying ? "Retrying model request…" : "Model request retried",
+      cause: "",
+      next: "",
+      provider: true,
+      tone: "approval",
+    };
+  }
+  if (/^Model request interrupted(?:[:\n]|$)/i.test(text)) {
+    return {
+      title: "Model request interrupted",
+      cause: "",
+      next: "",
+      provider: true,
+      tone: "approval",
+    };
+  }
+  if (/^Model request failed\b|^provider stream failed:/i.test(text)) {
+    return {
+      title: "Model request failed",
+      cause: summarizeFailureCause(text.replace(/^Model request failed[:\s]*/i, "")),
+      next: "",
+      provider: true,
+      tone: "failed",
+    };
+  }
+  if (text.startsWith("Model request cancelled")) {
+    return { title: "Model request cancelled", cause: "", next: "", tone: "neutral" };
   }
 
   if (
@@ -1044,7 +1065,6 @@ export function formatRecoveryNotice(text: string): FormattedRecoveryNotice | nu
       title: "Interrupted agents",
       cause: "",
       next: "send a message or /resume to continue",
-      detail: text,
       tone: "approval",
     };
   }
@@ -1057,7 +1077,6 @@ export function formatRecoveryNotice(text: string): FormattedRecoveryNotice | nu
       title: "Background shell interrupted",
       cause: "",
       next: "inspect job output, then send a message or /resume",
-      detail: text,
       tone: "approval",
     };
   }

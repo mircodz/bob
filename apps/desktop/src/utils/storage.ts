@@ -2,8 +2,6 @@ import type { OpenTab } from "../components/TabBar";
 import type { SessionSummary, WorkspaceGroupDto } from "../types/bob";
 import { workspaceName } from "./format";
 
-export type ThemeMode = "light" | "dark";
-
 export interface NotificationPreferences {
   enabled: boolean;
   onlyWhenUnfocused: boolean;
@@ -77,12 +75,6 @@ export const SIDEBAR_DEFAULT_WIDTH = 276;
 export function clampSidebarWidth(w: number): number {
   if (!Number.isFinite(w)) return SIDEBAR_DEFAULT_WIDTH;
   return Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_MAX_WIDTH, Math.round(w)));
-}
-
-export function readInitialTheme(): ThemeMode {
-  const attr = document.documentElement.dataset.theme;
-  if (attr === "light" || attr === "dark") return attr;
-  return "dark";
 }
 
 export function readInitialSidebarOpen(): boolean {

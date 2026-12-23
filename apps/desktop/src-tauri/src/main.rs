@@ -1348,15 +1348,17 @@ async fn pty_kill(state: State<'_, Arc<DesktopState>>, id: String) -> CmdResult<
 }
 
 #[tauri::command]
-fn sync_window_theme(window: WebviewWindow, theme: String) -> CmdResult<()> {
-    let (tauri_theme, bg) = if theme == "light" {
-        (Theme::Light, Color(239, 241, 245, 255))
-    } else {
-        (Theme::Dark, Color(23, 27, 34, 255))
+fn sync_window_theme(window: WebviewWindow, theme: String, background: [u8; 3]) -> CmdResult<()> {
+    let appearance = match theme.as_str() {
+        "system" => None,
+        "light" => Some(Theme::Light),
+        _ => Some(Theme::Dark),
     };
-    let _ = window.set_theme(Some(tauri_theme));
-    let _ = window.set_background_color(Some(bg));
-    Ok(())
+    let [r, g, b] = background;
+    let _ = window.set_theme(appearance);
+    window
+        .set_background_color(Some(Color(r, g, b, 255)))
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

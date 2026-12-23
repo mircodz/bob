@@ -44,6 +44,7 @@ pub(super) struct Factory {
     calls: Mutex<Vec<(String, StreamTimeouts)>>,
     lists: Arc<AtomicUsize>,
     copilot_calls: AtomicUsize,
+    copilot_clients: Mutex<Vec<ModelLimits>>,
     copilot_models: Mutex<Option<Vec<ModelLimits>>>,
     normal_models: Mutex<Option<Vec<ModelEntry>>>,
     fail: AtomicBool,
@@ -102,6 +103,18 @@ impl ProviderFactory for Factory {
             fail_list: self.fail_list,
             pending_list: self.pending_list,
         }))
+    }
+
+    async fn create_copilot(
+        &self,
+        selection: &Selection,
+        timeouts: StreamTimeouts,
+        catalog: &[ModelLimits],
+    ) -> Result<Arc<dyn Provider>> {
+        if let Some(model) = catalog.iter().find(|m| m.id == selection.model) {
+            self.copilot_clients.lock().unwrap().push(model.clone());
+        }
+        self.create(&selection.factory_spec(), timeouts).await
     }
 
     async fn copilot_limits(&self) -> Result<Vec<ModelLimits>> {
@@ -621,6 +634,35 @@ async fn resume_allows_only_the_missing_saved_model_and_requires_usable_alternat
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn refresh_rebuilds_copilot_clients_when_only_transport_capabilities_change() {
+    let factory = Arc::new(Factory::default());
+    let id = "claude-sonnet-4.6";
+    let initial = limits(id);
+    *factory.copilot_models.lock().unwrap() = Some(vec![initial.clone()]);
+    let service = create(factory.clone(), &[id]).await;
+    service.refresh_catalog().await.unwrap();
+    service.ensure_model(id).await.unwrap();
+    assert_eq!(factory.calls.lock().unwrap().len(), 1);
+
+    let mut messages = initial.clone();
+    messages.supports_messages = true;
+    let mut reasoning = messages.clone();
+    reasoning.reasoning_efforts = vec!["high".into()];
+    for updated in [&messages, &reasoning, &initial] {
+        *factory.copilot_models.lock().unwrap() = Some(vec![updated.clone()]);
+        service.refresh_catalog().await.unwrap();
+        assert!(service.binding(id).unwrap().provider.get().is_none());
+        service.ensure_model(id).await.unwrap();
+        assert_eq!(
+            factory.copilot_clients.lock().unwrap().last(),
+            Some(updated)
+        );
+    }
+    assert_eq!(factory.calls.lock().unwrap().len(), 4);
+    assert_eq!(factory.copilot_calls.load(Ordering::SeqCst), 5);
 }
 
 #[tokio::test]

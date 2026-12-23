@@ -27,6 +27,7 @@ pub enum ModelFailureKind {
     Fatal,
     Transient,
     ContextOverflow,
+    ThinkingBinding,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

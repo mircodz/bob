@@ -791,6 +791,202 @@ async fn incomplete_child_answer_settles_collectors_without_executing_partial_ca
 }
 
 #[tokio::test]
+async fn thinking_binding_recovery_is_durable_and_never_reexecutes_tools() {
+    for (model, reject_retry) in [
+        ("test", false),
+        ("copilot:claude-opus-5.6", false),
+        ("copilot:claude-opus-5.6", true),
+    ] {
+        let (dir, mut store, root, mut models) = fixture();
+        models[0].id = model.into();
+        store
+            .db
+            .execute(
+                "UPDATE threads SET profile=json_set(profile,'$.model',?1) WHERE id=?2",
+                params![model, root.thread],
+            )
+            .unwrap();
+        store
+            .command(
+                &Command::SetPolicy {
+                    id: CommandId::new(),
+                    session: root.session.clone(),
+                    expected_revision: 0,
+                    policy: Policy {
+                        yolo: true,
+                        ..Default::default()
+                    },
+                },
+                &models,
+            )
+            .unwrap();
+        drop(store);
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = requests.clone();
+        let mut executor = LifecycleExecutor::new(models, move |request| {
+            let mut captured = captured.lock().unwrap();
+            captured.push(request);
+            match captured.len() {
+                1 => {
+                    let mut completion = tool_call("edit_file", json!({}));
+                    completion.message.content.push(ContentBlock::ToolUse {
+                        id: "second-edit".into(),
+                        name: "edit_file".into(),
+                        input: json!({"path":"second"}),
+                    });
+                    completion.message.content.insert(
+                        0,
+                        ContentBlock::Thinking {
+                            thinking: "fixture".into(),
+                            signature: "old".into(),
+                        },
+                    );
+                    Ok(completion)
+                }
+                2 => anyhow::bail!("thinking binding rejected"),
+                3 if reject_retry => anyhow::bail!("still rejected"),
+                3 => {
+                    let mut completion = tool_call("edit_file", json!({"path":"next"}));
+                    if let ContentBlock::ToolUse { id, .. } = &mut completion.message.content[0] {
+                        *id = "third-edit".into();
+                    }
+                    completion.message.content.insert(
+                        0,
+                        ContentBlock::Thinking {
+                            thinking: "fixture".into(),
+                            signature: "fresh".into(),
+                        },
+                    );
+                    Ok(completion)
+                }
+                4 if !reject_retry => {
+                    let mut completion = answer("recovered");
+                    completion.message.content.insert(
+                        0,
+                        ContentBlock::Thinking {
+                            thinking: "fixture".into(),
+                            signature: "newest".into(),
+                        },
+                    );
+                    Ok(completion)
+                }
+                _ => Ok(answer("continued")),
+            }
+        });
+        let attempts = if reject_retry { 3 } else { 4 };
+        executor.failure = ModelFailureKind::ThinkingBinding;
+        let executor = Arc::new(executor);
+        let submit = || Command::Submit {
+            id: CommandId::new(),
+            thread: root.thread.clone(),
+            text: "work".into(),
+        };
+        for (turn, expected) in [
+            if reject_retry {
+                ThreadState::Failed
+            } else {
+                ThreadState::Completed
+            },
+            ThreadState::Completed,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let handle = Runtime::open_paused(&dir.0.join("lab.db"), executor.clone())
+                .await
+                .unwrap();
+            handle
+                .activate_session(root.session.clone(), vec![submit()])
+                .await
+                .unwrap();
+            let view = wait_view(&handle, &root.thread, |v| {
+                executor.generated.load(Ordering::SeqCst) >= attempts + turn
+                    && v.threads
+                        .iter()
+                        .any(|t| t.id == root.thread && t.state == expected)
+            })
+            .await;
+            assert!(view.entries.iter().any(|e| e.operation.is_some()
+                && e.text.starts_with("Model request interrupted · retrying")));
+            assert_eq!(
+                view.entries
+                    .iter()
+                    .any(|e| e.text.contains("still rejected")),
+                reject_retry
+            );
+            handle.shutdown().await.unwrap();
+            assert_eq!(executor.generated.load(Ordering::SeqCst), attempts + turn);
+            assert_eq!(executor.executed.lock().unwrap().len(), attempts - 1);
+        }
+        let requests = requests.lock().unwrap();
+        let signatures = |request: &RequestSpec| {
+            request
+                .messages
+                .iter()
+                .flat_map(|m| &m.content)
+                .filter_map(|block| match block {
+                    ContentBlock::Thinking { signature, .. } => Some(signature.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(signatures(&requests[1]), ["old"]);
+        assert!(signatures(&requests[2]).is_empty());
+        assert_eq!(
+            signatures(&requests[3]),
+            if model == "test" {
+                vec!["fresh"]
+            } else {
+                vec![]
+            }
+        );
+        if !reject_retry {
+            assert_eq!(
+                signatures(&requests[4]),
+                if model == "test" {
+                    vec!["fresh", "newest"]
+                } else {
+                    vec!["newest"]
+                }
+            );
+        }
+        let mut expected = requests[1].messages.clone();
+        assert!(matches!(
+            expected[1].content.remove(0),
+            ContentBlock::Thinking { .. }
+        ));
+        assert!(matches!(
+            expected[2].content[0],
+            ContentBlock::ToolResult {
+                is_error: Some(false),
+                ..
+            }
+        ));
+        assert_eq!(expected.len(), 4);
+        assert_eq!(json!(requests[2].messages), json!(expected));
+        let db = rusqlite::Connection::open(dir.0.join("lab.db")).unwrap();
+        let trace = crate::kernel::sessions::session_trace(&db, &root.session, None).unwrap();
+        assert_eq!(trace.retries, 1);
+        let failed = trace.requests.iter().find(|r| r.failed).unwrap();
+        assert!(!failed
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("thinking binding rejected"));
+        let span = trace.turns[0]
+            .spans
+            .iter()
+            .find(|s| s.operation_id == failed.operation_id)
+            .unwrap();
+        assert!(span
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("thinking binding rejected"));
+    }
+}
+
+#[tokio::test]
 async fn terminal_model_failures_require_explicit_new_root_instruction() {
     for failure in [Failure::Fatal, Failure::Exhausted, Failure::Incomplete] {
         let (dir, store, root, models) = fixture();

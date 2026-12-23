@@ -1,4 +1,5 @@
-use crate::core::auth::copilot::{self, ModelLimits};
+use crate::core::auth::copilot::ModelLimits;
+use crate::core::providers::copilot;
 use crate::core::providers::models::ModelSpec;
 use crate::core::providers::provider::{ModelEntry, Provider, StreamTimeouts};
 use crate::kernel::{ModelCapabilities, ModelInfo};
@@ -103,14 +104,24 @@ pub(super) fn requested_models(models: &[String]) -> Result<Vec<Selection>> {
     Ok(selections)
 }
 
+struct CopilotModel {
+    catalog: Arc<[ModelLimits]>,
+    index: usize,
+}
+
 pub(super) struct ModelBinding {
     pub info: ModelInfo,
     pub capabilities: ModelCapabilities,
     pub selection: Selection,
     pub provider: OnceCell<Arc<dyn Provider>>,
+    copilot: Option<CopilotModel>,
 }
 
 impl ModelBinding {
+    pub(super) fn copilot_limits(&self) -> Option<&ModelLimits> {
+        self.copilot.as_ref().map(|m| &m.catalog[m.index])
+    }
+
     pub(super) async fn provider(
         &self,
         factory: &dyn ProviderFactory,
@@ -118,9 +129,18 @@ impl ModelBinding {
     ) -> Result<&Arc<dyn Provider>> {
         self.provider
             .get_or_try_init(|| async {
-                let provider = factory
-                    .create(&self.selection.factory_spec(), timeouts)
-                    .await?;
+                let provider = match &self.copilot {
+                    Some(model) => {
+                        factory
+                            .create_copilot(&self.selection, timeouts, &model.catalog)
+                            .await?
+                    }
+                    None => {
+                        factory
+                            .create(&self.selection.factory_spec(), timeouts)
+                            .await?
+                    }
+                };
                 ensure!(
                     provider.model() == self.selection.model,
                     "provider factory changed the requested model"
@@ -131,7 +151,8 @@ impl ModelBinding {
     }
 }
 
-pub(super) fn copilot_binding(limits: &ModelLimits) -> Result<ModelBinding> {
+pub(super) fn copilot_binding(catalog: Arc<[ModelLimits]>, index: usize) -> Result<ModelBinding> {
+    let limits = &catalog[index];
     let context_window = limits.max_context_window_tokens.or(limits.max_prompt_tokens)
         .filter(|limit| *limit > 1)
         .with_context(|| format!("Copilot did not advertise a usable context window for {}; refusing a guessed limit", limits.id))?;
@@ -163,6 +184,7 @@ pub(super) fn copilot_binding(limits: &ModelLimits) -> Result<ModelBinding> {
         },
         selection,
         provider: OnceCell::new(),
+        copilot: Some(CopilotModel { catalog, index }),
     })
 }
 
@@ -190,6 +212,7 @@ pub(super) fn normal_binding(kind: ProviderKind, entry: ModelEntry) -> Result<Mo
         },
         selection,
         provider: OnceCell::new(),
+        copilot: None,
     })
 }
 
@@ -197,6 +220,14 @@ pub(super) fn normal_binding(kind: ProviderKind, entry: ModelEntry) -> Result<Mo
 pub(super) trait ProviderFactory: Send + Sync {
     async fn create(&self, spec: &str, timeouts: StreamTimeouts) -> Result<Arc<dyn Provider>>;
     async fn copilot_limits(&self) -> Result<Vec<ModelLimits>>;
+    async fn create_copilot(
+        &self,
+        selection: &Selection,
+        timeouts: StreamTimeouts,
+        _catalog: &[ModelLimits],
+    ) -> Result<Arc<dyn Provider>> {
+        self.create(&selection.factory_spec(), timeouts).await
+    }
 }
 
 pub(super) struct CoreFactory;
@@ -208,22 +239,26 @@ impl ProviderFactory for CoreFactory {
     }
 
     async fn copilot_limits(&self) -> Result<Vec<ModelLimits>> {
-        let token = copilot::github_token()
-            .context("not logged in to GitHub Copilot; run `bob login copilot`")?;
-        let (token, _, endpoint) = copilot::fetch_copilot_token(&token).await?;
-        let catalog = copilot::fetch_model_limits(&token, &endpoint).await;
+        let catalog = copilot::discover_models().await?;
         ensure!(!catalog.is_empty(), "Copilot model discovery returned no models (the request may have failed); refusing guessed IDs or limits");
         Ok(catalog)
     }
+
+    async fn create_copilot(
+        &self,
+        selection: &Selection,
+        timeouts: StreamTimeouts,
+        catalog: &[ModelLimits],
+    ) -> Result<Arc<dyn Provider>> {
+        let model = (!selection.model.is_empty()).then(|| selection.model.clone());
+        copilot::create_from_catalog(model, timeouts, Some(catalog)).await
+    }
 }
 
-async fn copilot_catalog(factory: &dyn ProviderFactory) -> Result<Vec<ModelBinding>> {
-    Ok(factory
-        .copilot_limits()
-        .await?
-        .iter()
-        .filter_map(|m| copilot_binding(m).ok())
-        .collect())
+fn copilot_bindings(catalog: Arc<[ModelLimits]>) -> Vec<ModelBinding> {
+    (0..catalog.len())
+        .filter_map(|index| copilot_binding(catalog.clone(), index).ok())
+        .collect()
 }
 
 // Unlike startup discovery, refresh must not turn an enumeration outage into a
@@ -234,7 +269,7 @@ pub(super) async fn refresh(
     timeouts: StreamTimeouts,
 ) -> Result<Vec<ModelBinding>> {
     let models = if seed.provider == ProviderKind::Copilot {
-        copilot_catalog(factory).await?
+        copilot_bindings(factory.copilot_limits().await?.into())
     } else {
         let provider = factory.create(&seed.factory_spec(), timeouts).await?;
         provider
@@ -268,7 +303,13 @@ pub(super) async fn discover(
             .find(|s| s.model.is_empty())
             .copied()
             .unwrap_or(requested);
-        let provider = factory.create(&seed.factory_spec(), timeouts).await?;
+        let (provider, copilot_models) = if kind == ProviderKind::Copilot {
+            let models = factory.copilot_limits().await?;
+            let provider = factory.create_copilot(seed, timeouts, &models).await?;
+            (provider, Some(models))
+        } else {
+            (factory.create(&seed.factory_spec(), timeouts).await?, None)
+        };
         ensure!(
             seed.model.is_empty() || seed.model == provider.model(),
             "provider factory changed the requested model"
@@ -277,8 +318,8 @@ pub(super) async fn discover(
         if seed.model.is_empty() {
             defaults.push((kind, active.id()));
         }
-        let mut catalog = if kind == ProviderKind::Copilot {
-            copilot_catalog(factory).await?
+        let mut catalog = if let Some(models) = copilot_models {
+            copilot_bindings(models.into())
         } else {
             let mut entries =
                 tokio::time::timeout(timeouts.startup / 2, provider.list_models_detailed())

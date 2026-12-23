@@ -27,7 +27,7 @@ import {
   type ExecuteSlashCommand,
   type PromptCatalog,
 } from "../utils/promptCommands";
-import type { ThemeMode } from "../utils/storage";
+import { themes, themeMode, type Palette, type ThemeId } from "../utils/themes";
 import type { ComposerState } from "./useComposerState";
 
 export type SlashInputState =
@@ -87,10 +87,10 @@ interface UseCommandRegistryParams {
     refreshGitStatus: (workspaceOverride?: string) => Promise<void>;
   };
   layout: {
-    theme: ThemeMode;
+    theme: ThemeId;
+    palette: Palette;
     sidebarOpen: boolean;
-    setThemeExplicit: (theme: ThemeMode) => void;
-    toggleTheme: () => void;
+    setThemeExplicit: (theme: ThemeId) => void;
     toggleSidebar: () => void;
   };
   remoteRunning: boolean;
@@ -161,7 +161,7 @@ export function useCommandRegistry({
     theme,
     sidebarOpen,
     setThemeExplicit: onSetThemeExplicit,
-    toggleTheme: onToggleTheme,
+    palette,
     toggleSidebar: onToggleSidebar,
   } = layout;
   const modelOptions = useMemo(() => models.map((m) => m.id), [models]);
@@ -516,22 +516,17 @@ export function useCommandRegistry({
       {
         id: "theme",
         slash: "/theme",
-        argHint: "[dark|light]",
-        label: `Switch to ${theme === "dark" ? "Light" : "Dark"} Theme`,
-        description: "Toggle light and dark interface themes",
+        argHint: "[theme]",
+        label: `Switch to ${themeMode(palette) === "dark" ? "Light" : "Dark"} Theme`,
+        description: "Toggle light and dark, or use /theme to choose a palette",
         category: "View",
         keywords: ["dark", "light", "appearance", "color"],
         run: (arg?: string) => {
           const q = (arg ?? "").trim().toLowerCase();
-          if (q === "dark" || q === "light") {
-            onSetThemeExplicit(q);
-            return;
-          }
-          if (!q) {
-            onToggleTheme();
-            return;
-          }
-          onError(`Unknown theme "${q}". Choose dark or light.`);
+          if (!q) return onSetThemeExplicit(themeMode(palette) === "dark" ? "light" : "dark");
+          const match = themes.find(({ id, name }) => q === id || q === name.toLowerCase());
+          if (match) return onSetThemeExplicit(match.id);
+          onError(`Unknown theme "${q}". Choose from: ${themes.map(({ id }) => id).join(", ")}.`);
         },
       },
       {
@@ -730,13 +725,12 @@ export function useCommandRegistry({
     onToggleAgents,
     onToggleNav,
     onToggleSidebar,
-    onToggleTheme,
     onToggleYolo,
     onUnwindThread,
     opened,
     remoteRunning,
     sidebarOpen,
-    theme,
+    palette,
     voiceActiveModel,
   ]);
 
@@ -794,7 +788,7 @@ export function useCommandRegistry({
         case "yolo":
           return currentYolo ? "[on] · off" : "on · [off]";
         case "theme":
-          return theme === "dark" ? "[dark] · light" : "dark · [light]";
+          return themes.map(({ id }) => id === theme ? `[${id}]` : id).join(" · ");
         default:
           return undefined;
       }
@@ -1206,40 +1200,26 @@ export function useCommandRegistry({
     }
 
     if (cmd === "/theme") {
-      const all: SlashArgOption[] = [
-        {
-          id: "theme:dark",
-          value: "dark",
-          label: "dark",
-          detail: "Dark interface theme",
-          badge: theme === "dark" ? "Current" : undefined,
-          badgeTone: theme === "dark" ? "accent" : "neutral",
-          active: theme === "dark",
+      const options = themes
+        .filter(({ id, name }) => id.includes(filterQ) || name.toLowerCase().includes(filterQ))
+        .map<SlashArgOption>(({ id, name, detail }) => ({
+          id: `theme:${id}`,
+          value: id,
+          label: id,
+          detail: `${name} · ${detail}`,
+          badge: theme === id ? "Current" : undefined,
+          badgeTone: theme === id ? "accent" : "neutral",
+          active: theme === id,
           run: () => {
             finish();
-            onSetThemeExplicit("dark");
+            onSetThemeExplicit(id);
           },
-        },
-        {
-          id: "theme:light",
-          value: "light",
-          label: "light",
-          detail: "Light interface theme",
-          badge: theme === "light" ? "Current" : undefined,
-          badgeTone: theme === "light" ? "accent" : "neutral",
-          active: theme === "light",
-          run: () => {
-            finish();
-            onSetThemeExplicit("light");
-          },
-        },
-      ];
-      const options = filterQ ? all.filter((o) => o.label.includes(filterQ)) : all;
+        }));
       return {
         cmd,
         title: "Interface theme",
         subtitle: `current: ${theme}`,
-        emptyText: "Use dark or light",
+        emptyText: "No matching theme",
         options,
       };
     }

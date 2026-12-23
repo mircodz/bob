@@ -1,6 +1,7 @@
 //! Copilot tokens discover the API base through `endpoints.api`, including
 //! Enterprise-specific endpoints.
 
+use super::anthropic::AnthropicProvider;
 use crate::core::auth::copilot as auth;
 use crate::core::providers::openai::{OpenAiProvider, TokenSource};
 use crate::core::providers::provider::{ModelEntry, Provider, StreamTimeouts};
@@ -106,19 +107,46 @@ fn is_responses_model(model: &str) -> bool {
         || m == "gpt-5-codex"
 }
 
-/// Copilot requires device-flow login.
+fn uses_messages(model: &auth::ModelLimits) -> bool {
+    model.supports_messages && model.id.to_ascii_lowercase().starts_with("claude-")
+}
+
+fn source() -> anyhow::Result<Arc<CopilotAuth>> {
+    auth::github_token()
+        .map(CopilotAuth::shared)
+        .ok_or_else(|| anyhow::anyhow!("not logged in to Copilot — run `bob login copilot`"))
+}
+
+pub(crate) async fn discover_models() -> anyhow::Result<Vec<auth::ModelLimits>> {
+    let (token, api_base) = source()?.ensure().await?;
+    Ok(auth::fetch_model_limits(&token, &api_base).await)
+}
+
 pub(crate) async fn create_with_options(
     model: Option<String>,
     timeouts: StreamTimeouts,
 ) -> anyhow::Result<Arc<dyn Provider>> {
-    let github_token = auth::github_token()
-        .ok_or_else(|| anyhow::anyhow!("not logged in to Copilot — run `bob login copilot`"))?;
-    let source = CopilotAuth::shared(github_token);
-    let (tok, api_base) = source.ensure().await?;
+    create_from_catalog(model, timeouts, None).await
+}
+
+pub(crate) async fn create_from_catalog(
+    model: Option<String>,
+    timeouts: StreamTimeouts,
+    catalog: Option<&[auth::ModelLimits]>,
+) -> anyhow::Result<Arc<dyn Provider>> {
+    let source = source()?;
+    let (token, api_base) = source.ensure().await?;
+    let fetched;
+    let model_limits = match catalog {
+        Some(models) => models,
+        None => {
+            fetched = auth::fetch_model_limits(&token, &api_base).await;
+            &fetched
+        }
+    };
     let model = model.unwrap_or_else(|| "gpt-4o".to_string());
 
     // Backend input-token limits take precedence over model-name heuristics.
-    let model_limits = auth::fetch_model_limits(&tok, &api_base).await;
     let advertised = model_limits.iter().find(|m| m.id == model);
     let window = advertised.and_then(|m| m.max_prompt_tokens.or(m.max_context_window_tokens));
     let reasoning_efforts = advertised
@@ -127,11 +155,20 @@ pub(crate) async fn create_with_options(
 
     let source: Arc<dyn TokenSource> = source;
 
-    if is_responses_model(&model) {
+    if advertised.is_some_and(uses_messages) {
+        Ok(Arc::new(AnthropicProvider::for_copilot(
+            model,
+            api_base,
+            source,
+            window,
+            reasoning_efforts,
+            timeouts,
+        )))
+    } else if is_responses_model(&model) {
         let model_catalog = model_limits
-            .into_iter()
+            .iter()
             .map(|entry| ModelEntry {
-                id: entry.id,
+                id: entry.id.clone(),
                 context_window: entry.max_prompt_tokens.or(entry.max_context_window_tokens),
             })
             .collect();
@@ -156,6 +193,25 @@ pub(crate) async fn create_with_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn messages_is_only_for_claude_models_that_advertise_it() {
+        for (id, supports_messages, expected) in [
+            ("claude-sonnet-4.6", true, true),
+            ("Claude-Opus-4.6", true, true),
+            ("claude-sonnet-4.6", false, false),
+            ("not-claude-sonnet", true, false),
+            ("gpt-4o", true, false),
+            ("gpt-6-astra", true, false),
+        ] {
+            let model = auth::ModelLimits {
+                id: id.into(),
+                supports_messages,
+                ..Default::default()
+            };
+            assert_eq!(uses_messages(&model), expected, "{id}");
+        }
+    }
 
     #[test]
     fn gpt_6_uses_responses_api() {

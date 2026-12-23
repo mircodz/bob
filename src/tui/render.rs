@@ -324,6 +324,12 @@ fn header(name: String, state: OperationState, detail: String) -> Line<'static> 
 /// A failed model request: its summary line and the full error after it.
 /// Older entries put both on one line, separated by the first colon.
 fn model_failure(text: &str) -> Option<(&str, &str)> {
+    if text.starts_with("Model rejected earlier thinking · retrying") {
+        return Some((
+            "Model request interrupted · retrying",
+            text.split_once('\n').map_or("", |(_, detail)| detail),
+        ));
+    }
     if !text.starts_with("Model request ") {
         return None;
     }
@@ -387,6 +393,9 @@ pub(super) fn failure_cause(detail: &str) -> String {
         .strip_prefix("provider stream failed: ")
         .unwrap_or(line);
     let line = line.strip_suffix("; no retry attempted").unwrap_or(line);
+    if line.contains('{') {
+        return "provider error".to_owned();
+    }
     match line.char_indices().nth(120) {
         Some((end, _)) => format!("{}…", &line[..end]),
         None => line.to_owned(),

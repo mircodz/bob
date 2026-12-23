@@ -142,7 +142,10 @@ impl CompactionState {
                 self.block("provider rejected the minimum summary fragment");
                 return false;
             }
-        } else if failure == ModelFailureKind::Fatal {
+        } else if matches!(
+            failure,
+            ModelFailureKind::Fatal | ModelFailureKind::ThinkingBinding
+        ) {
             self.block("provider could not produce a valid summary");
             return false;
         }

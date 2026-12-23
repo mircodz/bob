@@ -1,18 +1,19 @@
 import type React from "react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { readInitialTheme, themeMode, type ThemeId } from "../utils/themes";
 import { api } from "../api/tauri";
 import {
   clampSidebarWidth,
   readInitialCollapsedWorkspaces,
   readInitialSidebarOpen,
   readInitialSidebarWidth,
-  readInitialTheme,
   SIDEBAR_DEFAULT_WIDTH,
-  type ThemeMode,
 } from "../utils/storage";
 
 export function useSidebarLayout() {
-  const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
+  const [theme, setTheme] = useState(readInitialTheme);
+  const [systemLight, setSystemLight] = useState(() => window.matchMedia("(prefers-color-scheme: light)").matches);
+  const palette = theme === "system" ? (systemLight ? "light" : "dark") : theme;
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(readInitialSidebarOpen);
   const [sidebarWidth, setSidebarWidth] = useState<number>(readInitialSidebarWidth);
   const [resizingSidebar, setResizingSidebar] = useState(false);
@@ -33,9 +34,8 @@ export function useSidebarLayout() {
     });
   }, []);
 
-  const setThemeExplicit = useCallback((next: ThemeMode) => {
+  const setThemeExplicit = useCallback((next: ThemeId) => {
     setTheme(next);
-    document.documentElement.dataset.theme = next;
     try {
       localStorage.setItem("bob-theme", next);
     } catch {
@@ -44,21 +44,19 @@ export function useSidebarLayout() {
   }, []);
 
   useEffect(() => {
-    void api.syncWindowTheme(theme).catch(() => {});
-  }, [theme]);
-
-  const toggleTheme = useCallback(() => {
-    setTheme((prev) => {
-      const next: ThemeMode = prev === "dark" ? "light" : "dark";
-      document.documentElement.dataset.theme = next;
-      try {
-        localStorage.setItem("bob-theme", next);
-      } catch {
-        // ignore
-      }
-      return next;
-    });
+    const media = window.matchMedia("(prefers-color-scheme: light)");
+    const update = () => setSystemLight(media.matches);
+    media.addEventListener("change", update);
+    update();
+    return () => media.removeEventListener("change", update);
   }, []);
+
+  useLayoutEffect(() => {
+    const root = document.documentElement;
+    root.dataset.theme = palette;
+    const rgb = getComputedStyle(root).backgroundColor.match(/\d+/g);
+    if (rgb) void api.syncWindowTheme(themeMode(theme), rgb.slice(0, 3).map(Number)).catch(() => {});
+  }, [theme, palette]);
 
   const toggleWorkspaceGroup = useCallback((groupKey: string) => {
     setCollapsedWorkspaces((prev) => {
@@ -124,8 +122,8 @@ export function useSidebarLayout() {
 
   return {
     theme,
+    palette,
     setThemeExplicit,
-    toggleTheme,
     sidebarOpen,
     toggleSidebar,
     sidebarWidth,

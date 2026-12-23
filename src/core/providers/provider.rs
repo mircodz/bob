@@ -271,6 +271,7 @@ pub(crate) fn has_status_code(hay: &str, code: &str) -> bool {
                 "error",
                 "failed",
                 "openai",
+                "copilot",
                 "anthropic",
                 "deepseek",
                 "responses",
@@ -394,7 +395,7 @@ mod tests {
 
         #[test]
         fn provider_labelled_http_statuses_classify_alike() {
-            for label in ["openai", "anthropic", "deepseek"] {
+            for label in ["openai", "copilot", "anthropic", "deepseek"] {
                 for status in ["429 Too Many Requests", "502 Bad Gateway"] {
                     let message = format!("{label} {status}: try again");
                     assert!(is_transient_error(&message), "{message}");

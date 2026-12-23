@@ -9,12 +9,10 @@ import {
   KeyRound,
   Keyboard,
   Mic,
-  Moon,
   Plug,
   Settings,
   SlidersHorizontal,
   Smartphone,
-  Sun,
   X,
 } from "lucide-react";
 import {
@@ -39,13 +37,15 @@ import { McpModal } from "./McpModal";
 import { ProvidersPanel } from "./ProvidersPanel";
 import { RemoteModal } from "./RemoteModal";
 import { VoiceModal } from "./VoiceModal";
+import { ThemePicker } from "./ThemePicker";
+import type { ThemeId } from "../utils/themes";
 
 export type SettingsTab = "general" | "providers" | "mcp" | "lsp" | "voice" | "remote";
 
 interface SettingsModalProps {
   initialTab?: SettingsTab;
-  theme: "light" | "dark";
-  onSetTheme: (theme: "light" | "dark") => void;
+  theme: ThemeId;
+  onSetTheme: (theme: ThemeId) => void;
   databasePath?: string | null;
   workspace?: string | null;
   sessionId?: string | null;
@@ -295,38 +295,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   General
                 </h2>
 
-                <div className="settings-section">
-                  <div className="settings-row">
-                    <div className="settings-row-copy">
-                      <div className="settings-row-title">Appearance</div>
-                      <div className="settings-row-desc">
-                        Choose between Studio Slate (dark) and Studio Fog (light).
-                      </div>
-                    </div>
-                    <div className="settings-seg" role="radiogroup" aria-label="Theme">
-                      <button
-                        type="button"
-                        role="radio"
-                        aria-checked={theme === "dark"}
-                        className={`settings-seg-btn ${theme === "dark" ? "active" : ""}`}
-                        onClick={() => onSetTheme("dark")}
-                      >
-                        <Moon size={12} />
-                        Dark
-                      </button>
-                      <button
-                        type="button"
-                        role="radio"
-                        aria-checked={theme === "light"}
-                        className={`settings-seg-btn ${theme === "light" ? "active" : ""}`}
-                        onClick={() => onSetTheme("light")}
-                      >
-                        <Sun size={12} />
-                        Light
-                      </button>
-                    </div>
-                  </div>
-                </div>
+                <ThemePicker theme={theme} onChange={onSetTheme} />
 
                 <div className="settings-section">
                   <div className="settings-section-head">

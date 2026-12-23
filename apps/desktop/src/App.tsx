@@ -44,9 +44,11 @@ interface InspectorState {
 export const App: React.FC = () => {
   const layout = useSidebarLayout();
 
-  const [nav, setNav] = useState<"sessions" | "stats" | "memories" | "diagnostics">(
-    "sessions"
-  );
+  const [page, setNav] = useState<
+    | "sessions" | "stats" | "memories" | "diagnostics"
+    | { sessionId: string; threadId: string; operationId: string }
+  >("sessions");
+  const nav = typeof page === "string" ? page : "diagnostics";
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [findOpen, setFindOpen] = useState(false);
   const [findFocusToken, setFindFocusToken] = useState(0);
@@ -178,9 +180,9 @@ export const App: React.FC = () => {
   );
   const handleToggleNav = useCallback(
     (target: "stats" | "memories" | "diagnostics") => {
-      setNav((prev) => (prev === target ? "sessions" : target));
+      setNav(nav === target ? "sessions" : target);
     },
-    []
+    [nav]
   );
   const handleOpenSettings = useCallback((tab: SettingsTab) => {
     setSettingsTab(tab);
@@ -300,6 +302,15 @@ export const App: React.FC = () => {
   });
 
   const { opened, view, bootstrap, metadata } = sessionTabs;
+  const sessionId = opened?.session.id;
+  const diagnosticTarget =
+    typeof page !== "string" && page.sessionId === sessionId ? page : null;
+  const handleOpenDiagnostics = useCallback(
+    (threadId: string, operationId: string) => {
+      if (sessionId) setNav({ sessionId, threadId, operationId });
+    },
+    [sessionId]
+  );
   const activeTodos =
     metadata?.controls?.todos && metadata.controls.todos.length > 0
       ? metadata.controls.todos
@@ -447,9 +458,11 @@ export const App: React.FC = () => {
                 "Session Diagnostics"
               )}
               <SessionDiagnosticsView
-                sessionId={opened?.session.id ?? null}
+                key={sessionId}
+                sessionId={sessionId ?? null}
                 sessionTitle={opened?.session.title ?? null}
-                initialThreadId={sessionTabs.selectedThreadId}
+                initialThreadId={diagnosticTarget?.threadId ?? sessionTabs.selectedThreadId}
+                initialOperationId={diagnosticTarget?.operationId}
               />
             </>
           ) : (
@@ -508,6 +521,7 @@ export const App: React.FC = () => {
                     threadId={sessionTabs.selectedThreadId}
                     threads={view.threads}
                     onSelectThread={sessionTabs.handleSelectThread}
+                    onOpenDiagnostics={handleOpenDiagnostics}
                     liveAttempt={sessionTabs.liveAttempt}
                     isBusy={sessionTabs.isThreadBusy}
                     isStopping={sessionTabs.isThreadStopping}
@@ -635,7 +649,7 @@ export const App: React.FC = () => {
             visible={nav === "sessions" && workbench.agentsOpen}
             workspace={opened.session.workspace}
             hostId={sessionTabs.activeSessionHostId}
-            theme={layout.theme}
+            theme={layout.palette}
             tabs={workbench.workbenchTabs}
             activeTabId={workbench.activeWorkbenchTabId}
             onSelectTab={workbench.setActiveWorkbenchTabId}
