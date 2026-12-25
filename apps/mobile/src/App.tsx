@@ -1,10 +1,14 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { ThemePicker } from "@bob/ui/components/ThemePicker";
+import { useTheme } from "@bob/ui/utils/themes";
 import type { OpenedSessionDto, SessionStatusEventDto } from "@bob/ui/types/bob";
 import {
   remoteApi,
   type ConnectionStateEvent,
   type PairedMachine,
 } from "./api/remote";
+import { MobileTerminal } from "./components/MobileTerminal";
+import type { WorkspaceSelection } from "./components/WorkspaceViews";
 import { ChatScreen } from "./screens/ChatScreen";
 import { MachinesScreen } from "./screens/MachinesScreen";
 import { SessionsScreen } from "./screens/SessionsScreen";
@@ -12,23 +16,36 @@ import { SessionsScreen } from "./screens/SessionsScreen";
 type Route =
   | { kind: "machines" }
   | { kind: "sessions" }
-  | { kind: "chat"; sessionId: string; initialOpened?: OpenedSessionDto | null };
+  | { kind: "chat"; key: string; hostId: string; sessionId: string;
+      selection: React.RefObject<WorkspaceSelection>; initialOpened?: OpenedSessionDto };
+
+type TerminalSlot = { key: string; hostId: string; sessionId: string; workspace: string };
 
 const THEME_KEY = "bob-mobile-theme";
 const LAST_MACHINE_KEY = "bob-mobile-last-machine";
 
-function loadInitialTheme(): "dark" | "light" {
-  try {
-    const saved = localStorage.getItem(THEME_KEY);
-    if (saved === "light" || saved === "dark") return saved;
-  } catch {}
-  return window.matchMedia?.("(prefers-color-scheme: light)").matches
-    ? "light"
-    : "dark";
-}
-
 export const App: React.FC = () => {
-  const [theme, setTheme] = useState<"dark" | "light">(loadInitialTheme);
+  const { theme, setTheme } = useTheme(THEME_KEY);
+  const picker = useRef<HTMLDialogElement>(null);
+
+  return (
+    <>
+      <Screens onOpenSettings={() => picker.current?.showModal()} />
+      <dialog ref={picker} className="mobile-dialog" aria-label="Settings"
+        onClick={event => { if (event.target === event.currentTarget) picker.current?.close(); }}>
+        <div className="mobile-sheet">
+          <div className="mobile-sheet-head"><span className="mobile-sheet-title">Settings</span></div>
+          <div className="mobile-sheet-body">
+            <ThemePicker theme={theme} onChange={setTheme} />
+            <button type="button" className="btn-primary" onClick={() => picker.current?.close()}>Done</button>
+          </div>
+        </div>
+      </dialog>
+    </>
+  );
+};
+
+const Screens: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSettings }) => {
   const [route, setRoute] = useState<Route>({ kind: "machines" });
   const [machines, setMachines] = useState<PairedMachine[]>([]);
   const [connection, setConnection] = useState<ConnectionStateEvent>({
@@ -40,15 +57,11 @@ export const App: React.FC = () => {
   const [sessionStatuses, setSessionStatuses] = useState<
     Record<string, SessionStatusEventDto>
   >({});
+  const selections = useRef(new Map<string, Map<string, React.RefObject<WorkspaceSelection>>>());
+  const [terminals, setTerminals] = useState<TerminalSlot[]>([]);
+  const [visibleTerminal, setVisibleTerminal] = useState<string | null>(null);
   const autoConnectTried = useRef(false);
   const connectReqIdRef = useRef(0);
-
-  useEffect(() => {
-    document.documentElement.setAttribute("data-theme", theme);
-    try {
-      localStorage.setItem(THEME_KEY, theme);
-    } catch {}
-  }, [theme]);
 
   const refreshMachines = useCallback(async () => {
     try {
@@ -136,9 +149,6 @@ export const App: React.FC = () => {
     };
   }, [refreshMachines, connectToMachine]);
 
-  const handleToggleTheme = () =>
-    setTheme((prev) => (prev === "dark" ? "light" : "dark"));
-
   const handleReconnect = async () => {
     const endpointId = connection.machine?.endpoint_id;
     if (endpointId) {
@@ -148,70 +158,95 @@ export const App: React.FC = () => {
     }
   };
 
+  const openChat = (sessionId: string, initialOpened?: OpenedSessionDto) => {
+    const hostId = connection.machine?.endpoint_id;
+    if (!hostId) return;
+    const key = JSON.stringify([hostId, sessionId]);
+    const bySession = selections.current.get(hostId) ?? new Map<string, React.RefObject<WorkspaceSelection>>();
+    const selection = bySession.get(sessionId) ?? { current: {} };
+    bySession.set(sessionId, selection);
+    selections.current.set(hostId, bySession);
+    setVisibleTerminal(null);
+    setRoute({ kind: "chat", key, hostId, sessionId, selection, initialOpened });
+  };
+  const openCreated = (opened: OpenedSessionDto) => openChat(opened.session.id, opened);
+
+  let screen: React.ReactNode;
   if (route.kind === "chat") {
-    return (
+    screen = (
       <ChatScreen
-        key={route.sessionId}
+        key={route.key}
+        selectionRef={route.selection}
+        onOpenTerminal={(workspace) => {
+          const { key, hostId, sessionId } = route;
+          setTerminals(prev => prev.some(slot => slot.key === key) ? prev : [...prev, { key, hostId, sessionId, workspace }]);
+          setVisibleTerminal(key);
+        }}
         sessionId={route.sessionId}
         initialOpened={route.initialOpened}
         connection={connection}
-        theme={theme}
-        onToggleTheme={handleToggleTheme}
         onBack={() => setRoute({ kind: "sessions" })}
-        onOpenForkedSession={(opened) =>
-          setRoute({
-            kind: "chat",
-            sessionId: opened.session.id,
-            initialOpened: opened,
-          })
-        }
+        onOpenForkedSession={openCreated}
         onReconnect={handleReconnect}
       />
     );
-  }
-
-  if (route.kind === "sessions") {
-    return (
+  } else if (route.kind === "sessions") {
+    screen = (
       <SessionsScreen
         connection={connection}
-        theme={theme}
         sessionStatuses={sessionStatuses}
-        onToggleTheme={handleToggleTheme}
+        onOpenSettings={onOpenSettings}
         onOpenMachines={() => setRoute({ kind: "machines" })}
         onReconnect={handleReconnect}
-        onOpenSession={(sessionId) => setRoute({ kind: "chat", sessionId })}
-        onCreatedSession={(opened) =>
-          setRoute({
-            kind: "chat",
-            sessionId: opened.session.id,
-            initialOpened: opened,
-          })
-        }
+        onOpenSession={openChat}
+        onCreatedSession={openCreated}
+      />
+    );
+  } else {
+    screen = (
+      <MachinesScreen
+        machines={machines}
+        connection={connection}
+        onOpenSettings={onOpenSettings}
+        onPaired={async (status) => {
+          setConnection(status);
+          if (status.machine) {
+            try {
+              localStorage.setItem(LAST_MACHINE_KEY, status.machine.endpoint_id);
+            } catch {}
+          }
+          await refreshMachines();
+          setRoute({ kind: "sessions" });
+        }}
+        onConnect={async endpointId => {
+          if (connection.state === "connected" && connection.machine?.endpoint_id === endpointId) {
+            setRoute({ kind: "sessions" });
+          } else {
+            await connectToMachine(endpointId);
+          }
+        }}
+        onRemove={async endpointId => {
+          await remoteApi.removeMachine(endpointId);
+          setTerminals(prev => prev.filter(slot => slot.hostId !== endpointId));
+          selections.current.delete(endpointId);
+          await refreshMachines();
+        }}
       />
     );
   }
 
+  const shown = route.kind === "chat" && route.key === visibleTerminal ? visibleTerminal : null;
   return (
-    <MachinesScreen
-      machines={machines}
-      connection={connection}
-      theme={theme}
-      onToggleTheme={handleToggleTheme}
-      onPaired={async (status) => {
-        setConnection(status);
-        if (status.machine) {
-          try {
-            localStorage.setItem(LAST_MACHINE_KEY, status.machine.endpoint_id);
-          } catch {}
-        }
-        await refreshMachines();
-        setRoute({ kind: "sessions" });
-      }}
-      onConnect={connectToMachine}
-      onRemove={async (endpointId) => {
-        await remoteApi.removeMachine(endpointId);
-        await refreshMachines();
-      }}
-    />
+    <>
+      <div inert={shown !== null}>{screen}</div>
+      {terminals.map(({ key, ...slot }) => (
+        <MobileTerminal key={key} {...slot} visible={key === shown}
+          onHide={() => setVisibleTerminal(null)}
+          onClose={() => {
+            setVisibleTerminal(null);
+            setTerminals(prev => prev.filter(item => item.key !== key));
+          }} />
+      ))}
+    </>
   );
 };

@@ -132,6 +132,16 @@ impl SessionCatalog {
     pub fn session(&self, id: SessionId) -> anyhow::Result<SessionSnapshot> {
         session(&self.store.db, &id)
     }
+    /// All sessions and root-thread messages, matching SessionSummary::message_count.
+    pub fn storage_counts(&self) -> anyhow::Result<(u64, u64)> {
+        Ok(self.store.db.query_row(
+            "SELECT (SELECT COUNT(*) FROM sessions),
+                    (SELECT COUNT(*) FROM entries e JOIN threads t ON t.id=e.thread
+                     WHERE t.parent_run IS NULL AND e.kind IN ('submission','assistant'))",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    }
     /// Usage history for /stats over the last `days` local days, or all time.
     pub fn stats(&self, days: Option<u32>) -> anyhow::Result<Stats> {
         stats(&self.store.db, days)

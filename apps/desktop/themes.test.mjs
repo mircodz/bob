@@ -13,8 +13,8 @@ const vite = await createServer({
   optimizeDeps: { noDiscovery: true },
 });
 after(() => vite.close());
-const { themes } = await vite.ssrLoadModule("/src/utils/themes.ts");
-const { ThemePicker } = await vite.ssrLoadModule("/src/components/ThemePicker.tsx");
+const { themes } = await vite.ssrLoadModule("@bob/ui/utils/themes");
+const { ThemePicker } = await vite.ssrLoadModule("@bob/ui/components/ThemePicker");
 const html = readFileSync(new URL("index.html", import.meta.url), "utf8");
 const bootstrap = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 

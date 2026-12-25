@@ -2,21 +2,25 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   Activity,
   ArrowLeft,
-  ArrowUp,
+  Boxes,
+  Brain,
   ChevronDown,
   ChevronRight,
+  Folder,
+  PanelsTopLeft,
+  SlidersHorizontal,
+  CornerDownLeft,
   GitBranch,
   GitFork,
   ImagePlus,
   Loader2,
-  Moon,
-  MoreVertical,
   Pencil,
   Play,
   RotateCcw,
+  Send,
+  Shield,
   Shrink,
   Square,
-  Sun,
   Terminal,
   Trash2,
   Users,
@@ -32,7 +36,6 @@ import {
 } from "@bob/ui";
 import type {
   Entry,
-  GitStatusDto,
   ImageAttachmentInput,
   LiveAttemptDto,
   LiveSnapshotDto,
@@ -55,13 +58,23 @@ import {
   workspaceName,
 } from "@bob/ui/utils/format";
 import { remoteApi, type ConnectionStateEvent } from "../api/remote";
+import { WorkspaceViews, type WorkspaceSelection } from "../components/WorkspaceViews";
+
+const WORKBENCH = [
+  { id: "agents", label: "Agents", icon: Users },
+  { id: "files", label: "Files", icon: Folder },
+  { id: "changes", label: "Changes", icon: GitBranch },
+  { id: "jobs", label: "Jobs", icon: Activity },
+  { id: "terminal", label: "Terminal", icon: Terminal },
+] as const;
+type PanelId = Exclude<(typeof WORKBENCH)[number]["id"], "terminal">;
 
 interface ChatScreenProps {
   sessionId: string;
   initialOpened?: OpenedSessionDto | null;
   connection: ConnectionStateEvent;
-  theme: "dark" | "light";
-  onToggleTheme: () => void;
+  selectionRef: React.RefObject<WorkspaceSelection>;
+  onOpenTerminal: (workspace: string) => void;
   onBack: () => void;
   onOpenForkedSession: (opened: OpenedSessionDto) => void;
   onReconnect: () => Promise<void>;
@@ -89,8 +102,8 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   sessionId,
   initialOpened,
   connection,
-  theme,
-  onToggleTheme,
+  selectionRef,
+  onOpenTerminal,
   onBack,
   onOpenForkedSession,
   onReconnect,
@@ -126,8 +139,9 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
-  const [agentsOpen, setAgentsOpen] = useState(false);
-  const [menuOpen, setMenuOpen] = useState(false);
+  const drawer = useRef<HTMLDialogElement>(null);
+  const [settings, setSettings] = useState(false);
+  const [panel, setPanel] = useState<{ id: PanelId; jobId?: string } | null>(null);
   const [steeringIds, setSteeringIds] = useState<Set<string>>(() => new Set());
   const [recallingIds, setRecallingIds] = useState<Set<string>>(() => new Set());
   const [diagSheet, setDiagSheet] = useState<{
@@ -135,11 +149,6 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     loading: boolean;
     error: string | null;
     expanded: Set<number>;
-  } | null>(null);
-  const [gitSheet, setGitSheet] = useState<{
-    status: GitStatusDto | null;
-    diff: string;
-    loading: boolean;
   } | null>(null);
   const [inspector, setInspector] = useState<{
     title: string;
@@ -162,8 +171,6 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   const loadMoreReqIdRef = useRef(0);
   const diagReqIdRef = useRef(0);
   const diagOpenRef = useRef(false);
-  const gitReqIdRef = useRef(0);
-  const gitOpenRef = useRef(false);
 
   const refreshView = useCallback(
     async (threadId?: string) => {
@@ -221,8 +228,6 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
       loadMoreReqIdRef.current += 1;
       diagReqIdRef.current += 1;
       diagOpenRef.current = false;
-      gitReqIdRef.current += 1;
-      gitOpenRef.current = false;
     };
   }, []);
 
@@ -345,7 +350,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
       loadMoreReqIdRef.current += 1;
       selectedThreadRef.current = threadId;
       setSelectedThreadId(threadId);
-      setAgentsOpen(false);
+      setPanel(null);
       setLoading(true);
       setLoadingMore(false);
       try {
@@ -536,11 +541,11 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     () =>
       (metadata?.jobs ?? []).filter(
         (j) =>
-          j.kind === "shell" &&
+          j.session === sessionId && j.kind === "shell" &&
           j.background &&
           (j.state === "running" || j.state === "stopping")
       ),
-    [metadata?.jobs]
+    [metadata?.jobs, sessionId]
   );
 
   const threadDecisions = useMemo(
@@ -641,7 +646,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   const handleOpenDiagnostics = async () => {
     const reqId = ++diagReqIdRef.current;
     diagOpenRef.current = true;
-    setMenuOpen(false);
+    closeForSessionAction();
     setDiagSheet({ trace: null, loading: true, error: null, expanded: new Set() });
     try {
       const trace = await remoteApi.getSessionTrace(sessionId, selectedThreadId || null);
@@ -764,40 +769,20 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     }
   };
 
-  const closeGitSheet = useCallback(() => {
-    gitReqIdRef.current += 1;
-    gitOpenRef.current = false;
-    setGitSheet(null);
-  }, []);
-
-  const handleOpenGitDiff = async () => {
-    if (!session) return;
-    const reqId = ++gitReqIdRef.current;
-    gitOpenRef.current = true;
-    setMenuOpen(false);
-    setGitSheet({ status: null, diff: "", loading: true });
-    try {
-      const [status, diff] = await Promise.all([
-        remoteApi.getGitStatus(session.workspace),
-        remoteApi.getGitDiff(session.workspace),
-      ]);
-      if (gitReqIdRef.current !== reqId || !gitOpenRef.current) return;
-      setGitSheet({ status, diff, loading: false });
-    } catch (err) {
-      if (gitReqIdRef.current !== reqId || !gitOpenRef.current) return;
-      gitOpenRef.current = false;
-      setGitSheet(null);
-      setError(String(err));
-    }
+  const canEdit = mode === "live" && connection.state === "connected";
+  // The host discards empty sessions on close, making a retained terminal unreachable.
+  const terminalHint = connection.state !== "connected" ? "Host disconnected"
+    : mode === "read_only" ? "Read-only session"
+    : !canEdit ? "Connecting…"
+    : initialOpened && isRootThread && !entries.length ? "Send a message first"
+    : null;
+  const closeForSessionAction = () => {
+    drawer.current?.close();
+    setPanel(null);
   };
-
-  const handleInspectJob = async (jobId: string, title: string) => {
-    try {
-      const out = await remoteApi.getJobOutput(jobId, sessionId);
-      setInspector({ title, text: out || "(no output yet)" });
-    } catch (err) {
-      setError(String(err));
-    }
+  const showDrawer = (composer: boolean) => {
+    setSettings(composer);
+    drawer.current?.showModal();
   };
 
   const headerTitle = isRootThread
@@ -807,10 +792,10 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
 
   return (
     <div className="mobile-root">
-      <header className="mobile-topbar">
+      <header className="mobile-topbar" inert={!!panel} aria-hidden={!!panel}>
         <button
           type="button"
-          className="mobile-icon-btn"
+          className="btn-ghost mobile-icon-btn"
           onClick={() => {
             if (!isRootThread && rootThreadId) {
               void handleSelectThread(rootThreadId);
@@ -823,6 +808,11 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
           <ArrowLeft size={19} />
         </button>
 
+        <span
+          className={`conn-dot ${connection.state}`}
+          title={`Connection: ${connection.state}`}
+        />
+
         <div className="mobile-topbar-title">
           <span className="mobile-topbar-heading">{headerTitle}</span>
           <span className="mobile-topbar-sub">
@@ -831,34 +821,14 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
           </span>
         </div>
 
-        <span
-          className={`conn-dot ${connection.state}`}
-          title={`Connection: ${connection.state}`}
-        />
-
-        {(view?.threads.length ?? 0) > 1 && (
-          <button
-            type="button"
-            className="mobile-icon-btn"
-            onClick={() => setAgentsOpen(true)}
-            title="Agents"
-          >
-            <Users size={18} />
-            {waitingAgentsCount > 0 ? (
-              <span className="mobile-badge">{waitingAgentsCount}</span>
-            ) : activeAgentsCount > 0 ? (
-              <span className="mobile-badge active">{activeAgentsCount}</span>
-            ) : null}
-          </button>
-        )}
-
-        <button
-          type="button"
-          className="mobile-icon-btn"
-          onClick={() => setMenuOpen(true)}
-          title="Session actions"
-        >
-          <MoreVertical size={18} />
+        <button type="button" className="btn-ghost mobile-icon-btn" disabled={!session}
+          onClick={() => showDrawer(false)} aria-label="Workbench" aria-haspopup="dialog">
+          <PanelsTopLeft size={19} />
+          {waitingAgentsCount > 0 ? (
+            <span className="mobile-badge">{waitingAgentsCount}</span>
+          ) : activeAgentsCount > 0 ? (
+            <span className="mobile-badge active">{activeAgentsCount}</span>
+          ) : null}
         </button>
       </header>
 
@@ -872,8 +842,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
           {connection.state === "disconnected" && (
             <button
               type="button"
-              className="mobile-btn subtle"
-              style={{ height: 28, padding: "0 10px", fontSize: 12 }}
+              className="btn-secondary mobile-btn"
               onClick={() => {
                 void onReconnect().catch((err) => setError(String(err)));
               }}
@@ -889,8 +858,8 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
           <span style={{ flex: 1 }}>{error}</span>
           <button
             type="button"
-            className="mobile-icon-btn"
-            style={{ width: 24, height: 24 }}
+            className="btn-ghost mobile-icon-btn"
+            aria-label="Dismiss error"
             onClick={() => setError(null)}
           >
             <X size={14} />
@@ -898,7 +867,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         </div>
       )}
 
-      <div className="mobile-chat-body">
+      <div className="mobile-chat-body" inert={!!panel} aria-hidden={!!panel}>
         <div className="mobile-chat-transcript">
           {loading && entries.length === 0 ? (
             <div className="mobile-empty">
@@ -938,12 +907,11 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
             </span>
             <button
               type="button"
-              className="mobile-btn subtle"
-              style={{ height: 28, padding: "0 10px", fontSize: 12 }}
+              className="btn-secondary mobile-btn"
               onClick={() =>
                 waitingAgents.length === 1
                   ? handleSelectThread(waitingAgents[0].id)
-                  : setAgentsOpen(true)
+                  : setPanel({ id: "agents" })
               }
             >
               Inspect
@@ -972,7 +940,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                 key={job.id}
                 type="button"
                 className="mobile-job-pill"
-                onClick={() => handleInspectJob(job.id, job.title)}
+                onClick={() => setPanel({ id: "jobs", jobId: job.id })}
               >
                 <Terminal size={12} />
                 <span>{job.title}</span>
@@ -983,11 +951,11 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
 
         {/* Composer */}
         <div className="mobile-composer-wrap">
-          <div className="mobile-composer-shell">
+          <div className="composer-shell">
             {todos.length > 0 && <TodoShelf todos={todos} embedded={true} />}
 
             {queuedMessages.length > 0 && mode === "live" && (
-              <div className={`queue-shelf ${todos.length > 0 ? "stacked" : "top"} mobile-queue-shelf`}>
+              <div className={`queue-shelf ${todos.length > 0 ? "stacked" : "top"}`}>
                 <div className="queue-shelf-head">
                   <span>Queued ({queuedMessages.length})</span>
                 </div>
@@ -1004,7 +972,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                             disabled={busyItem}
                             onClick={() => void handleSteerQueued(item.id)}
                           >
-                            <Zap size={11} />
+                            <Zap size={14} />
                             {item.steering ? "Steering…" : "Steer"}
                           </button>
                           <button
@@ -1014,7 +982,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                             title="Edit"
                             onClick={() => void handleRecallQueued(item.id, item.text, true)}
                           >
-                            <Pencil size={12} />
+                            <Pencil size={15} />
                           </button>
                           <button
                             type="button"
@@ -1023,7 +991,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                             title="Remove"
                             onClick={() => void handleRecallQueued(item.id, item.text, false)}
                           >
-                            <X size={12} />
+                            <X size={15} />
                           </button>
                         </div>
                       </div>
@@ -1034,36 +1002,39 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
             )}
 
             {pendingImages.length > 0 && (
-              <div className="mobile-composer-attachments">
+              <div className="pending-images-strip">
                 {pendingImages.map((img) => (
-                  <div key={img.id} className="mobile-attachment-chip">
-                    <img src={img.previewUrl} alt={img.filename ?? "attachment"} />
+                  <div key={img.id} className="pending-image-chip">
+                    <img className="pending-image-thumb" src={img.previewUrl} alt={img.filename ?? "attachment"} />
+                    <span className="pending-image-name">{img.filename}</span>
                     <button
                       type="button"
-                      className="mobile-attachment-remove"
+                      className="pending-image-remove"
+                      aria-label={`Remove ${img.filename ?? "attachment"}`}
                       onClick={() =>
                         setPendingImages((prev) =>
                           prev.filter((item) => item.id !== img.id)
                         )
                       }
                     >
-                      <X size={11} />
+                      <X size={14} />
                     </button>
                   </div>
                 ))}
               </div>
             )}
 
-            <div className="mobile-composer-row">
+            <div className="composer-box">
               <textarea
                 ref={textareaRef}
                 rows={1}
-                className="mobile-composer-input"
+                className="composer-textarea"
+                aria-label="Message bob"
                 placeholder={
                   mode === "read_only"
                     ? "Read-only session (active in CLI)"
                     : isBusy
-                      ? "Queue follow-up or tap bolt to steer…"
+                      ? "Queue a follow-up or steer…"
                       : "Message bob…"
                 }
                 disabled={mode !== "live" || connection.state !== "connected"}
@@ -1077,85 +1048,113 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                 }}
               />
 
-              {isBusy && !draft.trim() && pendingImages.length === 0 ? (
-                <button
-                  type="button"
-                  className="mobile-send-btn stop"
-                  onClick={handleStop}
-                  disabled={isStopping}
-                  title="Stop"
-                >
-                  <Square size={15} fill="currentColor" />
-                </button>
-              ) : (
-                <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-                  {isBusy && (draft.trim() || pendingImages.length > 0) && (
-                    <button
-                      type="button"
-                      className="mobile-send-btn steer"
-                      onClick={() => void handleSend(true)}
-                      disabled={sending || mode !== "live" || connection.state !== "connected"}
-                      title="Steer immediately"
-                    >
-                      <Zap size={15} />
-                    </button>
-                  )}
+              <div className="composer-footer">
+                <div className="composer-controls">
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept="image/*"
+                    multiple
+                    hidden
+                    onChange={(e) => {
+                      handlePickImages(e.target.files);
+                      e.target.value = "";
+                    }}
+                  />
                   <button
                     type="button"
-                    className="mobile-send-btn"
-                    onClick={() => void handleSend(false)}
-                    disabled={
-                      sending ||
-                      mode !== "live" ||
-                      connection.state !== "connected" ||
-                      (!draft.trim() && pendingImages.length === 0)
-                    }
-                    title={isBusy ? "Queue" : "Send"}
+                    className="btn-ghost composer-icon-btn"
+                    onClick={() => fileInputRef.current?.click()}
+                    disabled={!canEdit}
+                    aria-label="Attach image"
+                    title="Attach image"
                   >
-                    {sending ? (
-                      <Loader2 size={16} className="spin" />
-                    ) : (
-                      <ArrowUp size={17} />
+                    <ImagePlus size={13} />
+                  </button>
+                  <button type="button" className="btn-ghost mobile-settings"
+                    onClick={() => showDrawer(true)} disabled={!session}
+                    aria-label="Composer settings" aria-haspopup="dialog">
+                    {policyValue === "normal" ? <SlidersHorizontal size={13} /> : (
+                      <span className={`composer-chip ${policyValue === "auto_accept" ? "auto" : policyValue}`}>
+                        {policyValue === "yolo" ? <Zap size={11} /> : <SlidersHorizontal size={11} />}
+                        {policyValue === "auto_accept" ? "Auto" : policyValue === "plan" ? "Plan" : "YOLO"}
+                      </span>
                     )}
                   </button>
                 </div>
-              )}
+                <div className="composer-actions">
+                  {isBusy && !draft.trim() && pendingImages.length === 0 ? (
+                    <button
+                      type="button"
+                      className="btn-danger composer-act-btn"
+                      onClick={handleStop}
+                      disabled={isStopping}
+                    >
+                      {isStopping ? <Loader2 size={15} className="spin" /> : <Square size={12} />}
+                      {isStopping ? "Stopping…" : "Stop"}
+                    </button>
+                  ) : (
+                    <>
+                      {isBusy && (
+                        <button
+                          type="button"
+                          className="queue-steer-btn"
+                          onClick={() => void handleSend(true)}
+                          disabled={sending || mode !== "live" || connection.state !== "connected"}
+                          title="Steer immediately"
+                        >
+                          <Zap size={15} />
+                          Steer
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn-primary composer-send-btn"
+                        onClick={() => void handleSend(false)}
+                        disabled={
+                          sending ||
+                          mode !== "live" ||
+                          connection.state !== "connected" ||
+                          (!draft.trim() && pendingImages.length === 0)
+                        }
+                      >
+                        {sending ? (
+                          <Loader2 size={16} className="spin" />
+                        ) : isBusy ? (
+                          <CornerDownLeft size={16} />
+                        ) : (
+                          <Send size={16} />
+                        )}
+                        {isBusy ? "Queue" : "Send"}
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
             </div>
+          </div>
+        </div>
+      </div>
 
-            <div className="mobile-composer-footer">
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept="image/*"
-                multiple
-                style={{ display: "none" }}
-                onChange={(e) => {
-                  handlePickImages(e.target.files);
-                  e.target.value = "";
-                }}
-              />
-              <button
-                type="button"
-                className="mobile-pill-btn"
-                onClick={() => fileInputRef.current?.click()}
-                disabled={mode !== "live"}
-                title="Attach image"
-              >
-                <ImagePlus size={13} />
-              </button>
-
-              {session && (
-                <>
+      <dialog ref={drawer} className="mobile-dialog" aria-label={settings ? "Composer settings" : "Workbench"}
+        onClick={(event) => { if (event.target === event.currentTarget) drawer.current?.close(); }}>
+        <div className="mobile-sheet">
+          <div className="mobile-sheet-head">
+            <span className="mobile-sheet-title">{settings ? "Composer settings" : "Workbench"}</span>
+            <button className="btn-ghost mobile-icon-btn" aria-label="Close drawer" onClick={() => drawer.current?.close()}>
+              <X size={19} />
+            </button>
+          </div>
+          <div className="mobile-sheet-body mobile-drawer" key={settings ? "settings" : "workbench"}>
+            {settings && session ? (
+              <>
+                <label className="mobile-setting">
+                  <Shield size={19} /> Permissions
+                  <span>{policyValue === "auto_accept" ? "Auto-Accept" : policyValue === "normal" ? "Ask" : policyValue === "plan" ? "Plan" : "YOLO"}</span>
+                  <ChevronDown size={15} />
                   <select
-                    className={`mobile-pill-select ${
-                      policyValue === "yolo"
-                        ? "yolo"
-                        : policyValue === "plan"
-                          ? "plan"
-                          : ""
-                    }`}
                     value={policyValue}
-                    disabled={mode !== "live"}
+                    disabled={!canEdit}
                     onChange={(e) => handlePolicyChange(e.target.value)}
                     aria-label="Permission policy"
                   >
@@ -1164,11 +1163,14 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                     <option value="plan">Plan</option>
                     <option value="yolo">YOLO</option>
                   </select>
-
+                </label>
+                <label className="mobile-setting">
+                  <Boxes size={19} /> Model
+                  <span>{displayModelLabel(session.profile.model)}</span>
+                  <ChevronDown size={15} />
                   <select
-                    className="mobile-pill-select"
                     value={session.profile.model}
-                    disabled={mode !== "live"}
+                    disabled={!canEdit}
                     onChange={(e) => handleModelChange(e.target.value)}
                     aria-label="Model"
                   >
@@ -1184,35 +1186,162 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                       </option>
                     )}
                   </select>
-
+                </label>
+                <label className="mobile-setting">
+                  <Brain size={19} /> Thinking
+                  <span>{session.profile.reasoning}</span>
+                  <ChevronDown size={15} />
                   <select
-                    className="mobile-pill-select"
                     value={session.profile.reasoning}
-                    disabled={mode !== "live"}
+                    disabled={!canEdit}
                     onChange={(e) => handleReasoningChange(e.target.value)}
                     aria-label="Thinking effort"
                   >
                     {REASONING_LEVELS.map((lvl) => (
                       <option key={lvl} value={lvl}>
-                        ✦ {lvl}
+                        {lvl}
                       </option>
                     ))}
                   </select>
-                </>
-              )}
-            </div>
+                </label>
+              </>
+            ) : (
+              <>
+                {WORKBENCH.map(({ id, label, icon: Icon }) => (
+                  <button key={id} className="btn-ghost mobile-menu-item" disabled={id === "terminal" && !!terminalHint}
+                    onClick={() => {
+                      drawer.current?.close();
+                      if (id === "terminal") {
+                        setPanel(null);
+                        if (session) onOpenTerminal(session.workspace);
+                      } else {
+                        setPanel({ id });
+                      }
+                    }}>
+                    <Icon size={19} /> {label}
+                    {id === "terminal" && terminalHint ? (
+                      <small>{terminalHint}</small>
+                    ) : <ChevronRight size={16} />}
+                  </button>
+                ))}
+                <div className="mobile-drawer-section">Session</div>
+                <button
+                  type="button"
+                  className="btn-ghost mobile-menu-item"
+                  onClick={() => void handleOpenDiagnostics()}
+                >
+                  <Activity size={17} />
+                  Session diagnostics
+                </button>
+                {canEdit && (
+                  <>
+                    <button
+                      type="button"
+                      className="btn-ghost mobile-menu-item"
+                      onClick={async () => {
+                        closeForSessionAction();
+                        try {
+                          await remoteApi.resumeThread(selectedThreadId, sessionId);
+                          await refreshView();
+                        } catch (err) {
+                          setError(String(err));
+                        }
+                      }}
+                    >
+                      <Play size={17} />
+                      Resume thread
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost mobile-menu-item"
+                      onClick={async () => {
+                        closeForSessionAction();
+                        try {
+                          const forked = await remoteApi.forkSession(sessionId);
+                          onOpenForkedSession(forked);
+                        } catch (err) {
+                          setError(String(err));
+                        }
+                      }}
+                    >
+                      <GitFork size={17} />
+                      Fork session
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost mobile-menu-item"
+                      onClick={async () => {
+                        closeForSessionAction();
+                        try {
+                          await remoteApi.compactThread(selectedThreadId, sessionId);
+                          await refreshView();
+                        } catch (err) {
+                          setError(String(err));
+                        }
+                      }}
+                    >
+                      <Shrink size={17} />
+                      Compact context
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost mobile-menu-item"
+                      onClick={async () => {
+                        closeForSessionAction();
+                        try {
+                          await remoteApi.unwindThread(selectedThreadId, sessionId);
+                          await refreshView();
+                        } catch (err) {
+                          setError(String(err));
+                        }
+                      }}
+                    >
+                      <RotateCcw size={17} />
+                      Unwind last turn
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost mobile-menu-item"
+                      style={{ color: "var(--red-text)" }}
+                      onClick={async () => {
+                        closeForSessionAction();
+                        try {
+                          await remoteApi.clearThread(selectedThreadId, sessionId);
+                          setEntries([]);
+                          setHasMoreBefore(false);
+                          await refreshView();
+                        } catch (err) {
+                          setError(String(err));
+                        }
+                      }}
+                    >
+                      <Trash2 size={17} />
+                      Clear thread
+                    </button>
+                  </>
+                )}
+              </>
+            )}
           </div>
         </div>
-      </div>
+      </dialog>
 
-      {/* Agents sheet */}
-      {agentsOpen && view && (
-        <div
-          className="mobile-sheet-backdrop"
-          onClick={() => setAgentsOpen(false)}
-        >
-          <div className="mobile-sheet" onClick={(e) => e.stopPropagation()}>
-            <AgentsSidebar
+      {panel && session && (
+        <section className="mobile-root mobile-workbench">
+          <header className="mobile-topbar">
+            <button className="btn-ghost mobile-icon-btn" aria-label="Back to chat" onClick={() => setPanel(null)}>
+              <ArrowLeft size={19} />
+            </button>
+            <div className="mobile-topbar-title">
+              <span className="mobile-topbar-heading">{WORKBENCH.find(item => item.id === panel.id)?.label}</span>
+              <span className="mobile-topbar-sub">{session.workspace}</span>
+            </div>
+            <button className="btn-ghost mobile-icon-btn" aria-label="Workbench" onClick={() => showDrawer(false)}>
+              <PanelsTopLeft size={19} />
+            </button>
+          </header>
+          {panel.id === "agents" ? view && (
+            <AgentsSidebar embedded
               threads={view.threads}
               threadDetails={metadata?.threads ?? []}
               rootThreadId={rootThreadId}
@@ -1235,147 +1364,13 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                   setError(String(err));
                 }
               }}
-              onClose={() => setAgentsOpen(false)}
             />
-          </div>
-        </div>
-      )}
-
-      {/* Session actions menu sheet */}
-      {menuOpen && (
-        <div
-          className="mobile-sheet-backdrop"
-          onClick={() => setMenuOpen(false)}
-        >
-          <div className="mobile-sheet" onClick={(e) => e.stopPropagation()}>
-            <div className="mobile-sheet-head">
-              <span className="mobile-sheet-title">Session Actions</span>
-              <button
-                type="button"
-                className="mobile-icon-btn"
-                onClick={() => setMenuOpen(false)}
-              >
-                <X size={18} />
-              </button>
-            </div>
-            <div className="mobile-sheet-body">
-              <button
-                type="button"
-                className="mobile-menu-item"
-                onClick={handleOpenGitDiff}
-              >
-                <GitBranch size={17} />
-                Git status & diff
-              </button>
-              <button
-                type="button"
-                className="mobile-menu-item"
-                onClick={() => void handleOpenDiagnostics()}
-              >
-                <Activity size={17} />
-                Session diagnostics
-              </button>
-              {mode === "live" && (
-                <>
-                  <button
-                    type="button"
-                    className="mobile-menu-item"
-                    onClick={async () => {
-                      setMenuOpen(false);
-                      try {
-                        await remoteApi.resumeThread(selectedThreadId, sessionId);
-                        await refreshView();
-                      } catch (err) {
-                        setError(String(err));
-                      }
-                    }}
-                  >
-                    <Play size={17} />
-                    Resume thread
-                  </button>
-                  <button
-                    type="button"
-                    className="mobile-menu-item"
-                    onClick={async () => {
-                      setMenuOpen(false);
-                      try {
-                        const forked = await remoteApi.forkSession(sessionId);
-                        onOpenForkedSession(forked);
-                      } catch (err) {
-                        setError(String(err));
-                      }
-                    }}
-                  >
-                    <GitFork size={17} />
-                    Fork session
-                  </button>
-                  <button
-                    type="button"
-                    className="mobile-menu-item"
-                    onClick={async () => {
-                      setMenuOpen(false);
-                      try {
-                        await remoteApi.compactThread(selectedThreadId, sessionId);
-                        await refreshView();
-                      } catch (err) {
-                        setError(String(err));
-                      }
-                    }}
-                  >
-                    <Shrink size={17} />
-                    Compact context
-                  </button>
-                  <button
-                    type="button"
-                    className="mobile-menu-item"
-                    onClick={async () => {
-                      setMenuOpen(false);
-                      try {
-                        await remoteApi.unwindThread(selectedThreadId, sessionId);
-                        await refreshView();
-                      } catch (err) {
-                        setError(String(err));
-                      }
-                    }}
-                  >
-                    <RotateCcw size={17} />
-                    Unwind last turn
-                  </button>
-                  <button
-                    type="button"
-                    className="mobile-menu-item"
-                    style={{ color: "var(--red-text)" }}
-                    onClick={async () => {
-                      setMenuOpen(false);
-                      try {
-                        await remoteApi.clearThread(selectedThreadId, sessionId);
-                        setEntries([]);
-                        setHasMoreBefore(false);
-                        await refreshView();
-                      } catch (err) {
-                        setError(String(err));
-                      }
-                    }}
-                  >
-                    <Trash2 size={17} />
-                    Clear thread
-                  </button>
-                </>
-              )}
-              <button
-                type="button"
-                className="mobile-menu-item"
-                onClick={() => {
-                  onToggleTheme();
-                  setMenuOpen(false);
-                }}
-              >
-                {theme === "dark" ? <Sun size={17} /> : <Moon size={17} />}
-                Switch to {theme === "dark" ? "light" : "dark"} theme
-              </button>
-            </div>
-          </div>
-        </div>
+          ) : (
+            <WorkspaceViews view={panel.id} workspace={session.workspace} sessionId={sessionId}
+              hostId={connection.machine?.endpoint_id} jobs={metadata?.jobs ?? []} initialJobId={panel.jobId}
+              selectionRef={selectionRef} readOnly={!canEdit} onRefresh={scheduleRefresh} />
+          )}
+        </section>
       )}
 
       {/* Session diagnostics sheet */}
@@ -1390,7 +1385,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
               <span className="mobile-sheet-title">Session Diagnostics</span>
               <button
                 type="button"
-                className="mobile-icon-btn"
+                className="btn-ghost mobile-icon-btn"
                 onClick={closeDiagSheet}
               >
                 <X size={18} />
@@ -1582,57 +1577,6 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         </div>
       )}
 
-      {/* Git status & diff sheet */}
-      {gitSheet && (
-        <div
-          className="mobile-sheet-backdrop"
-          onClick={closeGitSheet}
-        >
-          <div className="mobile-sheet" onClick={(e) => e.stopPropagation()}>
-            <div className="mobile-sheet-head">
-              <GitBranch size={16} />
-              <span className="mobile-sheet-title">
-                {gitSheet.status?.branch || "Git diff"}
-              </span>
-              <button
-                type="button"
-                className="mobile-icon-btn"
-                onClick={closeGitSheet}
-              >
-                <X size={18} />
-              </button>
-            </div>
-            <div className="mobile-sheet-body">
-              {gitSheet.loading ? (
-                <div className="mobile-empty">
-                  <Loader2 size={20} className="spin" />
-                </div>
-              ) : (
-                <>
-                  {gitSheet.status && (
-                    <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-                      {gitSheet.status.files.map((f) => (
-                        <span key={f.path} className="session-chip">
-                          {f.status} {f.path}
-                        </span>
-                      ))}
-                      {gitSheet.status.files.length === 0 && (
-                        <span style={{ color: "var(--text-3)", fontSize: 13 }}>
-                          Working tree is clean.
-                        </span>
-                      )}
-                    </div>
-                  )}
-                  {gitSheet.diff && (
-                    <pre className="mobile-inspector-pre">{gitSheet.diff}</pre>
-                  )}
-                </>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
-
       {/* Full output / image inspector sheet */}
       {inspector && (
         <div
@@ -1644,7 +1588,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
               <span className="mobile-sheet-title">{inspector.title}</span>
               <button
                 type="button"
-                className="mobile-icon-btn"
+                className="btn-ghost mobile-icon-btn"
                 onClick={() => setInspector(null)}
               >
                 <X size={18} />

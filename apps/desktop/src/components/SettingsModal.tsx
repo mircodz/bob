@@ -21,6 +21,7 @@ import {
   type MachineStatusDto,
   type NotificationStatus,
   type RemoteStatusDto,
+  type StorageStats,
 } from "../api/tauri";
 import type {
   ProviderAuthStatusDto,
@@ -32,13 +33,14 @@ import {
   writeNotificationPreferences,
   type NotificationPreferences,
 } from "../utils/storage";
+import { formatBytes } from "../utils/format";
 import { LspModal } from "./LspModal";
 import { McpModal } from "./McpModal";
 import { ProvidersPanel } from "./ProvidersPanel";
 import { RemoteModal } from "./RemoteModal";
 import { VoiceModal } from "./VoiceModal";
-import { ThemePicker } from "./ThemePicker";
-import type { ThemeId } from "../utils/themes";
+import { ThemePicker } from "@bob/ui/components/ThemePicker";
+import type { ThemeId } from "@bob/ui/utils/themes";
 
 export type SettingsTab = "general" | "providers" | "mcp" | "lsp" | "voice" | "remote";
 
@@ -47,6 +49,7 @@ interface SettingsModalProps {
   theme: ThemeId;
   onSetTheme: (theme: ThemeId) => void;
   databasePath?: string | null;
+  databaseHostId?: string | null;
   workspace?: string | null;
   sessionId?: string | null;
   lspServers?: LspServerHealthDto[];
@@ -76,6 +79,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   theme,
   onSetTheme,
   databasePath,
+  databaseHostId,
   workspace,
   sessionId,
   lspServers = [],
@@ -98,6 +102,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     initialTab === "voice" && !voiceSupported ? "general" : initialTab
   );
   const [copiedDb, setCopiedDb] = useState(false);
+  const [storage, setStorage] = useState<StorageStats | "unavailable" | null>(null);
   const [notifPrefs, setNotifPrefs] = useState<NotificationPreferences>(() =>
     readNotificationPreferences()
   );
@@ -123,6 +128,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     if (tab !== "general") return;
     loadNotifStatus();
   }, [loadNotifStatus, tab]);
+
+  useEffect(() => {
+    if (tab !== "general") return;
+    let cancelled = false;
+    setStorage(null);
+    api.getStorageStats(databaseHostId).then(
+      stats => { if (!cancelled) setStorage(stats); },
+      () => { if (!cancelled) setStorage("unavailable"); }
+    );
+    return () => { cancelled = true; };
+  }, [tab, databaseHostId]);
 
   const updateNotifPref = useCallback(
     <K extends keyof NotificationPreferences>(
@@ -433,6 +449,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="settings-row">
                     <div className="settings-row-copy">
                       <div className="settings-row-title">Sessions Database</div>
+                      <div className="settings-row-desc" role="status">
+                        {storage === null ? "Calculating storage…" : storage === "unavailable" ? "Storage totals unavailable" : (
+                          <>
+                            {formatBytes(storage.database_bytes)} on disk · {storage.sessions.toLocaleString()} {storage.sessions === 1 ? "session" : "sessions"} · {storage.messages.toLocaleString()} {storage.messages === 1 ? "message" : "messages"}
+                          </>
+                        )}
+                      </div>
                       <div
                         className="settings-row-desc mono"
                         style={{ wordBreak: "break-all" }}

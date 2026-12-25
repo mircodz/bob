@@ -6,7 +6,8 @@ use crate::core::memory::{
 use crate::host::dto::{
     BootstrapDto, ImageAttachmentInput, LiveSnapshotDto, LspServerHealthDto, LspStatusEventDto,
     MemoryItemDto, MemorySnapshotDto, OpenedSessionDto, PreviewSessionDto, ProviderAuthEventDto,
-    ReadonlyTickDto, SessionListDto, SessionStatusEventDto, TraceManifestDto, WorkspaceGroupDto,
+    ReadonlyTickDto, SessionListDto, SessionStatusEventDto, StorageStatsDto, TraceManifestDto,
+    WorkspaceGroupDto,
 };
 use crate::kernel::{
     ApprovalOptions, ArtifactId, AttachmentData, Command, CommandId, ContentSearchPage,
@@ -1640,6 +1641,27 @@ impl SessionHost {
         handle.session(sid).await
     }
 
+    fn database_bytes(&self) -> u64 {
+        let mut wal = self.database.as_os_str().to_owned();
+        wal.push("-wal");
+        std::fs::metadata(&self.database).map_or(0, |m| m.len())
+            + std::fs::metadata(wal).map_or(0, |m| m.len())
+    }
+
+    pub async fn get_storage_stats(&self) -> Result<StorageStatsDto> {
+        if !self.database.try_exists()? {
+            return Ok(StorageStatsDto::default());
+        }
+        let (sessions, messages) = self
+            .with_catalog(|catalog| catalog.storage_counts())
+            .await?;
+        Ok(StorageStatsDto {
+            database_bytes: self.database_bytes(),
+            sessions,
+            messages,
+        })
+    }
+
     pub async fn get_stats(&self, days: Option<u32>) -> Result<Stats> {
         if !self.database.exists() {
             return Ok(Stats::default());
@@ -1665,17 +1687,10 @@ impl SessionHost {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .map(ThreadId);
-        let db_path = self.database.clone();
         let mut trace = self
             .with_catalog(move |catalog| catalog.session_trace(&sid, tid.as_ref()))
             .await?;
-        let mut bytes = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
-        let mut wal = db_path.into_os_string();
-        wal.push("-wal");
-        bytes += std::fs::metadata(PathBuf::from(wal))
-            .map(|m| m.len())
-            .unwrap_or(0);
-        trace.database_bytes = bytes;
+        trace.database_bytes = self.database_bytes();
         Ok(trace)
     }
 

@@ -1,0 +1,104 @@
+.mobile-workspace {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  background: var(--bg-canvas);
+}
+
+.mw-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding-bottom: 16px;
+}
+
+.mw-toolbar,
+.mw-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 48px;
+  font: 13px/1.5 var(--font-mono);
+}
+
+.mw-toolbar {
+  background: var(--bg-rail);
+  padding: 2px 8px;
+  color: var(--text-2);
+}
+
+.mw-toolbar .mobile-icon-btn {
+  width: 44px;
+  height: 44px;
+}
+
+.mw-toolbar > span,
+.mw-row > span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.mw-toolbar > span {
+  max-height: 4.5em;
+  overflow: auto;
+  padding-inline: 6px;
+}
+
+.mw-row {
+  width: 100%;
+  padding: 10px 14px;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+}
+
+.mw-row:active {
+  background: var(--bg-active);
+}
+
+.mw-row svg {
+  flex-shrink: 0;
+}
+
+.mw-note,
+.mw-muted,
+.mw-row small {
+  display: block;
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.mw-note {
+  padding: 10px 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.mw-note svg {
+  vertical-align: middle;
+}
+
+.mw-row .mw-active {
+  color: var(--green);
+}
+
+.mw-row .mw-error,
+.mw-error {
+  color: var(--red);
+}
+
+pre.mw-code {
+  margin: 0;
+  padding: 10px 14px;
+  font: 12px/1.6 var(--font-mono);
+  tab-size: 2;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  -webkit-user-select: text;
+  user-select: text;
+}

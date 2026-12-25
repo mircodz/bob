@@ -5,11 +5,10 @@ import {
   ChevronRight,
   FolderOpen,
   Loader2,
-  Moon,
+  Settings,
   Plus,
   RefreshCw,
   Search,
-  Sun,
   X,
 } from "lucide-react";
 import type {
@@ -30,9 +29,8 @@ import { remoteApi, type ConnectionStateEvent } from "../api/remote";
 
 interface SessionsScreenProps {
   connection: ConnectionStateEvent;
-  theme: "dark" | "light";
   sessionStatuses: Record<string, SessionStatusEventDto>;
-  onToggleTheme: () => void;
+  onOpenSettings: () => void;
   onOpenMachines: () => void;
   onReconnect: () => Promise<void>;
   onOpenSession: (sessionId: string) => void;
@@ -41,9 +39,8 @@ interface SessionsScreenProps {
 
 export const SessionsScreen: React.FC<SessionsScreenProps> = ({
   connection,
-  theme,
   sessionStatuses,
-  onToggleTheme,
+  onOpenSettings,
   onOpenMachines,
   onReconnect,
   onOpenSession,
@@ -184,7 +181,7 @@ export const SessionsScreen: React.FC<SessionsScreenProps> = ({
   return (
     <div className="mobile-root">
       <header className="mobile-topbar">
-        <button type="button" className="conn-pill" onClick={onOpenMachines}>
+        <button type="button" className="btn-secondary conn-pill" onClick={onOpenMachines}>
           <span className={`conn-dot ${connection.state}`} />
           <span className="conn-pill-name">{machineName}</span>
           <ChevronDown size={14} style={{ flexShrink: 0, opacity: 0.7 }} />
@@ -194,7 +191,7 @@ export const SessionsScreen: React.FC<SessionsScreenProps> = ({
 
         <button
           type="button"
-          className="mobile-icon-btn"
+          className="btn-ghost mobile-icon-btn"
           onClick={() => setStatsOpen(true)}
           disabled={connection.state !== "connected"}
           title="Usage & stats"
@@ -203,7 +200,7 @@ export const SessionsScreen: React.FC<SessionsScreenProps> = ({
         </button>
         <button
           type="button"
-          className="mobile-icon-btn"
+          className="btn-ghost mobile-icon-btn"
           onClick={() => loadSessions(search)}
           disabled={loading || connection.state !== "connected"}
           title="Refresh sessions"
@@ -212,15 +209,15 @@ export const SessionsScreen: React.FC<SessionsScreenProps> = ({
         </button>
         <button
           type="button"
-          className="mobile-icon-btn"
-          onClick={onToggleTheme}
-          title="Toggle theme"
+          className="btn-ghost mobile-icon-btn"
+          onClick={onOpenSettings}
+          aria-label="Settings"
         >
-          {theme === "dark" ? <Sun size={17} /> : <Moon size={17} />}
+          <Settings size={18} />
         </button>
         <button
           type="button"
-          className="mobile-icon-btn"
+          className="btn-ghost mobile-icon-btn"
           onClick={() => setNewOpen(true)}
           disabled={connection.state !== "connected"}
           title="New session"
@@ -240,8 +237,7 @@ export const SessionsScreen: React.FC<SessionsScreenProps> = ({
             {connection.state === "disconnected" && (
               <button
                 type="button"
-                className="mobile-btn subtle"
-                style={{ height: 30, padding: "0 10px", fontSize: 12 }}
+                className="btn-secondary mobile-btn"
                 onClick={async () => {
                   setError(null);
                   try {
@@ -270,8 +266,8 @@ export const SessionsScreen: React.FC<SessionsScreenProps> = ({
           {search && (
             <button
               type="button"
-              className="mobile-icon-btn"
-              style={{ width: 26, height: 26 }}
+              className="btn-ghost mobile-icon-btn"
+              aria-label="Clear search"
               onClick={() => setSearch("")}
             >
               <X size={14} />
@@ -290,7 +286,7 @@ export const SessionsScreen: React.FC<SessionsScreenProps> = ({
             {!search && (
               <button
                 type="button"
-                className="mobile-btn primary"
+                className="btn-primary mobile-btn"
                 onClick={() => setNewOpen(true)}
               >
                 <Plus size={16} />
@@ -363,7 +359,7 @@ export const SessionsScreen: React.FC<SessionsScreenProps> = ({
                 <div key={g.id} style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                   <button
                     type="button"
-                    className="mobile-group-head"
+                    className="btn-ghost mobile-group-head"
                     onClick={() =>
                       setCollapsedGroups((prev) => {
                         const next = new Set(prev);
@@ -401,7 +397,8 @@ export const SessionsScreen: React.FC<SessionsScreenProps> = ({
               <span className="mobile-sheet-title">New Session</span>
               <button
                 type="button"
-                className="mobile-icon-btn"
+                className="btn-ghost mobile-icon-btn"
+                aria-label="Close new session"
                 onClick={() => setNewOpen(false)}
               >
                 <X size={18} />
@@ -427,11 +424,7 @@ export const SessionsScreen: React.FC<SessionsScreenProps> = ({
                       key={ws}
                       type="button"
                       className={`session-chip ${newWorkspace === ws ? "selected" : ""}`}
-                      style={{
-                        cursor: "pointer",
-                        height: 28,
-                        padding: "0 10px",
-                      }}
+                      aria-pressed={newWorkspace === ws}
                       onClick={() => setNewWorkspace(ws)}
                     >
                       {workspaceName(ws)}
@@ -442,7 +435,7 @@ export const SessionsScreen: React.FC<SessionsScreenProps> = ({
 
               <button
                 type="submit"
-                className="mobile-btn primary"
+                className="btn-primary mobile-btn"
                 disabled={creating || !newWorkspace.trim()}
                 style={{ marginTop: 6 }}
               >
@@ -470,7 +463,8 @@ export const SessionsScreen: React.FC<SessionsScreenProps> = ({
               <span className="mobile-sheet-title">Usage &amp; Activity</span>
               <button
                 type="button"
-                className="mobile-icon-btn"
+                className="btn-ghost mobile-icon-btn"
+                aria-label="Close usage and activity"
                 onClick={() => setStatsOpen(false)}
               >
                 <X size={18} />

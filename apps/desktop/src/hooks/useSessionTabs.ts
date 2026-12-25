@@ -198,7 +198,7 @@ export function useSessionTabs({
   const saveActiveTabState = useCallback(() => {
     const curOpened = openedRef.current;
     const curView = viewRef.current;
-    if (!curOpened || !curView) return;
+    if (!curOpened || !curView || curOpened.session.id !== activeTabIdRef.current) return;
     const draftSnap = callbacksRef.current.draftAdapter.readDraftSnapshot();
     const existingTab = openTabsRef.current.find(
       (t) => t.sessionId === curOpened.session.id
@@ -319,7 +319,10 @@ export function useSessionTabs({
         hostNameOverride ?? existing?.hostName ?? hostNameFor(tabHostId);
       registerSessionHost(sid, tabHostId);
       const isFocused = !focusIfActiveOnly || activeTabIdRef.current === sid;
-      const isFocusedActive = isFocused && activeTabIdRef.current === sid;
+      // The preview and live attach can both resolve before the draft and view
+      // for this tab have rendered. Never snapshot the previous owner's state.
+      const isFocusedActive = isFocused && activeTabIdRef.current === sid &&
+        openedRef.current?.session.id === sid;
       const curSelectedThread = isFocusedActive
         ? selectedThreadRef.current || existing?.selectedThreadId || res.session.thread
         : existing?.selectedThreadId || res.session.thread;

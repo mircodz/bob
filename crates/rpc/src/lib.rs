@@ -280,6 +280,7 @@ pub enum RpcRequest {
         #[serde(default)]
         reasoning: Option<String>,
     },
+    GetStorageStats,
     GetStats {
         #[serde(default)]
         days: Option<u32>,

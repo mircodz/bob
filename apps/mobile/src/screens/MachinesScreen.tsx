@@ -4,9 +4,8 @@ import {
   ClipboardPaste,
   Laptop,
   Loader2,
-  Moon,
+  Settings,
   Plus,
-  Sun,
   Trash2,
   Wifi,
 } from "lucide-react";
@@ -28,8 +27,7 @@ import {
 interface MachinesScreenProps {
   machines: PairedMachine[];
   connection: ConnectionStateEvent;
-  theme: "dark" | "light";
-  onToggleTheme: () => void;
+  onOpenSettings: () => void;
   onPaired: (status: ConnectionStateEvent) => void;
   onConnect: (endpointId: string) => Promise<void>;
   onRemove: (endpointId: string) => Promise<void>;
@@ -42,8 +40,7 @@ function shortId(id: string): string {
 export const MachinesScreen: React.FC<MachinesScreenProps> = ({
   machines,
   connection,
-  theme,
-  onToggleTheme,
+  onOpenSettings,
   onPaired,
   onConnect,
   onRemove,
@@ -190,7 +187,7 @@ export const MachinesScreen: React.FC<MachinesScreenProps> = ({
         {machines.length > 0 && (
           <button
             type="button"
-            className="mobile-icon-btn"
+            className="btn-ghost mobile-icon-btn"
             onClick={() => setShowPairForm((v) => !v)}
             title="Pair another computer"
           >
@@ -199,11 +196,11 @@ export const MachinesScreen: React.FC<MachinesScreenProps> = ({
         )}
         <button
           type="button"
-          className="mobile-icon-btn"
-          onClick={onToggleTheme}
-          title="Toggle theme"
+          className="btn-ghost mobile-icon-btn"
+          onClick={onOpenSettings}
+          aria-label="Settings"
         >
-          {theme === "dark" ? <Sun size={18} /> : <Moon size={18} />}
+          <Settings size={18} />
         </button>
       </header>
 
@@ -256,7 +253,7 @@ export const MachinesScreen: React.FC<MachinesScreenProps> = ({
                   </button>
                   <button
                     type="button"
-                    className="mobile-icon-btn"
+                    className="btn-ghost mobile-icon-btn"
                     title="Forget computer"
                     onClick={() => void handleRemove(m.endpoint_id)}
                   >
@@ -289,8 +286,7 @@ export const MachinesScreen: React.FC<MachinesScreenProps> = ({
 
             <button
               type="button"
-              className="mobile-btn primary"
-              style={{ height: 46, fontSize: 15 }}
+              className="btn-primary mobile-btn"
               disabled={scanning || pairing}
               onClick={handleScanQr}
             >
@@ -328,7 +324,7 @@ export const MachinesScreen: React.FC<MachinesScreenProps> = ({
             <div className="mobile-btn-row">
               <button
                 type="button"
-                className="mobile-btn subtle"
+                className="btn-secondary mobile-btn"
                 onClick={handlePaste}
                 disabled={pairing || scanning}
               >
@@ -337,7 +333,7 @@ export const MachinesScreen: React.FC<MachinesScreenProps> = ({
               </button>
               <button
                 type="submit"
-                className="mobile-btn subtle"
+                className="btn-secondary mobile-btn"
                 style={{ flex: 1 }}
                 disabled={pairing || scanning || !ticketUri.trim()}
               >

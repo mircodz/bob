@@ -54,6 +54,7 @@ pub fn run() {
             commands::get_metadata,
             commands::get_thread_turns,
             commands::get_entry_text,
+            commands::get_tool_input,
             commands::get_tool_output,
             commands::get_attachment,
             commands::get_approval_options,
@@ -80,6 +81,12 @@ pub fn run() {
             commands::get_git_status,
             commands::get_git_diff,
             commands::list_workspace_files,
+            commands::list_workspace_dir,
+            commands::read_workspace_file,
+            commands::pty_spawn,
+            commands::pty_write,
+            commands::pty_resize,
+            commands::pty_kill,
             commands::list_memories,
         ])
         .run(tauri::generate_context!())

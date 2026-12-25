@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { Palette } from "../utils/themes";
+import type { Palette } from "@bob/ui/utils/themes";
 import {
   FileDiff,
   FolderTree,
@@ -32,8 +32,9 @@ export interface WorkbenchTab {
   title: string;
   initialPath?: string | null;
   initialPathToken?: number;
-  workspace?: string;
-  hostId?: string;
+  workspace: string;
+  hostId: string;
+  sessionId: string;
   terminalNumber?: number;
 }
 
@@ -62,15 +63,14 @@ function readWidth(key: string, fallback: number): number {
 
 interface RightWorkbenchProps {
   visible: boolean;
-  workspace: string;
-  hostId?: string;
   theme: Palette;
   tabs: WorkbenchTab[];
+  mountedTabs: WorkbenchTab[];
   activeTabId: string | null;
   onSelectTab: (id: string | null) => void;
   onOpenKind: (kind: WorkbenchKind, initialPath?: string | null) => void;
   onCloseTab: (id: string) => void;
-  onRenameTab: (id: string, title: string) => void;
+  onRenameTab: (tab: WorkbenchTab, title: string) => void;
   onCollapse: () => void;
   // Agents props
   threads: ThreadSummary[];
@@ -89,7 +89,6 @@ interface RightWorkbenchProps {
   onRegisterTerminalHandle?: (tabId: string, handle: TerminalPaneHandle | null) => void;
   onAttachTerminal?: (snapshot: TerminalSnapshot) => void;
   // Jobs props
-  sessionId: string;
   jobs: JobSummary[];
   onRefreshJobs: () => void;
   onError: (message: string) => void;
@@ -112,10 +111,9 @@ function tabIcon(kind: WorkbenchKind) {
 
 export const RightWorkbench: React.FC<RightWorkbenchProps> = ({
   visible,
-  workspace,
-  hostId,
   theme,
   tabs,
+  mountedTabs,
   activeTabId,
   onSelectTab,
   onOpenKind,
@@ -135,7 +133,6 @@ export const RightWorkbench: React.FC<RightWorkbenchProps> = ({
   onInsertMention,
   onRegisterTerminalHandle,
   onAttachTerminal,
-  sessionId,
   jobs,
   onRefreshJobs,
   onError,
@@ -242,11 +239,6 @@ export const RightWorkbench: React.FC<RightWorkbenchProps> = ({
     },
     [onOpenKind]
   );
-
-  const terminalTabs = useMemo(() => tabs.filter((t) => t.kind === "terminal"), [tabs]);
-  const diffsTab = useMemo(() => tabs.find((t) => t.kind === "diffs") ?? null, [tabs]);
-  const filesTab = useMemo(() => tabs.find((t) => t.kind === "files") ?? null, [tabs]);
-  const jobsTab = useMemo(() => tabs.find((t) => t.kind === "jobs") ?? null, [tabs]);
 
   return (
     <aside
@@ -458,8 +450,9 @@ export const RightWorkbench: React.FC<RightWorkbenchProps> = ({
           </div>
         )}
 
-        {!showLauncher && activeTab?.kind === "agents" && (
+        {visible && activeTab?.kind === "agents" && (
           <AgentsSidebar
+            key={activeTab.id}
             embedded
             threads={threads}
             threadDetails={threadDetails}
@@ -472,92 +465,57 @@ export const RightWorkbench: React.FC<RightWorkbenchProps> = ({
           />
         )}
 
-        {/* Keep Diffs and Files tabs mounted while open so tree expansion, filters, and selection persist */}
-        {diffsTab && (
-          <div
-            className="wb-terminal-slot"
-            style={{
-              display: !showLauncher && activeTab?.id === diffsTab.id ? "flex" : "none",
-            }}
-          >
-            <GitChangesDrawer
-              mode="changes"
-              workspace={workspace}
-              hostId={hostId}
-              status={gitStatus}
-              initialPath={diffsTab.initialPath}
-              initialPathToken={diffsTab.initialPathToken}
-              onOpenSiblingTab={handleOpenSibling}
-              onRefreshStatus={onRefreshGitStatus}
-              onInsertMention={onInsertMention}
-            />
-          </div>
-        )}
-
-        {filesTab && (
-          <div
-            className="wb-terminal-slot"
-            style={{
-              display: !showLauncher && activeTab?.id === filesTab.id ? "flex" : "none",
-            }}
-          >
-            <GitChangesDrawer
-              mode="files"
-              workspace={workspace}
-              hostId={hostId}
-              status={gitStatus}
-              initialPath={filesTab.initialPath}
-              initialPathToken={filesTab.initialPathToken}
-              onOpenSiblingTab={handleOpenSibling}
-              onRefreshStatus={onRefreshGitStatus}
-              onInsertMention={onInsertMention}
-            />
-          </div>
-        )}
-
-        {jobsTab && (
-          <div
-            className="wb-terminal-slot"
-            style={{
-              display: !showLauncher && activeTab?.id === jobsTab.id ? "flex" : "none",
-            }}
-          >
-            <JobsPane
-              sessionId={sessionId}
-              hostId={hostId}
-              jobs={jobs}
-              mode={mode}
-              initialJobId={jobsTab.initialPath}
-              initialJobToken={jobsTab.initialPathToken}
-              onRefresh={onRefreshJobs}
-              onError={onError}
-            />
-          </div>
-        )}
-
-        {/* Keep terminal tabs mounted while hidden so shells stay alive across tab switches */}
-        {terminalTabs.map((tab) => {
-          const isVisible = visible && !showLauncher && activeTab?.id === tab.id;
+        {/* Keep each owner's selections and PTYs mounted, but send active data only to the visible pane. */}
+        {mountedTabs.map((tab) => {
+          if (tab.kind === "agents") return null;
+          const isVisible = visible && activeTab?.id === tab.id;
           return (
             <div
               key={tab.id}
               className="wb-terminal-slot"
               style={{ display: isVisible ? "flex" : "none" }}
             >
-              <TerminalPane
-                tabId={tab.id}
-                title={tab.title}
-                workspace={tab.workspace || workspace}
-                hostId={tab.hostId || hostId}
-                theme={theme}
-                visible={isVisible}
-                onRegisterHandle={onRegisterTerminalHandle}
-                onAttachToChat={onAttachTerminal}
-                onTitleChange={(shell) => {
-                  const num = tab.terminalNumber ?? 1;
-                  onRenameTab(tab.id, num > 1 ? `${shell} ${num}` : shell);
-                }}
-              />
+              {tab.kind === "terminal" ? (
+                <TerminalPane
+                  tabId={tab.id}
+                  title={tab.title}
+                  workspace={tab.workspace}
+                  hostId={tab.hostId}
+                  theme={theme}
+                  visible={isVisible}
+                  onRegisterHandle={onRegisterTerminalHandle}
+                  onAttachToChat={isVisible ? onAttachTerminal : undefined}
+                  onTitleChange={(shell) => {
+                    const num = tab.terminalNumber ?? 1;
+                    onRenameTab(tab, num > 1 ? `${shell} ${num}` : shell);
+                  }}
+                />
+              ) : tab.kind === "jobs" ? (
+                <JobsPane
+                  visible={isVisible}
+                  sessionId={tab.sessionId}
+                  hostId={tab.hostId}
+                  jobs={isVisible ? jobs : []}
+                  mode={isVisible ? mode : "connecting"}
+                  initialJobId={tab.initialPath}
+                  initialJobToken={tab.initialPathToken}
+                  onRefresh={onRefreshJobs}
+                  onError={onError}
+                />
+              ) : (
+                <GitChangesDrawer
+                  visible={isVisible}
+                  mode={tab.kind === "files" ? "files" : "changes"}
+                  workspace={tab.workspace}
+                  hostId={tab.hostId}
+                  status={isVisible ? gitStatus : null}
+                  initialPath={tab.initialPath}
+                  initialPathToken={tab.initialPathToken}
+                  onOpenSiblingTab={handleOpenSibling}
+                  onRefreshStatus={onRefreshGitStatus}
+                  onInsertMention={isVisible ? onInsertMention : undefined}
+                />
+              )}
             </div>
           );
         })}

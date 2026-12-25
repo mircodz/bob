@@ -27,7 +27,7 @@ import {
   type ExecuteSlashCommand,
   type PromptCatalog,
 } from "../utils/promptCommands";
-import { themes, themeMode, type Palette, type ThemeId } from "../utils/themes";
+import { themes, themeMode, type Palette, type ThemeId } from "@bob/ui/utils/themes";
 import type { ComposerState } from "./useComposerState";
 
 export type SlashInputState =

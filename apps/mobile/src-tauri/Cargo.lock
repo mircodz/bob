@@ -267,6 +267,7 @@ name = "bob-mobile"
 version = "0.2.1"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "bob-p2p",
  "bob-rpc",
  "dirs 5.0.1",
@@ -276,6 +277,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-barcode-scanner",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

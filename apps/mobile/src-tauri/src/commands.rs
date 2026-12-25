@@ -279,6 +279,18 @@ pub async fn get_entry_text(
 }
 
 #[tauri::command]
+pub async fn get_tool_input(
+    state: State<'_, MobileState>,
+    operation_id: String,
+    host_id: Option<String>,
+) -> Result<Value, String> {
+    state
+        .rpc_on(host_id, RpcRequest::GetToolInput { operation_id })
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
 pub async fn get_tool_output(
     state: State<'_, MobileState>,
     operation_id: String,
@@ -660,6 +672,89 @@ pub async fn list_workspace_files(
         .rpc(RpcRequest::ListWorkspaceFiles { workspace, query })
         .await
         .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn list_workspace_dir(
+    state: State<'_, MobileState>,
+    workspace: String,
+    rel_path: Option<String>,
+    host_id: Option<String>,
+) -> Result<Value, String> {
+    state
+        .rpc_on(
+            host_id,
+            RpcRequest::ListWorkspaceDir {
+                workspace,
+                rel_path,
+            },
+        )
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn read_workspace_file(
+    state: State<'_, MobileState>,
+    workspace: String,
+    rel_path: String,
+    host_id: Option<String>,
+) -> Result<Value, String> {
+    state
+        .rpc_on(
+            host_id,
+            RpcRequest::ReadWorkspaceFile {
+                workspace,
+                rel_path,
+            },
+        )
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn pty_spawn(
+    app: AppHandle,
+    state: State<'_, MobileState>,
+    host_id: Option<String>,
+    id: String,
+    workspace: String,
+    cols: u16,
+    rows: u16,
+) -> Result<Value, String> {
+    state
+        .pty_spawn(app, host_id, id, workspace, cols, rows)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn pty_write(
+    app: AppHandle,
+    state: State<'_, MobileState>,
+    id: String,
+    data: String,
+) -> Result<(), String> {
+    state.pty_write(&app, &id, data).await.map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn pty_resize(
+    app: AppHandle,
+    state: State<'_, MobileState>,
+    id: String,
+    cols: u16,
+    rows: u16,
+) -> Result<(), String> {
+    state
+        .pty_resize(&app, &id, cols, rows)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn pty_kill(state: State<'_, MobileState>, id: String) -> Result<(), String> {
+    state.pty_kill(&id).await.map_err(err_str)
 }
 
 #[tauri::command]

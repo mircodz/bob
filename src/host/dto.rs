@@ -11,6 +11,13 @@ use std::time::{Duration, Instant};
 
 pub use bob_rpc::ImageAttachmentInput;
 
+#[derive(Default, Serialize)]
+pub struct StorageStatsDto {
+    pub database_bytes: u64,
+    pub sessions: u64,
+    pub messages: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkspaceGroupDto {
     pub group_key: String,

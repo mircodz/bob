@@ -129,6 +129,7 @@ function buildCompactTree(files: GitFileDto[]): {
 }
 
 interface GitChangesDrawerProps {
+  visible: boolean;
   mode: WorkspaceDrawerTab;
   workspace: string;
   hostId?: string;
@@ -158,6 +159,7 @@ function statusLetter(file: GitFileDto): { code: string; cls: string } {
 }
 
 export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
+  visible,
   mode,
   workspace,
   hostId,
@@ -193,6 +195,8 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
   const [loadingFile, setLoadingFile] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
 
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const workspaceGenRef = useRef(0);
   const fileReqIdRef = useRef(0);
@@ -224,7 +228,11 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
 
   useEffect(() => {
     const el = bodyRef.current;
-    if (!el) return;
+    if (!visible || !el) {
+      resizeCleanupRef.current?.();
+      setResizing(false);
+      return;
+    }
     const sync = () => {
       if (el.clientWidth > 0) {
         setFilesWidth((w) => clampFilesWidth(w));
@@ -234,7 +242,7 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
     const observer = new ResizeObserver(sync);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [clampFilesWidth]);
+  }, [clampFilesWidth, visible]);
 
   useEffect(() => {
     return () => {
@@ -329,6 +337,7 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
         if (relPath === "") setDirError(null);
         // Auto-expand single-subdirectory chains (e.g. apps/desktop/src-tauri/src)
         if (
+          visibleRef.current &&
           autoExpandSingleChild &&
           depth < 6 &&
           entries.length === 1 &&
@@ -369,15 +378,15 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
 
   // Load workspace root directory whenever Files pane is active
   useEffect(() => {
-    if (mode !== "files" || !workspace || dirError) return;
+    if (!visible || mode !== "files" || !workspace || dirError) return;
     if (dirCache[""] === undefined && !loadingDirs.has("")) {
       void fetchDir("", false);
     }
-  }, [dirCache, dirError, fetchDir, loadingDirs, mode, workspace]);
+  }, [dirCache, dirError, fetchDir, loadingDirs, mode, visible, workspace]);
 
   // Debounced repo-wide fuzzy filter for Files pane
   useEffect(() => {
-    if (mode !== "files" || !workspace) return;
+    if (!visible || mode !== "files" || !workspace) return;
     const q = fileFilter.trim();
     if (!q) {
       setFilterResults([]);
@@ -403,7 +412,7 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [fileFilter, hostId, mode, workspace]);
+  }, [fileFilter, hostId, mode, visible, workspace]);
 
   // Load selected file content in Files pane
   const loadFile = useCallback(
@@ -433,9 +442,9 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
   );
 
   useEffect(() => {
-    if (mode !== "files" || !selectedFilePath) return;
+    if (!visible || mode !== "files" || !selectedFilePath) return;
     void loadFile(selectedFilePath);
-  }, [loadFile, mode, selectedFilePath]);
+  }, [loadFile, mode, selectedFilePath, visible]);
 
   const toggleExplorerDir = (entryPath: string, targetPath: string) => {
     const isExpanded = expandedDirs.has(targetPath);
@@ -586,20 +595,21 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
   );
 
   useEffect(() => {
-    if (mode !== "changes") return;
+    if (!visible || mode !== "changes") return;
     void loadDiff(selectedPath);
-  }, [loadDiff, mode, selectedPath, status]);
+  }, [loadDiff, mode, selectedPath, status, visible]);
 
   const handleRefresh = async () => {
     setRefreshing(true);
     try {
       await onRefreshStatus();
+      if (!visibleRef.current) return;
       if (mode === "changes") {
         await loadDiff(selectedPath);
       } else {
         const dirsToReload = ["", ...Array.from(expandedDirs)];
         await Promise.all(dirsToReload.map((d) => fetchDir(d, false)));
-        if (selectedFilePath) {
+        if (selectedFilePath && visibleRef.current) {
           await loadFile(selectedFilePath);
         }
       }
@@ -638,8 +648,6 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
     onOpenSiblingTab?.("changes", path);
   };
 
-  const diffLines = diffText ? diffText.split("\n") : [];
-
   // Syntax-highlight the open file once per content/path change
   const fileCodeView = useMemo(() => {
     if (!fileData || fileData.is_binary || !fileData.content) return null;
@@ -652,6 +660,8 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
     return { rawLines, highlighted };
   }, [fileData]);
 
+  if (!visible) return null;
+  const diffLines = diffText ? diffText.split("\n") : [];
   const selectedGitFile = selectedPath ? gitFileByPath.get(selectedPath) ?? null : null;
   const selectedExplorerGitFile = selectedFilePath
     ? gitFileByPath.get(selectedFilePath) ?? null

@@ -20,6 +20,25 @@ fn seed_submission(
 }
 
 #[test]
+fn storage_counts_include_empty_sessions_but_not_tools_or_child_messages() {
+    let (dir, store, receipt, _) = fixture();
+    let catalog = crate::kernel::SessionCatalog::open(&dir.0.join("lab.db")).unwrap();
+    assert_eq!(catalog.storage_counts().unwrap(), (1, 0));
+    let root = &receipt.thread;
+    let run = seed_run(&store, root, "active");
+    let child = seed_child(&store, root, &run);
+    seed_submission(&store, root, "human", None, "Check the route");
+    for (thread, kind) in [
+        (root, "assistant"),
+        (root, "tool_result"),
+        (&child, "assistant"),
+    ] {
+        entry(&store.db, thread, kind, "Done", EntryData::default()).unwrap();
+    }
+    assert_eq!(catalog.storage_counts().unwrap(), (1, 2));
+}
+
+#[test]
 fn coordination_senders_project_in_both_directions_without_changing_content() {
     let (dir, store, receipt, _) = fixture();
     let run = seed_run(&store, &receipt.thread, "active");

@@ -50,6 +50,7 @@ pub async fn git_status_for(workspace: &str) -> GitStatusDto {
             "core.quotepath=false",
             "status",
             "--porcelain=v1",
+            "--untracked-files=all",
             "-b",
         ],
     )
@@ -374,6 +375,29 @@ fn fuzzy_file_score(path: &str, query_lower: &str) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn untracked_directories_list_previewable_files() {
+        let root = std::env::temp_dir().join(format!("bob-git-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        assert!(run_git(&root, &["init", "-q"])
+            .await
+            .unwrap()
+            .status
+            .success());
+        let dir = root.join("apps/desktop/screenshots");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("fixture.js"), "export const demo = true;\n").unwrap();
+        let workspace = root.to_str().unwrap();
+        let status = git_status_for(workspace).await;
+        assert_eq!(status.files.len(), 1);
+        let file = &status.files[0];
+        assert!(file.untracked);
+        assert_eq!(file.path, "apps/desktop/screenshots/fixture.js");
+        let diff = git_diff_for(workspace, Some(&file.path)).await;
+        assert!(diff.contains("+export const demo = true;"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn parses_branch_ahead_behind_and_files() {

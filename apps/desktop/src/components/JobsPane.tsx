@@ -18,6 +18,7 @@ import type { JobSummary } from "../types/bob";
 import { formatRelativeTime, formatToolBody } from "../utils/format";
 
 interface JobsPaneProps {
+  visible: boolean;
   sessionId: string;
   hostId?: string;
   jobs: JobSummary[];
@@ -240,6 +241,7 @@ function extractCommandDisplay(
 }
 
 export const JobsPane: React.FC<JobsPaneProps> = ({
+  visible,
   sessionId,
   hostId,
   jobs,
@@ -311,7 +313,7 @@ export const JobsPane: React.FC<JobsPaneProps> = ({
 
   // Exit fullscreen on Escape without letting global Esc handlers fire.
   useEffect(() => {
-    if (!fullscreen) return;
+    if (!visible || !fullscreen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
@@ -321,7 +323,7 @@ export const JobsPane: React.FC<JobsPaneProps> = ({
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [fullscreen]);
+  }, [fullscreen, visible]);
 
   // Fetch original tool input (full command) for the selected job's operation.
   const selectedOperation = selectedJob?.operation ?? null;
@@ -378,25 +380,33 @@ export const JobsPane: React.FC<JobsPaneProps> = ({
   const selectedJobId = selectedJob?.id ?? null;
   const selectedJobState = selectedJob?.state ?? null;
 
+  const lastJobId = useRef<string | null>(null);
   useEffect(() => {
-    stickToBottomRef.current = true;
-    setCopiedCmd(false);
-    setCopiedOut(false);
-    setShowRawOutput(false);
-    setStreamView("combined");
+    if (!visible) return;
+    if (lastJobId.current !== selectedJobId) {
+      lastJobId.current = selectedJobId;
+      stickToBottomRef.current = true;
+      setCopiedCmd(false);
+      setCopiedOut(false);
+      setShowRawOutput(false);
+      setStreamView("combined");
+    }
     void loadOutput(selectedJobRef.current, false);
-  }, [loadOutput, selectedJobId, selectedJobState]);
+    return () => {
+      outputReqIdRef.current++;
+    };
+  }, [loadOutput, selectedJobId, selectedJobState, visible]);
 
   // Poll stdout while the selected job is active.
   useEffect(() => {
-    if (!selectedJobId || !selectedJobState || !isJobActive(selectedJobState)) {
+    if (!visible || !selectedJobId || !selectedJobState || !isJobActive(selectedJobState)) {
       return;
     }
     const timer = window.setInterval(() => {
       void loadOutput(selectedJobRef.current, true);
     }, 1200);
     return () => window.clearInterval(timer);
-  }, [loadOutput, selectedJobId, selectedJobState]);
+  }, [loadOutput, selectedJobId, selectedJobState, visible]);
 
   // Keep stdout scrolled to bottom while streaming if user hasn't scrolled up.
   useEffect(() => {
@@ -463,6 +473,7 @@ export const JobsPane: React.FC<JobsPaneProps> = ({
     });
   }, [formattedTaskOutput, isMarkdownJobOutput, output, shellOutput, showRawOutput, streamView]);
 
+  if (!visible) return null;
   return (
     <div className={`jobs-pane ${fullscreen ? "fullscreen" : ""}`}>
       <div className="jobs-pane-toolbar">

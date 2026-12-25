@@ -8,6 +8,9 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{Mutex, OnceCell};
 use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+mod pty;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -32,20 +35,50 @@ struct ActiveConn {
     session: Arc<P2pSession>,
     event_task: JoinHandle<()>,
     close_task: JoinHandle<()>,
+    ptys: pty::Terminals,
 }
 
-impl ActiveConn {
-    fn shutdown(self) {
+impl Drop for ActiveConn {
+    fn drop(&mut self) {
         self.event_task.abort();
         self.close_task.abort();
         self.session.close();
     }
 }
 
+#[derive(Default)]
+struct Connections {
+    current: Option<ActiveConn>,
+    pending: Option<(String, Uuid)>,
+}
+
+impl Connections {
+    fn clear(&mut self, app: &AppHandle) {
+        self.pending = None;
+        if let Some(mut conn) = self.current.take() {
+            for event in conn.ptys.drain_exits() {
+                let _ = app.emit("bob:pty-exit", event);
+            }
+        }
+    }
+
+    fn connected(&mut self, host_id: Option<&str>) -> Result<&mut ActiveConn> {
+        let conn = self
+            .current
+            .as_mut()
+            .filter(|c| !c.session.is_closed())
+            .ok_or_else(|| anyhow!("Not connected to a bob host"))?;
+        if host_id.is_some_and(|id| id != conn.machine.endpoint_id) {
+            bail!("Connected to a different bob host");
+        }
+        Ok(conn)
+    }
+}
+
 pub struct MobileState {
     data_dir: PathBuf,
     client: OnceCell<Arc<P2pClient>>,
-    active: Arc<Mutex<Option<ActiveConn>>>,
+    active: Arc<Mutex<Connections>>,
 }
 
 impl MobileState {
@@ -53,7 +86,7 @@ impl MobileState {
         Self {
             data_dir,
             client: OnceCell::new(),
-            active: Arc::new(Mutex::new(None)),
+            active: Arc::default(),
         }
     }
 
@@ -87,7 +120,7 @@ impl MobileState {
 
     pub async fn connection_status(&self) -> ConnectionStateEvent {
         let guard = self.active.lock().await;
-        match guard.as_ref() {
+        match guard.current.as_ref() {
             Some(conn) if !conn.session.is_closed() => ConnectionStateEvent {
                 state: "connected",
                 machine: Some(conn.machine.clone()),
@@ -123,7 +156,7 @@ impl MobileState {
                 anyhow!("Timed out reaching host while pairing. Make sure `bob daemon` is running.")
             })??;
 
-        self.connect_saved_machine(app, paired).await
+        self.connect_machine(app, &paired.endpoint_id).await
     }
 
     pub async fn connect_machine(
@@ -132,103 +165,76 @@ impl MobileState {
         endpoint_id: &str,
     ) -> Result<ConnectionStateEvent> {
         let client = self.client().await?;
-        let machine = client
-            .list_machines()?
-            .into_iter()
-            .find(|m| m.endpoint_id == endpoint_id)
-            .ok_or_else(|| anyhow!("Machine is not paired anymore"))?;
-        self.connect_saved_machine(app, machine).await
-    }
+        let attempt = Uuid::new_v4();
+        let machine = {
+            let mut guard = self.active.lock().await;
+            let machine = client
+                .list_machines()?
+                .into_iter()
+                .find(|m| m.endpoint_id == endpoint_id)
+                .ok_or_else(|| anyhow!("Machine is not paired anymore"))?;
+            guard.clear(app);
+            guard.pending = Some((machine.endpoint_id.clone(), attempt));
+            let _ = app.emit(
+                "bob:connection-state",
+                ConnectionStateEvent {
+                    state: "connecting",
+                    machine: Some(machine.clone()),
+                    machine_info: None,
+                    error: None,
+                },
+            );
+            machine
+        };
 
-    async fn connect_saved_machine(
-        &self,
-        app: &AppHandle,
-        machine: PairedMachine,
-    ) -> Result<ConnectionStateEvent> {
-        // Close any previous connection first.
-        if let Some(prev) = self.active.lock().await.take() {
-            prev.shutdown();
-        }
-
-        let _ = app.emit(
-            "bob:connection-state",
-            ConnectionStateEvent {
-                state: "connecting",
-                machine: Some(machine.clone()),
-                machine_info: None,
-                error: None,
-            },
-        );
-
-        let client = self.client().await?;
-        let session =
-            match tokio::time::timeout(CONNECT_TIMEOUT, client.connect_machine(&machine)).await {
-                Ok(Ok(s)) => Arc::new(s),
-                Ok(Err(err)) => {
-                    let msg = format!("Could not connect to {}: {err}", machine.name);
-                    let _ = app.emit(
-                        "bob:connection-state",
-                        ConnectionStateEvent {
-                            state: "disconnected",
-                            machine: Some(machine),
-                            machine_info: None,
-                            error: Some(msg.clone()),
-                        },
-                    );
-                    bail!("{msg}");
-                }
-                Err(_) => {
-                    let msg = format!(
+        let result = async {
+            let session = tokio::time::timeout(CONNECT_TIMEOUT, client.connect_machine(&machine))
+                .await
+                .map_err(|_| {
+                    anyhow!(
                         "Timed out connecting to {}. Make sure `bob daemon` is running.",
                         machine.name
-                    );
-                    let _ = app.emit(
-                        "bob:connection-state",
-                        ConnectionStateEvent {
-                            state: "disconnected",
-                            machine: Some(machine),
-                            machine_info: None,
-                            error: Some(msg.clone()),
-                        },
-                    );
-                    bail!("{msg}");
-                }
-            };
+                    )
+                })?
+                .map_err(|err| anyhow!("Could not connect to {}: {err}", machine.name))?;
+            let info = tokio::time::timeout(RPC_TIMEOUT, session.call(RpcRequest::GetMachineInfo))
+                .await
+                .map_err(|_| anyhow!("Timed out handshaking with {}.", machine.name))
+                .and_then(|r| {
+                    r.map_err(|err| anyhow!("Host rejected session ({err}). Try pairing again."))
+                })
+                .inspect_err(|_| session.close())?;
+            Ok::<_, anyhow::Error>((
+                Arc::new(session),
+                serde_json::from_value::<MachineInfo>(info).ok(),
+            ))
+        }
+        .await;
 
-        // Fetch machine info to confirm the RPC channel is authenticated & alive.
-        let machine_info: Option<MachineInfo> =
-            match tokio::time::timeout(RPC_TIMEOUT, session.call(RpcRequest::GetMachineInfo)).await
-            {
-                Ok(Ok(val)) => serde_json::from_value(val).ok(),
-                Ok(Err(err)) => {
-                    session.close();
-                    let msg = format!("Host rejected session ({err}). Try pairing again.");
-                    let _ = app.emit(
-                        "bob:connection-state",
-                        ConnectionStateEvent {
-                            state: "disconnected",
-                            machine: Some(machine),
-                            machine_info: None,
-                            error: Some(msg.clone()),
-                        },
-                    );
-                    bail!("{msg}");
-                }
-                Err(_) => {
-                    session.close();
-                    let msg = format!("Timed out handshaking with {}.", machine.name);
-                    let _ = app.emit(
-                        "bob:connection-state",
-                        ConnectionStateEvent {
-                            state: "disconnected",
-                            machine: Some(machine),
-                            machine_info: None,
-                            error: Some(msg.clone()),
-                        },
-                    );
-                    bail!("{msg}");
-                }
-            };
+        // A late handshake must not replace a newer host or undo a disconnect.
+        let mut guard = self.active.lock().await;
+        if !guard
+            .pending
+            .as_ref()
+            .is_some_and(|(_, token)| *token == attempt)
+        {
+            if let Ok((session, _)) = result {
+                session.close();
+            }
+            bail!("Connection attempt cancelled");
+        }
+        guard.pending = None;
+        let (session, machine_info) = result.inspect_err(|err| {
+            let _ = app.emit(
+                "bob:connection-state",
+                ConnectionStateEvent {
+                    state: "disconnected",
+                    machine: Some(machine.clone()),
+                    machine_info: None,
+                    error: Some(err.to_string()),
+                },
+            );
+        })?;
 
         let mut events_rx = session.subscribe_events();
         let app_ev = app.clone();
@@ -267,12 +273,12 @@ impl MobileState {
             watched_session.closed().await;
             let mut guard = active_ref.lock().await;
             let is_same = guard
+                .current
                 .as_ref()
                 .map(|c| Arc::ptr_eq(&c.session, &watched_session))
                 .unwrap_or(false);
             if is_same {
-                guard.take();
-                drop(guard);
+                guard.clear(&app_close);
                 let _ = app_close.emit(
                     "bob:connection-state",
                     ConnectionStateEvent {
@@ -285,7 +291,8 @@ impl MobileState {
             }
         });
 
-        *self.active.lock().await = Some(ActiveConn {
+        guard.current = Some(ActiveConn {
+            ptys: pty::Terminals::default(),
             machine: machine.clone(),
             machine_info: machine_info.clone(),
             session,
@@ -304,9 +311,11 @@ impl MobileState {
     }
 
     pub async fn disconnect(&self, app: &AppHandle) {
-        if let Some(prev) = self.active.lock().await.take() {
-            prev.shutdown();
-        }
+        Self::clear_connection(&mut *self.active.lock().await, app);
+    }
+
+    fn clear_connection(guard: &mut Connections, app: &AppHandle) {
+        guard.clear(app);
         let _ = app.emit(
             "bob:connection-state",
             ConnectionStateEvent {
@@ -319,32 +328,42 @@ impl MobileState {
     }
 
     pub async fn remove_machine(&self, app: &AppHandle, endpoint_id: &str) -> Result<bool> {
-        let should_disconnect = self
-            .active
-            .lock()
-            .await
-            .as_ref()
-            .map(|c| c.machine.endpoint_id == endpoint_id)
-            .unwrap_or(false);
-        if should_disconnect {
-            self.disconnect(app).await;
-        }
         let client = self.client().await?;
+        let mut guard = self.active.lock().await;
+        if guard
+            .current
+            .as_ref()
+            .is_some_and(|c| c.machine.endpoint_id == endpoint_id)
+            || guard
+                .pending
+                .as_ref()
+                .is_some_and(|(id, _)| id == endpoint_id)
+        {
+            Self::clear_connection(&mut guard, app);
+        }
         client.remove_machine(endpoint_id)
     }
 
     pub async fn rpc(&self, req: RpcRequest) -> Result<serde_json::Value> {
+        self.rpc_on(None, req).await
+    }
+
+    pub async fn rpc_on(
+        &self,
+        host_id: Option<String>,
+        req: RpcRequest,
+    ) -> Result<serde_json::Value> {
         let session = {
-            let guard = self.active.lock().await;
-            guard
-                .as_ref()
-                .filter(|c| !c.session.is_closed())
-                .map(|c| Arc::clone(&c.session))
-                .ok_or_else(|| anyhow!("Not connected to a bob host"))?
+            let mut guard = self.active.lock().await;
+            Arc::clone(&guard.connected(host_id.as_deref())?.session)
         };
-        tokio::time::timeout(RPC_TIMEOUT, session.call(req))
+        let result = tokio::time::timeout(RPC_TIMEOUT, session.call(req))
             .await
-            .map_err(|_| anyhow!("Request timed out waiting for bob host"))?
+            .map_err(|_| anyhow!("Request timed out waiting for bob host"))?;
+        if !Arc::ptr_eq(&self.active.lock().await.connected(None)?.session, &session) {
+            bail!("Connection changed while waiting for bob host");
+        }
+        result
     }
 }
 

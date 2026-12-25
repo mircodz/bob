@@ -1,6 +1,6 @@
 import type React from "react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { readInitialTheme, themeMode, type ThemeId } from "../utils/themes";
+import { useTheme, themeMode } from "@bob/ui/utils/themes";
 import { api } from "../api/tauri";
 import {
   clampSidebarWidth,
@@ -11,9 +11,7 @@ import {
 } from "../utils/storage";
 
 export function useSidebarLayout() {
-  const [theme, setTheme] = useState(readInitialTheme);
-  const [systemLight, setSystemLight] = useState(() => window.matchMedia("(prefers-color-scheme: light)").matches);
-  const palette = theme === "system" ? (systemLight ? "light" : "dark") : theme;
+  const { theme, palette, setTheme: setThemeExplicit } = useTheme("bob-theme");
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(readInitialSidebarOpen);
   const [sidebarWidth, setSidebarWidth] = useState<number>(readInitialSidebarWidth);
   const [resizingSidebar, setResizingSidebar] = useState(false);
@@ -34,26 +32,8 @@ export function useSidebarLayout() {
     });
   }, []);
 
-  const setThemeExplicit = useCallback((next: ThemeId) => {
-    setTheme(next);
-    try {
-      localStorage.setItem("bob-theme", next);
-    } catch {
-      // ignore
-    }
-  }, []);
-
-  useEffect(() => {
-    const media = window.matchMedia("(prefers-color-scheme: light)");
-    const update = () => setSystemLight(media.matches);
-    media.addEventListener("change", update);
-    update();
-    return () => media.removeEventListener("change", update);
-  }, []);
-
   useLayoutEffect(() => {
     const root = document.documentElement;
-    root.dataset.theme = palette;
     const rgb = getComputedStyle(root).backgroundColor.match(/\d+/g);
     if (rgb) void api.syncWindowTheme(themeMode(theme), rgb.slice(0, 3).map(Number)).catch(() => {});
   }, [theme, palette]);

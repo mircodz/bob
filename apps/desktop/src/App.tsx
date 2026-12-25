@@ -77,7 +77,6 @@ export const App: React.FC = () => {
   // dependencies; each ref is updated synchronously during render.
   const bridgeRef = useRef<{
     draftAdapter: DraftAdapter;
-    resetWorkbench: () => void;
     onUnwindDraft: (text: string) => void;
     insertSpokenText: (text: string) => void;
   }>({
@@ -90,7 +89,6 @@ export const App: React.FC = () => {
       restoreDraftSnapshot: () => {},
       resetDraft: () => {},
     },
-    resetWorkbench: () => {},
     onUnwindDraft: () => {},
     insertSpokenText: () => {},
   });
@@ -107,7 +105,6 @@ export const App: React.FC = () => {
     },
     onAllTabsClosed: () => {
       setFindOpen(false);
-      bridgeRef.current.resetWorkbench();
     },
     onClearThreadOverlays: () => {
       setFindOpen(false);
@@ -117,14 +114,18 @@ export const App: React.FC = () => {
     onEnterSessionsNav: enterSessionsNav,
   });
 
+  // An uncached switch selects the new tab before its preview replaces `opened`.
+  const activeSession = sessionTabs.opened?.session.id === sessionTabs.activeTabId
+    ? sessionTabs.opened
+    : null;
   const workbench = useWorkbench({
+    openTabs: sessionTabs.openTabs,
+    activeSessionId: activeSession?.session.id ?? null,
     activeHostId: sessionTabs.activeSessionHostId,
-    activeWorkspace: sessionTabs.opened?.session.workspace ?? null,
-    defaultWorkspace: sessionTabs.bootstrap?.default_workspace,
+    activeWorkspace: activeSession?.session.workspace ?? null,
     viewSequence: sessionTabs.view?.sequence,
     onEnterSessionsNav: enterSessionsNav,
   });
-  bridgeRef.current.resetWorkbench = workbench.resetWorkbench;
 
   const voice = useVoiceDictation({
     sessionWorkspace: sessionTabs.opened?.session.workspace,
@@ -135,7 +136,7 @@ export const App: React.FC = () => {
   });
 
   const composer = useComposerState({
-    opened: sessionTabs.opened,
+    opened: activeSession,
     activeTabId: sessionTabs.activeTabId,
     view: sessionTabs.view,
     selectedThreadId: sessionTabs.selectedThreadId,
@@ -189,8 +190,7 @@ export const App: React.FC = () => {
   }, []);
   const activeWorkbenchKind: WorkbenchKind | null =
     nav === "sessions" && workbench.agentsOpen
-      ? (workbench.workbenchTabs.find((t) => t.id === workbench.activeWorkbenchTabId) ??
-          workbench.workbenchTabs[0])?.kind ?? null
+      ? workbench.workbenchTabs.find((t) => t.id === workbench.activeWorkbenchTabId)?.kind ?? null
       : null;
 
   const handleToggleActivityWorkbench = useCallback(
@@ -272,8 +272,8 @@ export const App: React.FC = () => {
     slashInput: commands.slashInput,
     slashSuggestions: commands.slashSuggestions,
     slashArgContext: commands.slashArgContext,
-    isLive: sessionTabs.isLive,
-    workspace: sessionTabs.opened?.session.workspace,
+    isLive: activeSession?.mode === "live",
+    workspace: activeSession?.session.workspace,
     workbenchTabs: workbench.workbenchTabs,
     activeWorkbenchTabId: workbench.activeWorkbenchTabId,
     readTerminalSnapshotById: workbench.readTerminalSnapshotById,
@@ -301,7 +301,8 @@ export const App: React.FC = () => {
     setAgentsOpen,
   });
 
-  const { opened, view, bootstrap, metadata } = sessionTabs;
+  const { view, bootstrap, metadata } = sessionTabs;
+  const opened = activeSession;
   const sessionId = opened?.session.id;
   const diagnosticTarget =
     typeof page !== "string" && page.sessionId === sessionId ? page : null;
@@ -342,7 +343,7 @@ export const App: React.FC = () => {
         tabs={sessionTabs.openTabs}
         activeTabId={nav === "sessions" ? sessionTabs.activeTabId : null}
         agentsOpen={workbench.agentsOpen}
-        showAgentsToggle={nav === "sessions" && Boolean(opened)}
+        showAgentsToggle={nav === "sessions" && Boolean(activeSession)}
         activeAgentsCount={sessionTabs.activeAgentsCount}
         waitingAgentsCount={sessionTabs.waitingAgentsCount}
         onToggleAgents={handleToggleAgents}
@@ -365,12 +366,12 @@ export const App: React.FC = () => {
           sidebarOpen={layout.sidebarOpen}
           activeWorkbenchKind={activeWorkbenchKind}
           hasWaitingTabs={sessionTabs.hasWaitingTabs}
-          activeAgentsCount={sessionTabs.activeAgentsCount}
-          waitingAgentsCount={sessionTabs.waitingAgentsCount}
+          activeAgentsCount={activeSession ? sessionTabs.activeAgentsCount : 0}
+          waitingAgentsCount={activeSession ? sessionTabs.waitingAgentsCount : 0}
           gitDirtyCount={workbench.gitStatus?.dirty ?? 0}
-          hasWorkspace={Boolean(opened?.session.workspace)}
-          runningJobsCount={sessionTabs.runningJobsCount}
-          hasSession={Boolean(opened)}
+          hasWorkspace={Boolean(activeSession?.session.workspace)}
+          runningJobsCount={activeSession ? sessionTabs.runningJobsCount : 0}
+          hasSession={Boolean(activeSession)}
           voiceListening={voice.voiceState === "listening"}
           remoteRunning={remoteRunning}
           settingsOpen={settingsTab !== null}
@@ -644,13 +645,12 @@ export const App: React.FC = () => {
           )}
         </main>
 
-        {opened && (
+        {sessionTabs.openTabs.length > 0 && (
           <RightWorkbench
             visible={nav === "sessions" && workbench.agentsOpen}
-            workspace={opened.session.workspace}
-            hostId={sessionTabs.activeSessionHostId}
             theme={layout.palette}
             tabs={workbench.workbenchTabs}
+            mountedTabs={workbench.mountedTabs}
             activeTabId={workbench.activeWorkbenchTabId}
             onSelectTab={workbench.setActiveWorkbenchTabId}
             onOpenKind={workbench.openWorkbenchKind}
@@ -659,16 +659,14 @@ export const App: React.FC = () => {
             onCollapse={() => workbench.setAgentsOpen(false)}
             threads={sessionTabs.threads}
             threadDetails={metadata?.threads ?? []}
-            rootThreadId={opened.session.thread}
+            rootThreadId={activeSession?.session.thread ?? ""}
             selectedThreadId={sessionTabs.selectedThreadId}
-            mode={opened.mode}
+            mode={activeSession?.mode ?? "connecting"}
             onSelectThread={sessionTabs.handleSelectThread}
             onStopThread={sessionTabs.handleStopThread}
             onResumeThread={sessionTabs.handleResumeThread}
             gitStatus={workbench.gitStatus}
-            onRefreshGitStatus={() =>
-              workbench.refreshGitStatus(opened.session.workspace)
-            }
+            onRefreshGitStatus={workbench.refreshGitStatus}
             onInsertMention={
               sessionTabs.isLive ? popovers.insertMentionAtCaret : undefined
             }
@@ -676,7 +674,6 @@ export const App: React.FC = () => {
             onAttachTerminal={
               sessionTabs.isLive ? composer.attachTerminalSnapshot : undefined
             }
-            sessionId={opened.session.id}
             jobs={metadata?.jobs ?? []}
             onRefreshJobs={() => sessionTabs.refreshActiveThread()}
             onError={setBannerError}
@@ -729,6 +726,7 @@ export const App: React.FC = () => {
             theme={layout.theme}
             onSetTheme={layout.setThemeExplicit}
             databasePath={bootstrap?.database}
+            databaseHostId={sessionTabs.sidebarHostId}
             workspace={
               opened?.session.workspace ?? bootstrap?.default_workspace
             }

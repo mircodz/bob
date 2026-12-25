@@ -4,7 +4,7 @@ import { Terminal as XTerm, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { api } from "../api/tauri";
-import { themeMode, type Palette } from "../utils/themes";
+import { themeMode, type Palette } from "@bob/ui/utils/themes";
 
 export interface TerminalSnapshot {
   tabId: string;
@@ -261,6 +261,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     fitRef.current = fit;
 
     term.attachCustomKeyEventHandler((ev) => {
+      if (!visibleRef.current) return false;
       const key = ev.key.toLowerCase();
       // Let Ctrl+T bubble up to App.tsx to toggle the side panel without sending ^T
       if (ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey && key === "t") {
@@ -316,7 +317,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           void navigator.clipboard
             .readText()
             .then((text) => {
-              if (text && !disposed) {
+              if (text && !disposed && visibleRef.current) {
                 term.paste(text);
               }
             })
@@ -453,8 +454,12 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
   // Refit & focus when tab becomes visible
   useEffect(() => {
-    if (!visible) return;
+    if (!visible) {
+      termRef.current?.blur();
+      return;
+    }
     const raf = window.requestAnimationFrame(() => {
+      if (!visibleRef.current) return;
       syncSize();
       termRef.current?.focus();
     });

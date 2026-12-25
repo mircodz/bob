@@ -1047,6 +1047,13 @@ impl DesktopState {
         )?)
     }
 
+    pub async fn get_storage_stats(&self, host_id: Option<String>) -> Result<Value> {
+        if let Some(rid) = remote_host(host_id.as_deref()) {
+            return self.machines.rpc(rid, RpcRequest::GetStorageStats).await;
+        }
+        Ok(serde_json::to_value(self.host.get_storage_stats().await?)?)
+    }
+
     pub async fn get_stats(&self, host_id: Option<String>, days: Option<u32>) -> Result<Value> {
         if let Some(rid) = remote_host(host_id.as_deref()) {
             return self.machines.rpc(rid, RpcRequest::GetStats { days }).await;

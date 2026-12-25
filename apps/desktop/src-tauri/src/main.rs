@@ -601,6 +601,14 @@ async fn set_model(
 }
 
 #[tauri::command]
+async fn get_storage_stats(
+    state: State<'_, Arc<DesktopState>>,
+    host_id: Option<String>,
+) -> CmdResult<Value> {
+    state.get_storage_stats(host_id).await.map_err(err)
+}
+
+#[tauri::command]
 async fn get_stats(
     state: State<'_, Arc<DesktopState>>,
     host_id: Option<String>,
@@ -1505,6 +1513,7 @@ fn main() {
             set_yolo,
             list_models,
             set_model,
+            get_storage_stats,
             get_stats,
             get_diagnose,
             get_session_trace,

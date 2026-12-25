@@ -22,10 +22,12 @@ tauri = { version = "2", features = [] }
 bob-rpc = { path = "../../../crates/rpc" }
 bob-p2p = { path = "../../../crates/p2p" }
 anyhow = "1"
+base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 dirs = "5"
+uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
 tauri-plugin-barcode-scanner = "2"

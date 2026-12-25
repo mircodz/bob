@@ -413,6 +413,9 @@ impl DaemonHost {
                     .set_model(session_id, thread_id, model, reasoning)
                     .await?,
             )?),
+            RpcRequest::GetStorageStats => {
+                Ok(serde_json::to_value(self.host.get_storage_stats().await?)?)
+            }
             RpcRequest::GetStats { days } => {
                 Ok(serde_json::to_value(self.host.get_stats(days).await?)?)
             }

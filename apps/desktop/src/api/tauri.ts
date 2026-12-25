@@ -273,6 +273,12 @@ function resolveHostForSidebar(explicitHostId?: string | null): string | null {
   return normalizeHostId(explicitHostId ?? activeSidebarHostId);
 }
 
+export interface StorageStats {
+  database_bytes: number;
+  sessions: number;
+  messages: number;
+}
+
 export type NotificationStatus =
   | "authorized"
   | "denied"
@@ -316,6 +322,9 @@ export const api = {
     invoke<BootstrapDto>("get_bootstrap", {
       hostId: resolveHostForSidebar(hostId),
     }),
+
+  getStorageStats: (hostId?: string | null) =>
+    invoke<StorageStats>("get_storage_stats", { hostId: resolveHostForSidebar(hostId) }),
 
   listSessions: (params?: {
     search?: string;

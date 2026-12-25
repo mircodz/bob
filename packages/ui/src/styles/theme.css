@@ -586,19 +586,23 @@ button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
-  height: 30px;
-  padding: 0 10px;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
   border-radius: var(--radius-sm);
   border: none;
-  background: var(--red-bg);
-  color: var(--red-text);
+  background: var(--red);
+  color: #ffffff;
   font-size: 12.5px;
-  font-weight: 520;
-  transition: filter 0.12s ease;
+  font-weight: 550;
+  transition: opacity 0.12s ease;
 }
 .btn-danger:hover:not(:disabled) {
-  filter: brightness(1.08);
+  opacity: 0.9;
+}
+.btn-danger:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .rail-search-wrap {
@@ -885,29 +889,6 @@ button {
 }
 .session-context-item.danger:hover {
   background: var(--red-bg);
-}
-
-.btn-danger {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  height: 32px;
-  padding: 0 13px;
-  border-radius: 8px;
-  border: none;
-  background: var(--red);
-  color: #ffffff;
-  font-size: 12.5px;
-  font-weight: 600;
-  transition: opacity 0.12s ease;
-}
-.btn-danger:hover:not(:disabled) {
-  opacity: 0.9;
-}
-.btn-danger:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
 }
 
 .session-title {
@@ -2577,6 +2558,32 @@ button {
   min-width: 0;
 }
 
+.shell-jobs-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12px;
+  cursor: pointer;
+}
+.shell-jobs-toggle:hover {
+  color: var(--text);
+}
+.shell-jobs-list:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: min(20vh, 168px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  margin: -3px -6px;
+  padding: 3px 6px;
+}
+
 .shell-job-row {
   display: flex;
   align-items: center;
@@ -2680,6 +2687,29 @@ button {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+.prompt-approval {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(132px, 100%), 1fr));
+  grid-auto-rows: 1fr;
+}
+.prompt-plan-actions {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) repeat(2, 132px);
+  gap: 8px;
+}
+.prompt-approval button,
+.prompt-plan-actions button {
+  min-height: 32px;
+  height: auto;
+  padding: 5px 8px;
+  font-weight: 550;
+  overflow-wrap: anywhere;
+}
+.prompt-approval svg,
+.prompt-plan-actions svg {
+  flex-shrink: 0;
 }
 
 /* Composer — Unified Elevated Tonal Shell (houses embedded Tasks shelf + input) */
@@ -5082,13 +5112,7 @@ button {
   border-radius: 5px;
   flex-shrink: 0;
 }
-.composer-act-btn {
-  height: 22px;
-  padding: 0 7px;
-  font-size: 11px;
-  gap: 4px;
-  flex-shrink: 0;
-}
+.composer-act-btn,
 .composer-send-btn {
   height: 24px;
   padding: 0 10px;

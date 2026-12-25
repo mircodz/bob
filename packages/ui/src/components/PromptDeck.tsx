@@ -201,7 +201,7 @@ const ApprovalCard: React.FC<{
         )}
       </div>
 
-      <div className="prompt-actions">
+      <div className="prompt-actions prompt-approval">
         {options && options.options.length > 0 ? (
           options.options.map((opt, idx) => (
             <button
@@ -215,7 +215,6 @@ const ApprovalCard: React.FC<{
                     ? "btn-secondary"
                     : "btn-primary"
               }
-              style={{ height: 30, fontSize: 12 }}
               onClick={() => act(opt.approve, opt.grant)}
             >
               {opt.approve ? <Check size={13} /> : <X size={13} />}
@@ -228,7 +227,6 @@ const ApprovalCard: React.FC<{
               type="button"
               disabled={disabled || busy}
               className="btn-primary"
-              style={{ height: 30, fontSize: 12 }}
               onClick={() => act(true, null)}
             >
               <Check size={13} />
@@ -263,6 +261,7 @@ export const PromptDeck: React.FC<PromptDeckProps> = ({
   const transport = useBobTransport();
   const [customAnswers, setCustomAnswers] = useState<Record<string, string>>({});
   const [planFeedback, setPlanFeedback] = useState<Record<string, string>>({});
+  const [expandedJobs, setExpandedJobs] = useState<Record<string, boolean>>({});
 
   const runningShellJobs = jobs.filter(
     (j) =>
@@ -270,6 +269,8 @@ export const PromptDeck: React.FC<PromptDeckProps> = ({
       j.background &&
       (j.state === "running" || j.state === "stopping")
   );
+  const groupJobs = runningShellJobs.length > 2;
+  const jobsOpen = !groupJobs || !!expandedJobs[sessionId];
   const questions = controls?.questions ?? [];
   const plans = controls?.plans ?? [];
 
@@ -288,85 +289,99 @@ export const PromptDeck: React.FC<PromptDeckProps> = ({
     <>
       {runningShellJobs.length > 0 && (
         <div className="shell-jobs-bar">
-          {runningShellJobs.map((job) => {
-            const stopping = job.state === "stopping";
-            return (
-              <div
-                key={job.id}
-                className={`shell-job-row ${onInspectJob ? "clickable" : ""}`}
-                onClick={() => onInspectJob?.(job)}
-                role={onInspectJob ? "button" : undefined}
-                tabIndex={onInspectJob ? 0 : undefined}
-                onKeyDown={(e) => {
-                  if (e.target !== e.currentTarget) return;
-                  if (onInspectJob && (e.key === "Enter" || e.key === " ")) {
-                    e.preventDefault();
-                    onInspectJob(job);
-                  }
-                }}
-                title="Click to inspect background job output"
-              >
-                <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                  <Loader2
-                    size={13}
-                    color={stopping ? "var(--amber)" : "var(--accent)"}
-                    className="spin"
-                    style={{ flexShrink: 0 }}
-                  />
-                  <Terminal size={13} color="var(--text-2)" style={{ flexShrink: 0 }} />
-                  {(() => {
-                    const highlighted = highlightCode(job.title, "bash");
-                    return highlighted ? (
-                      <span
-                        className="shell-job-cmd hljs"
-                        style={{
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                        }}
-                        dangerouslySetInnerHTML={{ __html: highlighted }}
-                      />
-                    ) : (
-                      <span
-                        style={{
-                          color: "var(--text)",
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
+          {groupJobs && (
+            <button
+              type="button"
+              className="shell-jobs-toggle"
+              aria-expanded={jobsOpen}
+              onClick={() => setExpandedJobs((prev) => ({ ...prev, [sessionId]: !jobsOpen }))}
+            >
+              {jobsOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+              <Loader2 size={13} className="spin" color="var(--accent)" />
+              {runningShellJobs.length} background jobs
+            </button>
+          )}
+          <div className="shell-jobs-list" hidden={!jobsOpen}>
+            {jobsOpen && runningShellJobs.map((job) => {
+              const stopping = job.state === "stopping";
+              return (
+                <div
+                  key={job.id}
+                  className={`shell-job-row ${onInspectJob ? "clickable" : ""}`}
+                  onClick={() => onInspectJob?.(job)}
+                  role={onInspectJob ? "button" : undefined}
+                  tabIndex={onInspectJob ? 0 : undefined}
+                  onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget) return;
+                    if (onInspectJob && (e.key === "Enter" || e.key === " ")) {
+                      e.preventDefault();
+                      onInspectJob(job);
+                    }
+                  }}
+                  title="Click to inspect background job output"
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                    <Loader2
+                      size={13}
+                      color={stopping ? "var(--amber)" : "var(--accent)"}
+                      className="spin"
+                      style={{ flexShrink: 0 }}
+                    />
+                    <Terminal size={13} color="var(--text-2)" style={{ flexShrink: 0 }} />
+                    {(() => {
+                      const highlighted = highlightCode(job.title, "bash");
+                      return highlighted ? (
+                        <span
+                          className="shell-job-cmd hljs"
+                          style={{
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                          dangerouslySetInnerHTML={{ __html: highlighted }}
+                        />
+                      ) : (
+                        <span
+                          style={{
+                            color: "var(--text)",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {job.title}
+                        </span>
+                      );
+                    })()}
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                    {stopping && (
+                      <span className="shell-job-stopping">
+                        Stopping…
+                      </span>
+                    )}
+                    {mode === "live" && job.state === "running" && (
+                      <button
+                        type="button"
+                        className="btn-danger"
+                        style={{ height: 24, padding: "0 8px", fontSize: 11.5 }}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          transport
+                            .stopJob(job.id, sessionId)
+                            .then(onRefresh)
+                            .catch((err) => onError(String(err)));
                         }}
                       >
-                        {job.title}
-                      </span>
-                    );
-                  })()}
+                        <Square size={10} />
+                        Stop
+                      </button>
+                    )}
+                  </div>
                 </div>
-                <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-                  {stopping && (
-                    <span className="shell-job-stopping">
-                      Stopping…
-                    </span>
-                  )}
-                  {mode === "live" && job.state === "running" && (
-                    <button
-                      type="button"
-                      className="btn-danger"
-                      style={{ height: 24, padding: "0 8px", fontSize: 11.5 }}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        transport
-                          .stopJob(job.id, sessionId)
-                          .then(onRefresh)
-                          .catch((err) => onError(String(err)));
-                      }}
-                    >
-                      <Square size={10} />
-                      Stop
-                    </button>
-                  )}
-                </div>
-              </div>
-            );
-          })}
+              );
+            })}
+          </div>
         </div>
       )}
 
@@ -493,7 +508,7 @@ export const PromptDeck: React.FC<PromptDeckProps> = ({
           >
             <Markdown content={plan.plan} />
           </div>
-          <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+          <div className="prompt-plan-actions">
             <input
               type="text"
               className="text-input"
@@ -508,7 +523,6 @@ export const PromptDeck: React.FC<PromptDeckProps> = ({
               type="button"
               disabled={disabled}
               className="btn-primary"
-              style={{ height: 34, whiteSpace: "nowrap" }}
               onClick={() => {
                 transport
                   .decidePlan(plan.operation, plan.revision, true, null, sessionId)
@@ -523,7 +537,6 @@ export const PromptDeck: React.FC<PromptDeckProps> = ({
               type="button"
               disabled={disabled}
               className="btn-secondary"
-              style={{ height: 34, whiteSpace: "nowrap" }}
               onClick={() => {
                 const fb = (planFeedback[plan.operation] || "").trim() || null;
                 transport

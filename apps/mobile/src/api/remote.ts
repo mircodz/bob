@@ -26,6 +26,8 @@ import type {
   ThreadTurn,
   TraceManifestDto,
   View,
+  WorkspaceDirEntryDto,
+  WorkspaceFileDto,
 } from "@bob/ui/types/bob";
 
 export interface PairedMachine {
@@ -168,6 +170,12 @@ export const remoteApi = {
 
   getEntryText: (threadId: string, sequence: number) =>
     invoke<string>("get_entry_text", { threadId, sequence }),
+
+  getToolInput: (
+    operationId: string,
+    _sessionId?: string | null,
+    hostId?: string | null
+  ) => invoke<unknown>("get_tool_input", { operationId, hostId: hostId ?? null }),
 
   getToolOutput: (operationId: string) =>
     invoke<string>("get_tool_output", { operationId }),
@@ -336,10 +344,65 @@ export const remoteApi = {
   listWorkspaceFiles: (workspace: string, query: string) =>
     invoke<string[]>("list_workspace_files", { workspace, query }),
 
+  listWorkspaceDir: (
+    workspace: string,
+    relPath?: string | null,
+    hostId?: string | null
+  ) =>
+    invoke<WorkspaceDirEntryDto[]>("list_workspace_dir", {
+      workspace,
+      relPath: relPath ?? null,
+      hostId: hostId ?? null,
+    }),
+
+  readWorkspaceFile: (workspace: string, relPath: string, hostId?: string | null) =>
+    invoke<WorkspaceFileDto>("read_workspace_file", {
+      workspace,
+      relPath,
+      hostId: hostId ?? null,
+    }),
+
   listMemories: (workspace?: string | null) =>
     invoke<MemorySnapshotDto>("list_memories", { workspace: workspace ?? null }),
 
+  ptySpawn: (
+    id: string,
+    workspace: string,
+    cols: number,
+    rows: number,
+    hostId?: string | null
+  ) =>
+    invoke<{ id: string; shell: string }>("pty_spawn", {
+      id,
+      workspace,
+      cols,
+      rows,
+      hostId: hostId ?? null,
+    }),
+
+  ptyWrite: (id: string, data: string) =>
+    invoke<void>("pty_write", { id, data }),
+
+  ptyResize: (id: string, cols: number, rows: number) =>
+    invoke<void>("pty_resize", { id, cols, rows }),
+
+  ptyKill: (id: string) => invoke<void>("pty_kill", { id }),
+
   // Pushed events from P2P daemon
+  onPtyOutput: (
+    handler: (event: { id: string; data_base64: string }) => void
+  ): Promise<UnlistenFn> =>
+    listen<{ id: string; data_base64: string }>("bob:pty-output", (e) =>
+      handler(e.payload)
+    ),
+
+  onPtyExit: (
+    handler: (event: { id: string; code: number | null }) => void
+  ): Promise<UnlistenFn> =>
+    listen<{ id: string; code: number | null }>("bob:pty-exit", (e) =>
+      handler(e.payload)
+    ),
+
   onConnectionState: (
     handler: (ev: ConnectionStateEvent) => void
   ): Promise<UnlistenFn> =>
