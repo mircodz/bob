@@ -1,4 +1,5 @@
 use crate::kernel::contracts::*;
+use crate::kernel::effect_claims::{self, Blocker};
 use crate::kernel::jobs::{JobSummary, ProgressUpdate, QueueSnapshot, QueuedInput, ToolProgress};
 use crate::kernel::live::{LiveProjection, LiveSnapshot};
 use crate::kernel::model::*;
@@ -1690,7 +1691,7 @@ impl Actor {
                         PreparedAuthorizationRequirement::EditFile { .. }
                     )
                 });
-            let resources = crate::kernel::effect_claims::resources(&prepared, &requirements)?;
+            let resources = effect_claims::resources(&prepared, &requirements, writes)?;
             let claim = self
                 .store
                 .claim
@@ -1700,13 +1701,7 @@ impl Actor {
                 .store
                 .db
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            if scheduling::execution_blocked(
-                &tx,
-                &op.id,
-                &prepared.invocation.workspace,
-                writes,
-                claim.session(),
-            )? || !crate::kernel::effect_claims::claim(
+            if let Some(blocker) = effect_claims::claim(
                 &tx,
                 &op.id,
                 claim.session(),
@@ -1715,7 +1710,7 @@ impl Actor {
                 writes,
             )? {
                 drop(tx);
-                return self.note_waiting(&op);
+                return self.note_waiting(&op, blocker);
             }
             if self
                 .waiting
@@ -1817,7 +1812,7 @@ impl Actor {
     }
 
     /// Blocked tool calls retry every tick; a lasting wait gets one notice so it never looks hung.
-    fn note_waiting(&mut self, op: &Op) -> anyhow::Result<()> {
+    fn note_waiting(&mut self, op: &Op, blocker: Blocker) -> anyhow::Result<()> {
         let (since, noticed) = *self
             .waiting
             .entry(op.id.clone())
@@ -1829,13 +1824,18 @@ impl Actor {
             .store
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let blocker: Option<String> = tx.query_row("SELECT o.name FROM operations o JOIN threads t ON t.id=o.thread JOIN sessions s ON s.id=t.session WHERE o.kind='tool' AND o.state='started' AND o.id!=?1 AND COALESCE(t.cwd,s.workspace)=(SELECT COALESCE(t2.cwd,s2.workspace) FROM threads t2 JOIN sessions s2 ON s2.id=t2.session WHERE t2.id=?2) ORDER BY o.rowid LIMIT 1", params![op.id, op.thread], |r| r.get(0)).optional()?;
         let text = match blocker {
-            Some(name) => format!(
+            Blocker::Running(name) => format!(
                 "{} is waiting for a running {name} call in this workspace to finish.",
                 op.name
             ),
-            None => format!("{} is waiting for an earlier tool call to finish.", op.name),
+            Blocker::EarlierWriter => {
+                format!("{} is waiting for an earlier tool call to finish.", op.name)
+            }
+            Blocker::OtherSession => format!(
+                "{} is waiting for a conflicting operation in another session.",
+                op.name
+            ),
         };
         entry(
             &tx,

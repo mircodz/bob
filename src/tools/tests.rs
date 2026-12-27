@@ -101,6 +101,103 @@ async fn prepare_is_read_only_and_only_returned_text_authorizes_this_thread() {
 }
 
 #[tokio::test]
+async fn file_publication_excludes_only_conflicting_calls_until_evidence_is_updated() {
+    let root = TestDir::new();
+    fs::write(root.file("source.txt"), "before").unwrap();
+    fs::write(root.file("other"), "old").unwrap();
+    let tools = std::sync::Arc::new(executor());
+    let thread = ThreadId::new();
+    assert!(!read(&tools, &root, &thread).await.is_error);
+    let first = tools
+        .prepare(edit(&root, &thread, "before", "after"))
+        .await
+        .unwrap();
+    let competing = tools
+        .prepare(edit(&root, &thread, "before", "stale"))
+        .await
+        .unwrap();
+    let (entered, paused) = tokio::sync::oneshot::channel();
+    let (resume, release) = std::sync::mpsc::channel();
+    let worker = tools.clone();
+    let writing = tokio::task::spawn_blocking(move || {
+        PUBLISH_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                entered.send(()).unwrap();
+                release.recv_timeout(Duration::from_secs(10)).unwrap();
+            }));
+        });
+        tokio::runtime::Handle::current().block_on(run(&worker, first))
+    });
+    paused.await.unwrap();
+    let (cancel, signal) = watch::channel(false);
+    let mut waiting = std::pin::pin!(tools.execute(competing.clone(), signal));
+    assert!(futures::poll!(&mut waiting).is_pending());
+    cancel.send(true).unwrap();
+    assert!(waiting.await.unwrap().text.contains("cancelled"));
+    let mut stale = std::pin::pin!(run(&tools, competing));
+    assert!(futures::poll!(&mut stale).is_pending());
+    for (name, input) in [
+        ("read_file", json!({"path":"other"})),
+        ("write_file", json!({"path":"other","content":"new"})),
+    ] {
+        let prepared = tools
+            .prepare(root.invocation(&thread, name, input))
+            .await
+            .unwrap();
+        let result = run(&tools, prepared).await;
+        assert!(!result.is_error, "{}", result.text);
+    }
+    resume.send(()).unwrap();
+    let result = writing.await.unwrap();
+    assert!(!result.is_error, "{}", result.text);
+    let stale = stale.await;
+    assert!(stale.is_error && !stale.interrupted);
+    assert_eq!(
+        fs::read_to_string(root.file("source.txt")).unwrap(),
+        "after"
+    );
+    assert_eq!(fs::read_to_string(root.file("other")).unwrap(), "new");
+    tools
+        .prepare(edit(&root, &thread, "after", "next"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_readers_of_one_file_merge_visible_ranges() {
+    use futures::FutureExt;
+    let root = TestDir::new();
+    fs::write(root.file("source.txt"), "one\ntwo\n").unwrap();
+    let tools = std::sync::Arc::new(executor());
+    let thread = ThreadId::new();
+    let page = |offset| {
+        root.invocation(
+            &thread,
+            "read_file",
+            json!({"path":"source.txt","offset":offset,"limit":1}),
+        )
+    };
+    let first = tools.prepare(page(1)).await.unwrap();
+    let second = tools.prepare(page(2)).await.unwrap();
+    let other = tools.clone();
+    READ_INSTRUCTIONS_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            let result = run(&other, second).now_or_never().expect("shared read");
+            assert!(!result.is_error, "{}", result.text);
+        }));
+    });
+    assert!(!run(&tools, first).await.is_error);
+    tools
+        .prepare(root.invocation(
+            &thread,
+            "write_file",
+            json!({"path":"source.txt","content":"new"}),
+        ))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn stale_or_tampered_prepared_operations_never_overwrite() {
     let root = TestDir::new();
     fs::write(root.file("source.txt"), "before").unwrap();

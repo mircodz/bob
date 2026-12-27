@@ -1,5 +1,69 @@
 use super::*;
 use std::ops::Range;
+use std::sync::{Arc, Weak};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+#[derive(Hash, Eq, PartialEq)]
+enum FileKey {
+    Path(PathBuf),
+    Identity(Value),
+}
+
+#[derive(Default)]
+pub(super) struct FileLocks(Mutex<std::collections::HashMap<FileKey, Weak<Semaphore>>>);
+
+impl FileLocks {
+    // Keep a name locked across replacement, and guard the prepared identity too
+    // so alternate names for the same file can't bypass the pre-publication check.
+    async fn acquire(&self, action: &Action) -> Vec<OwnedSemaphorePermit> {
+        const READERS: u32 = u16::MAX as u32;
+        let (mut paths, identity, permits) = match action {
+            Action::Read { path, snapshot } => (vec![path], Some(&snapshot.identity), 1),
+            Action::Edit {
+                path,
+                snapshot,
+                staged,
+                backup,
+                ..
+            } => (
+                vec![path, staged, backup],
+                Some(&snapshot.identity),
+                READERS,
+            ),
+            Action::Create { path, staged, .. } => (vec![path, staged], None, READERS),
+            _ => unreachable!(),
+        };
+        paths.sort_unstable();
+        paths.dedup();
+        let keys = paths
+            .into_iter()
+            .map(|path| FileKey::Path(path.clone()))
+            .chain(identity.cloned().map(FileKey::Identity));
+        let mut locks = Vec::new();
+        {
+            let mut registry = self.0.lock().await;
+            registry.retain(|_, lock| lock.strong_count() != 0);
+            for key in keys {
+                let slot = registry.entry(key).or_default();
+                let lock = slot.upgrade().unwrap_or_else(|| {
+                    let lock = Arc::new(Semaphore::new(READERS as usize));
+                    *slot = Arc::downgrade(&lock);
+                    lock
+                });
+                locks.push(lock);
+            }
+        }
+        let mut guards = Vec::new();
+        for lock in locks {
+            guards.push(
+                lock.acquire_many_owned(permits)
+                    .await
+                    .expect("open file lock"),
+            );
+        }
+        guards
+    }
+}
 
 /// The line break a file mostly uses; `None` when it has none or as many LF as CRLF.
 pub(super) fn line_ending(text: &str) -> Option<&'static str> {
@@ -113,39 +177,45 @@ pub(super) fn replacement(text: &str, input: &EditInput) -> Result<String> {
     );
     Ok(result)
 }
-pub(super) fn record_known_write(
-    state: &mut FileState,
+
+async fn update_write_evidence(
+    files: &Mutex<FileState>,
     invocation: &Invocation,
-    root: &Path,
     path: &Path,
-    expected: &str,
+    known: Option<(&Path, &str)>,
     fully_known: bool,
 ) {
-    let Ok((text, snapshot)) = read_snapshot(path) else {
-        return;
-    };
-    if text != expected {
-        return;
+    let confirmed = known.and_then(|(root, expected)| {
+        let (text, snapshot) = read_snapshot(path).ok()?;
+        if text != expected {
+            return None;
+        }
+        let visible = if fully_known {
+            std::iter::once(0..text.len()).collect()
+        } else {
+            Vec::new()
+        };
+        let key = (
+            invocation.thread_id.clone(),
+            root.to_owned(),
+            path.to_owned(),
+        );
+        Some((
+            key,
+            Evidence {
+                snapshot,
+                text,
+                visible,
+            },
+        ))
+    });
+    // Once publication has been attempted, finish invalidation even on cancellation.
+    let mut state = files.lock().await;
+    state.reads.retain(|(_, _, target), _| target != path);
+    if let Some((key, evidence)) = confirmed {
+        state.reads.insert(key.clone(), evidence);
+        state.touch_and_bound(&key);
     }
-    let visible = if fully_known {
-        std::iter::once(0..text.len()).collect()
-    } else {
-        Vec::new()
-    };
-    let key = (
-        invocation.thread_id.clone(),
-        root.to_path_buf(),
-        path.to_path_buf(),
-    );
-    state.reads.insert(
-        key.clone(),
-        Evidence {
-            snapshot,
-            text,
-            visible,
-        },
-    );
-    state.touch_and_bound(&key);
 }
 
 fn whitespace_mismatch_line(text: &str, needle: &str) -> Option<usize> {
@@ -679,18 +749,31 @@ pub(super) fn relocate_leftovers(
 }
 
 pub(super) async fn execute(
-    files: &Mutex<FileState>,
+    service: &ToolService,
     invocation: Invocation,
     bound: Bound,
     cancel: &mut watch::Receiver<bool>,
-    discovery_home: Option<&Path>,
 ) -> Result<ToolOutcome> {
-    let mut state = tokio::select! {
+    let _guards = tokio::select! {
         biased;
         _ = crate::kernel::cancelled(cancel) => return Ok(cancelled_before_effect("cancelled before file execution")),
-        state = files.lock() => state,
+        guards = service.file_locks.acquire(&bound.action) => guards,
     };
+    let files = &service.files;
+    let discovery_home = service.discovery_home.as_deref();
     match &bound.action {
+        Action::Create { path, .. } => {
+            let outcome = create::execute(&invocation, &bound, cancel)?;
+            let root =
+                if invocation.name == "write_file" && !outcome.is_error && !outcome.interrupted {
+                    effect_root(&invocation, &bound.workspace_root).ok()
+                } else {
+                    None
+                };
+            let known = root.as_deref().zip(invocation.input["content"].as_str());
+            update_write_evidence(files, &invocation, path, known, true).await;
+            Ok(outcome)
+        }
         Action::Read { path, snapshot } => {
             ensure!(
                 invocation.name == "read_file",
@@ -705,7 +788,7 @@ pub(super) async fn execute(
             }
             #[cfg(test)]
             READ_INSTRUCTIONS_HOOK.with(|slot| {
-                if let Some(hook) = slot.borrow_mut().take() {
+                if let Some(hook) = slot.take() {
                     hook();
                 }
             });
@@ -734,6 +817,13 @@ pub(super) async fn execute(
                     ..Default::default()
                 }
             });
+            let page = read::page(&text, &input)?;
+            let presentation = page.presentation(&report);
+            let mut state = tokio::select! {
+                biased;
+                _ = crate::kernel::cancelled(cancel) => return Ok(cancelled_before_effect("cancelled before returning file conventions")),
+                state = files.lock() => state,
+            };
             let attachment = if report.failures.is_empty()
                 && !report.truncated
                 && !report.sources.is_empty()
@@ -755,25 +845,25 @@ pub(super) async fn execute(
                     "cancelled before returning file conventions",
                 ));
             }
-            let page = read::page(&text, &input)?;
-            let presentation = page.presentation(&report);
             if !page.visible.is_empty() {
                 let key = (invocation.thread_id, bound.root, path.clone());
-                let evidence = state.reads.entry(key.clone()).or_insert_with(|| Evidence {
-                    snapshot: snapshot.clone(),
-                    text: text.clone(),
-                    visible: Vec::new(),
-                });
-                if evidence.snapshot != *snapshot {
-                    *evidence = Evidence {
-                        snapshot: snapshot.clone(),
-                        text,
-                        visible: Vec::new(),
-                    };
+                match state.reads.get_mut(&key) {
+                    Some(evidence) if evidence.snapshot == *snapshot => {
+                        evidence.add_visible(page.visible);
+                    }
+                    _ => {
+                        let mut evidence = Evidence {
+                            snapshot: snapshot.clone(),
+                            text,
+                            visible: Vec::new(),
+                        };
+                        evidence.add_visible(page.visible);
+                        state.reads.insert(key.clone(), evidence);
+                    }
                 }
-                evidence.add_visible(page.visible);
                 state.touch_and_bound(&key);
             }
+            drop(state);
             Ok(ToolOutcome {
                 text: format!("{}{attachment}", page.body),
                 is_error: false,
@@ -797,6 +887,11 @@ pub(super) async fn execute(
             );
             let requested = mutation_path(&invocation)?;
             let before = verify_file(&invocation, &bound, &requested, path, snapshot)?;
+            let state = tokio::select! {
+                biased;
+                _ = crate::kernel::cancelled(cancel) => return Ok(cancelled_before_effect("cancelled before file replacement")),
+                state = files.lock() => state,
+            };
             require_evidence(&state, &invocation, &bound.root, path, snapshot)?;
             let fully_known = state
                 .reads
@@ -806,6 +901,7 @@ pub(super) async fn execute(
                     path.clone(),
                 ))
                 .is_some_and(Evidence::fully_read);
+            drop(state);
             let after = mutation_result(&before, &invocation)?;
             ensure!(
                 digest(after.as_bytes()) == *result_sha256,
@@ -840,24 +936,14 @@ pub(super) async fn execute(
                     ));
                 }
             }
-            state.reads.retain(|(_, _, target), _| target != path);
-            if outcome
+            let known = outcome
                 .as_ref()
                 .is_ok_and(|outcome| !outcome.is_error && !outcome.interrupted)
-            {
-                record_known_write(
-                    &mut state,
-                    &invocation,
-                    &bound.root,
-                    path,
-                    &after,
-                    fully_known,
-                );
-            }
+                .then_some((bound.root.as_path(), after.as_str()));
+            update_write_evidence(files, &invocation, path, known, fully_known).await;
             outcome
         }
         Action::Shell { .. }
-        | Action::Create { .. }
         | Action::Repository { .. }
         | Action::Skill { .. }
         | Action::Instructions { .. } => unreachable!(),

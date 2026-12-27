@@ -39,6 +39,7 @@ const SHELL_LIMITATION: &str = native_worker::CONTAINMENT;
 #[derive(Default)]
 pub struct ToolService {
     files: Mutex<FileState>,
+    file_locks: FileLocks,
     configured_shell: Option<ShellSelection>,
     discovery_home: Option<PathBuf>,
     #[cfg(unix)]
@@ -391,6 +392,7 @@ impl ToolService {
     pub fn new(configured_shell: Option<ShellSelection>, discovery_home: Option<PathBuf>) -> Self {
         Self {
             files: Mutex::new(FileState::default()),
+            file_locks: FileLocks::default(),
             configured_shell,
             discovery_home,
             #[cfg(unix)]
@@ -556,10 +558,12 @@ impl ToolService {
                     return self.finish_prepare(invocation, root, root_identity, action);
                 }
                 let path = workspace_file(&root, &requested)?;
-                let (_, snapshot) = read_snapshot(&path)?;
-                let state = self.files.lock().await;
-                let text = require_evidence(&state, &invocation, &root, &path, &snapshot)?;
-                let result = mutation_result(text, &invocation)?;
+                let (text, snapshot) = read_snapshot(&path)?;
+                {
+                    let state = self.files.lock().await;
+                    require_evidence(&state, &invocation, &root, &path, &snapshot)?;
+                }
+                let result = mutation_result(&text, &invocation)?;
                 let parent = path.parent().context("missing file parent")?;
                 let token = uuid::Uuid::new_v4();
                 let staged = parent.join(format!(".bob-{token}.staged"));
@@ -729,28 +733,6 @@ impl ToolService {
                     }),
                 });
             }
-            Action::Create { path, .. } => {
-                let outcome = create::execute(&invocation, &bound, cancel)?;
-                if invocation.name == "write_file" {
-                    let mut state = self.files.lock().await;
-                    state.reads.retain(|(_, _, target), _| target != path);
-                    if !outcome.is_error && !outcome.interrupted {
-                        let input: create::CreateInput =
-                            serde_json::from_value(invocation.input.clone())?;
-                        if let Ok(evidence_root) = effect_root(&invocation, &bound.workspace_root) {
-                            record_known_write(
-                                &mut state,
-                                &invocation,
-                                &evidence_root,
-                                path,
-                                &input.content,
-                                true,
-                            );
-                        }
-                    }
-                }
-                return Ok(outcome);
-            }
             Action::Skill { name } => {
                 ensure!(
                     invocation.name == "load_skill" && invocation.input["name"] == *name,
@@ -816,14 +798,7 @@ impl ToolService {
             )
             .await;
         }
-        file::execute(
-            &self.files,
-            invocation,
-            bound,
-            cancel,
-            self.discovery_home.as_deref(),
-        )
-        .await
+        file::execute(self, invocation, bound, cancel).await
     }
 }
 #[cfg(test)]

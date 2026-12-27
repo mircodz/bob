@@ -75,7 +75,7 @@ fn resources(tool: &PreparedTool, targets: &[PathBuf]) -> Vec<PathBuf> {
         .cloned()
         .map(|path| PreparedAuthorizationRequirement::EditFile { path })
         .collect();
-    effect_claims::resources(tool, &requirements).unwrap()
+    effect_claims::resources(tool, &requirements, true).unwrap()
 }
 
 fn dispatch(
@@ -86,14 +86,16 @@ fn dispatch(
     writer: bool,
 ) -> anyhow::Result<bool> {
     let operation = &tool.invocation.operation_id;
-    if !effect_claims::claim(
+    if effect_claims::claim(
         tx,
         operation,
         &owner.session,
         "test-generation",
         paths,
         writer,
-    )? {
+    )?
+    .is_some()
+    {
         return Ok(false);
     }
     if tx.execute(
@@ -140,7 +142,8 @@ fn would_claim(store: &mut Store, tool: &PreparedTool, owner: &Receipt, writer: 
         &resources(tool, &[]),
         writer,
     )
-    .unwrap();
+    .unwrap()
+    .is_none();
     tx.rollback().unwrap();
     allowed
 }
@@ -180,6 +183,165 @@ fn job_state(db: &Connection, job: &JobId, state: &str) {
             .unwrap(),
         1
     );
+}
+
+fn scoped(
+    store: &Store,
+    owner: &Receipt,
+    name: &str,
+    path: Option<&str>,
+    writer: bool,
+) -> (PreparedTool, Vec<PathBuf>) {
+    let mut prepared = tool(store, owner, json!({"path":"not-trusted"}), writer);
+    prepared.invocation.name = name.into();
+    let requirements: Vec<_> = path
+        .into_iter()
+        .map(|path| PreparedAuthorizationRequirement::ToolPath {
+            path: Path::new(&prepared.invocation.workspace).join(path),
+        })
+        .collect();
+    store
+        .db
+        .execute(
+            "UPDATE operations SET name=?2,authorizations=?3 WHERE id=?1",
+            params![
+                prepared.invocation.operation_id,
+                name,
+                serde_json::to_string(&requirements).unwrap()
+            ],
+        )
+        .unwrap();
+    let paths = effect_claims::resources(&prepared, &requirements, writer).unwrap();
+    (prepared, paths)
+}
+
+#[test]
+fn verified_file_targets_conflict_only_on_overlapping_writes() {
+    for (first, a, write_a, second, b, write_b, allowed) in [
+        ("read_file", "a", false, "read_file", "a", false, true),
+        ("read_file", "a", false, "edit_file", "a", true, false),
+        ("edit_file", "a", true, "read_file", "a", false, false),
+        ("write_file", "a", true, "multi_edit", "a", true, false),
+        ("edit_file", "a", true, "multi_edit", "ab", true, true),
+        ("read_file", "a", false, "write_file", "b", true, true),
+        ("create_file", "a", true, "read_file", "b", false, true),
+        ("list_dir", "src", false, "edit_file", "src/a", true, false),
+        ("edit_file", "src/a", true, "list_dir", "src2", false, true),
+        (
+            "create_file",
+            "new/a",
+            true,
+            "create_file",
+            "new/b",
+            true,
+            false,
+        ),
+        (
+            "read_file",
+            "src/a",
+            false,
+            "edit_file",
+            "AGENTS.md",
+            true,
+            false,
+        ),
+        ("opaque", "a", true, "read_file", "b", false, false),
+    ] {
+        let (dir, mut store, root, _) = fixture();
+        std::fs::create_dir(dir.0.join("src")).unwrap();
+        let (active, paths) = scoped(&store, &root, first, Some(a), write_a);
+        let (next, targets) = scoped(&store, &root, second, Some(b), write_b);
+        assert!(attempt(&mut store, &active, &root, &paths, write_a));
+        assert_eq!(
+            attempt(&mut store, &next, &root, &targets, write_b),
+            allowed,
+            "{first} {a} vs {second} {b}"
+        );
+    }
+}
+
+#[test]
+fn earlier_ready_writer_reserves_only_its_verified_target() {
+    let (_dir, mut store, root, _) = fixture();
+    let (writer, _) = scoped(&store, &root, "edit_file", Some("a"), true);
+    let (later, targets) = scoped(&store, &root, "read_file", Some("a"), false);
+    assert!(matches!(
+        effect_claims::blocker(
+            &store.db,
+            &later.invocation.operation_id,
+            &root.session,
+            &targets,
+            false
+        )
+        .unwrap(),
+        Some(effect_claims::Blocker::EarlierWriter)
+    ));
+    for (name, write, path) in [("read_file", false, "b"), ("edit_file", true, "c")] {
+        let (other, paths) = scoped(&store, &root, name, Some(path), write);
+        assert!(attempt(&mut store, &other, &root, &paths, write));
+    }
+    state(&store.db, &writer, "cancelled");
+    assert!(attempt(&mut store, &later, &root, &targets, false));
+    let (unverified, fallback) = scoped(&store, &root, "edit_file", None, true);
+    assert!(!attempt(&mut store, &unverified, &root, &fallback, true));
+}
+
+#[test]
+fn web_calls_neither_own_nor_wait_on_workspace_claims() {
+    let (_dir, mut store, root, _) = fixture();
+    let (shell, workspace) = scoped(&store, &root, "bash", None, true);
+    for name in ["web_search", "web_fetch"] {
+        let (web, paths) = scoped(&store, &root, name, None, false);
+        assert!(paths.is_empty());
+        assert!(attempt(&mut store, &web, &root, &paths, false));
+        assert_eq!(count(&store.db, &web), 0);
+        if name == "web_search" {
+            assert!(attempt(&mut store, &shell, &root, &workspace, true));
+        }
+    }
+    for (name, path, write) in [
+        ("bash", None, true),
+        ("read_file", Some("a"), false),
+        ("edit_file", Some("b"), true),
+    ] {
+        let (next, paths) = scoped(&store, &root, name, path, write);
+        assert!(!attempt(&mut store, &next, &root, &paths, write));
+    }
+    let (_, guarded) = scoped(&store, &root, "web_fetch", Some("a"), false);
+    assert!(guarded.contains(&workspace[0]));
+}
+
+#[tokio::test]
+async fn prepared_file_claim_stays_narrow_across_reopen_and_live_sessions() {
+    let (dir, mut store, root, models) = fixture();
+    let other = session(&mut store, &root, &models, &dir.0);
+    let _owner =
+        crate::kernel::SessionClaim::acquire(store.path.as_deref().unwrap(), root.session.clone())
+            .unwrap();
+    let service = crate::tools::ToolService::default();
+    let mut invocation =
+        tool(&store, &root, json!({"path":"a","content":"first"}), true).invocation;
+    invocation.name = "create_file".into();
+    let prepared = service.prepare(invocation).await.unwrap();
+    let path = service
+        .prepared_authorization_target(&prepared)
+        .unwrap()
+        .unwrap();
+    let paths = effect_claims::resources(
+        &prepared,
+        &[PreparedAuthorizationRequirement::ToolPath { path }],
+        true,
+    )
+    .unwrap();
+    assert_eq!(paths, [dir.0.canonicalize().unwrap().join("a")]);
+    assert!(attempt(&mut store, &prepared, &root, &paths, true));
+    drop(store);
+    let mut store = Store::open(&dir.0.join("lab.db")).unwrap();
+    assert_eq!(count(&store.db, &prepared), 1);
+    for (path, allowed) in [("a", false), ("b", true)] {
+        let (peer, targets) = scoped(&store, &other, "edit_file", Some(path), true);
+        assert_eq!(attempt(&mut store, &peer, &other, &targets, true), allowed);
+    }
 }
 
 #[test]
@@ -366,6 +528,7 @@ fn canonical_dot_aliases_and_authorization_targets_are_deduplicated() {
                 path: dir.0.join("project/new/file.txt"),
             },
         ],
+        true,
     )
     .unwrap();
     let canonical = std::fs::canonicalize(dir.0.join("project")).unwrap();
@@ -659,7 +822,8 @@ fn explicit_background_unknown_preserves_acknowledgement_without_blocking_peers(
             &resources(&local, &[]),
             true
         )
-        .unwrap());
+        .unwrap()
+        .is_none());
         tx.rollback().unwrap();
         assert!(store
             .command(

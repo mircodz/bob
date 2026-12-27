@@ -147,7 +147,7 @@ async fn background_shell_publication_progress_final_and_late_fences() {
     );
     let frozen = encode(&tool).unwrap();
     let tx = store.db.transaction().unwrap();
-    let resources = crate::kernel::effect_claims::resources(&tool, &[]).unwrap();
+    let resources = crate::kernel::effect_claims::resources(&tool, &[], true).unwrap();
     assert!(crate::kernel::effect_claims::claim(
         &tx,
         &op,
@@ -156,7 +156,8 @@ async fn background_shell_publication_progress_final_and_late_fences() {
         &resources,
         true
     )
-    .unwrap());
+    .unwrap()
+    .is_none());
     let job = jobs::start_shell(&tx, &tool).unwrap();
     tx.commit().unwrap();
     assert_eq!(

@@ -218,13 +218,16 @@ impl Actor {
             [operation],
             |r| r.get::<_, String>(0),
         )?;
-        execution_blocked(
+        Ok(crate::kernel::effect_claims::blocker(
             &self.store.db,
             operation,
-            workspace,
-            write,
             &SessionId(session),
-        )
+            &[crate::kernel::effect_claims::canonical_resource(
+                Path::new(workspace),
+            )?],
+            write,
+        )?
+        .is_some())
     }
 }
 
@@ -243,17 +246,6 @@ pub(super) fn is_independent_read_tool(
         && !caps.mutates_workspace
         && !caps.executes_process
         && !caps.mutates_state
-}
-
-pub(super) fn execution_blocked(
-    db: &rusqlite::Connection,
-    operation: &OperationId,
-    workspace: &str,
-    write: bool,
-    session: &SessionId,
-) -> anyhow::Result<bool> {
-    // A foreground shell handed off to the background is a background job: it no longer blocks.
-    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM operations o JOIN threads t ON t.id=o.thread JOIN sessions s ON s.id=t.session JOIN runs r ON r.id=o.run WHERE t.session=?4 AND COALESCE(t.cwd,s.workspace)=?2 AND o.kind='tool' AND o.id!=?1 AND ((o.state='started' AND (?3 OR o.effect_write=1)) OR (o.state='ready' AND o.effect_write=1 AND r.state='active' AND t.held=0 AND o.rowid<(SELECT rowid FROM operations WHERE id=?1))))",params![operation,workspace,write,session],|r|r.get(0))?)
 }
 
 #[cfg(test)]
