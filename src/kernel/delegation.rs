@@ -135,7 +135,7 @@ fn custom_agent_tools_accept_aliases_and_never_expand_the_parent_set() {
 }
 
 pub(crate) fn allowed(role: &str, name: &str) -> bool {
-    !(role != "root" && matches!(name, "enter_plan" | "exit_plan")
+    !(role != "root" && matches!(name, "enter_plan" | "exit_plan" | "open_browser")
         || matches!(role, "task" | "explore" | "workflow")
             && matches!(
                 name,

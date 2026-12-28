@@ -38,6 +38,12 @@ pub enum HostEvent {
     ReadonlyTick(ReadonlyTickDto),
     LspStatus(LspStatusEventDto),
     ProviderAuth(ProviderAuthEventDto),
+    OpenBrowser {
+        session_id: String,
+        url: String,
+        generation: String,
+        operation_id: String,
+    },
 }
 
 pub struct LiveSessionInfo {
@@ -110,6 +116,63 @@ impl SessionHost {
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<HostEvent> {
         self.events_tx.subscribe()
+    }
+
+    /// Only the desktop can opt a live session into sidebar preview requests.
+    pub async fn set_browser_active(
+        &self,
+        session_id: String,
+        generation: String,
+        active: bool,
+    ) -> Result<()> {
+        uuid::Uuid::parse_str(&generation).context("invalid browser generation")?;
+        let mut refresh = Vec::new();
+        let (services, handle) = {
+            let sessions = self.sessions.lock().await;
+            let Some(ActiveSession::Live { app, .. }) = sessions.get(&session_id) else {
+                if !active {
+                    return Ok(());
+                }
+                return Err(anyhow!("desktop preview requires a live session"));
+            };
+            if active {
+                anyhow::ensure!(!self.is_shutting_down(), "session host is shutting down");
+                for (id, other) in sessions.iter() {
+                    if let ActiveSession::Live { app, .. } = other {
+                        if id != &session_id && app.services.disable_browser(None) {
+                            refresh.push(app.handle.clone());
+                        }
+                    }
+                }
+                let tx = self.events_sender();
+                let token = generation.clone();
+                app.services.enable_browser(
+                    app.session.thread.clone(),
+                    generation.clone(),
+                    move |operation_id, url| {
+                        tx.send(HostEvent::OpenBrowser {
+                            session_id: session_id.clone(),
+                            url,
+                            generation: token.clone(),
+                            operation_id,
+                        })
+                        .map_err(|_| anyhow!("desktop preview unavailable"))?;
+                        Ok(())
+                    },
+                );
+            } else if !app.services.disable_browser(Some(&generation)) {
+                return Ok(());
+            }
+            (app.services.clone(), app.handle.clone())
+        };
+        for previous in refresh {
+            let _ = previous.refresh_tools().await;
+        }
+        if let Err(error) = handle.refresh_tools().await {
+            services.disable_browser(Some(&generation));
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub(crate) fn emit_event(&self, event: HostEvent) {
@@ -1940,6 +2003,7 @@ fn external_active_ids_for(db: &Path, page: &SessionPage, owned: &HashSet<String
 async fn shutdown_session(session: Option<ActiveSession>) {
     match session {
         Some(ActiveSession::Live { app, watcher, .. }) => {
+            app.services.disable_browser(None);
             watcher.abort();
             let _ = tokio::time::timeout(Duration::from_secs(3), app.handle.shutdown()).await;
         }

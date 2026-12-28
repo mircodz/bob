@@ -23,6 +23,16 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::{broadcast, Mutex};
 use tokio::task::JoinHandle;
 
+trait MainEmitter {
+    fn emit_main<S: Serialize + Clone>(&self, event: &str, payload: S) -> tauri::Result<()>;
+}
+
+impl MainEmitter for AppHandle {
+    fn emit_main<S: Serialize + Clone>(&self, event: &str, payload: S) -> tauri::Result<()> {
+        self.emit_to(tauri::EventTarget::webview("main"), event, payload)
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 struct PtyOutputEvent {
     id: String,
@@ -111,31 +121,49 @@ impl DesktopState {
         let local_task = tauri::async_runtime::spawn(async move {
             loop {
                 match local_rx.recv().await {
+                    Ok(HostEvent::OpenBrowser {
+                        session_id,
+                        generation,
+                        operation_id,
+                        url,
+                    }) => {
+                        let _ = app_local.emit_main(
+                            "bob:open-browser",
+                            serde_json::json!({
+                                "sessionId": session_id,
+                                "generation": generation,
+                                "operationId": operation_id,
+                                "url": url,
+                            }),
+                        );
+                    }
                     Ok(HostEvent::Live(dto)) => {
                         if let Ok(v) = serde_json::to_value(&dto) {
-                            let _ = app_local.emit("bob:live", attach_host_id(v, "local"));
+                            let _ = app_local.emit_main("bob:live", attach_host_id(v, "local"));
                         }
                     }
                     Ok(HostEvent::SessionStatus(dto)) => {
                         if let Ok(v) = serde_json::to_value(&dto) {
-                            let _ =
-                                app_local.emit("bob:session-status", attach_host_id(v, "local"));
+                            let _ = app_local
+                                .emit_main("bob:session-status", attach_host_id(v, "local"));
                         }
                     }
                     Ok(HostEvent::ReadonlyTick(dto)) => {
                         if let Ok(v) = serde_json::to_value(&dto) {
-                            let _ = app_local.emit("bob:readonly-tick", attach_host_id(v, "local"));
+                            let _ = app_local
+                                .emit_main("bob:readonly-tick", attach_host_id(v, "local"));
                         }
                     }
                     Ok(HostEvent::LspStatus(dto)) => {
                         if let Ok(v) = serde_json::to_value(&dto) {
-                            let _ = app_local.emit("bob:lsp-status", attach_host_id(v, "local"));
+                            let _ =
+                                app_local.emit_main("bob:lsp-status", attach_host_id(v, "local"));
                         }
                     }
                     Ok(HostEvent::ProviderAuth(dto)) => {
                         if let Ok(v) = serde_json::to_value(&dto) {
                             let _ = app_local
-                                .emit("bob:provider-auth-event", attach_host_id(v, "local"));
+                                .emit_main("bob:provider-auth-event", attach_host_id(v, "local"));
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
@@ -150,29 +178,30 @@ impl DesktopState {
             loop {
                 match pool_rx.recv().await {
                     Ok(PoolEvent::MachineState(status)) => {
-                        let _ = app_remote.emit("bob:machine-state", &status);
+                        let _ = app_remote.emit_main("bob:machine-state", &status);
                     }
                     Ok(PoolEvent::Rpc { host_id, event }) => match event {
                         RpcEvent::Live(v) => {
-                            let _ = app_remote.emit("bob:live", attach_host_id(v, &host_id));
+                            let _ = app_remote.emit_main("bob:live", attach_host_id(v, &host_id));
                         }
                         RpcEvent::SessionStatus(v) => {
-                            let _ =
-                                app_remote.emit("bob:session-status", attach_host_id(v, &host_id));
+                            let _ = app_remote
+                                .emit_main("bob:session-status", attach_host_id(v, &host_id));
                         }
                         RpcEvent::ReadonlyTick(v) => {
-                            let _ =
-                                app_remote.emit("bob:readonly-tick", attach_host_id(v, &host_id));
+                            let _ = app_remote
+                                .emit_main("bob:readonly-tick", attach_host_id(v, &host_id));
                         }
                         RpcEvent::LspStatus(v) => {
-                            let _ = app_remote.emit("bob:lsp-status", attach_host_id(v, &host_id));
+                            let _ =
+                                app_remote.emit_main("bob:lsp-status", attach_host_id(v, &host_id));
                         }
                         RpcEvent::ProviderAuth(v) => {
                             let _ = app_remote
-                                .emit("bob:provider-auth-event", attach_host_id(v, &host_id));
+                                .emit_main("bob:provider-auth-event", attach_host_id(v, &host_id));
                         }
                         RpcEvent::MachineInfo(info) => {
-                            let _ = app_remote.emit("bob:machine-info", &info);
+                            let _ = app_remote.emit_main("bob:machine-info", &info);
                         }
                     },
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
@@ -1810,7 +1839,7 @@ impl DesktopState {
                 while let Some(frame) = rx.recv().await {
                     match frame {
                         PtyServerFrame::Data(bytes) => {
-                            let _ = emitter.emit(
+                            let _ = emitter.emit_main(
                                 "bob:pty-output",
                                 PtyOutputEvent {
                                     id: task_id.clone(),
@@ -1826,7 +1855,7 @@ impl DesktopState {
                             if is_current {
                                 map.remove(&task_id);
                                 drop(map);
-                                let _ = emitter.emit(
+                                let _ = emitter.emit_main(
                                     "bob:pty-exit",
                                     PtyExitEvent {
                                         id: task_id.clone(),
@@ -1853,7 +1882,7 @@ impl DesktopState {
             while let Some(ev) = rx.recv().await {
                 match ev {
                     PtyEvent::Output(bytes) => {
-                        let _ = emitter.emit(
+                        let _ = emitter.emit_main(
                             "bob:pty-output",
                             PtyOutputEvent {
                                 id: task_id.clone(),
@@ -1862,7 +1891,7 @@ impl DesktopState {
                         );
                     }
                     PtyEvent::Exit(code) => {
-                        let _ = emitter.emit(
+                        let _ = emitter.emit_main(
                             "bob:pty-exit",
                             PtyExitEvent {
                                 id: task_id.clone(),

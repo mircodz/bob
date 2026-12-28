@@ -1868,6 +1868,21 @@ button {
   font-family: var(--font-mono);
 }
 
+.tool-message {
+  margin: 0 11px 7px 26px;
+  color: var(--text-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+
+.tool-message.collapsed {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
 .tool-body {
   border-top: none;
   background: var(--bg-code);

@@ -121,6 +121,24 @@ test("running tools render arguments rather than the serialized call", () => {
   }
 });
 
+test("agent messages show literal text, never successful queue receipts or recipient IDs", () => {
+  const id = "03dffc16-6a3f-42db-b228-7f55374bc3b7";
+  const message = 'Keep this exact:\n{"result":"example"}';
+  for (const initialExpanded of [false, true]) {
+    for (const text of [`Message durably queued for ${id}`, `Resumed ${id} with your message`]) {
+      const tool = { id: "op", name: "send_message", state: "done", input_preview: { to: id, message },
+        result: "receipt", presentation: { summary: text, body_preview: text } };
+      const entry = { kind: "tool_result", text, tool };
+      const card = visibleText(ToolCard, { entry, initialExpanded, navigateThread: { id, name: "Reviewer" } });
+      assert.equal(card, `Message toReviewer${message}`);
+      assert.equal(visibleText(ToolCard, { entry, initialExpanded }), `Message toagent${message}`);
+    }
+    const failed = toolText("send_message", "failed", { to: "Reviewer", message }, { error: "Agent stopped" }, initialExpanded);
+    assert.ok(failed.includes(message) && failed.includes("Agent stopped"));
+  }
+  assert.ok(toolText("send_message", "started", { thread_id: "Tester", text: message }).includes(message));
+});
+
 test("completed tool cards retain useful result values without protocol wrappers", () => {
   for (const [name, output, expected] of [
     ["task", { agents: [{ name: "Check", status: "completed", output: { finding: "All clear" } }] }, /All clear/],

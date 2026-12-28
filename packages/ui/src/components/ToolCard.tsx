@@ -3,6 +3,7 @@ import { ArrowUpRight, ChevronDown, ChevronRight, Maximize2 } from "lucide-react
 import { useBobTransport } from "../transport";
 import type { Entry, OperationState, ThreadSummary } from "../types/bob";
 import {
+  agentMessage,
   cleanErrorText,
   extractFileEditDelta,
   formatToolBody,
@@ -234,7 +235,12 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
     // Fetch full output (including Markdown display_result for task/explore)
     // whenever expanded via click, initialExpanded, or forceExpanded.
     const toolId = tool?.id ?? null;
-    const toolResultId = tool?.result ?? null;
+    const isError =
+      entry.kind === "tool_error" ||
+      tool?.state === "failed" ||
+      tool?.state === "unknown";
+    const message = tool?.name === "send_message" ? agentMessage(tool) : null;
+    const toolResultId = message && !isError ? null : tool?.result ?? null;
     const loading = expanded && !!toolId && !!toolResultId && loadedResultId !== toolResultId;
     const resultText = entry.kind === "tool_call" ? "" : entry.text;
     const fallbackPreview = tool?.presentation?.body_preview || resultText;
@@ -263,13 +269,12 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
     const toolName = tool?.name ?? "";
     const toolInputPreview = tool?.input_preview;
     const pres = tool?.presentation;
-    const isError =
-      entry.kind === "tool_error" ||
-      tool?.state === "failed" ||
-      tool?.state === "unknown";
     const rawBody = (loadedResultId === toolResultId ? fullOutput : null) ?? fallbackPreview;
 
-    const display = useMemo(() => (tool ? formatToolTitle(tool) : null), [tool]);
+    const display = useMemo(
+      () => (tool ? formatToolTitle(tool, navigateThread?.name) : null),
+      [tool, navigateThread?.name]
+    );
     const fileDelta = useMemo(() => extractFileEditDelta(entry), [entry]);
 
     const diffPreview = useMemo(
@@ -281,9 +286,9 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
     );
 
     const formattedBody = useMemo(() => {
-      if (!tool || !expanded || diffPreview) return "";
+      if (!tool || !expanded || diffPreview || (message && !isError)) return "";
       return formatToolBody(toolName, rawBody, isError);
-    }, [diffPreview, expanded, isError, rawBody, tool, toolName]);
+    }, [diffPreview, expanded, isError, message, rawBody, tool, toolName]);
 
     const isBashTool = toolName === "bash" || toolName === "shell";
     const bashCommand = useMemo(() => {
@@ -314,7 +319,7 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
     if (!tool || !display) return null;
 
     const bClass = bulletClass(tool.state, isError);
-    const rawSummary = pres?.summary ?? (isError ? resultText : null);
+    const rawSummary = message && !isError ? null : pres?.summary ?? (isError ? resultText : null);
     const showSummary =
       rawSummary && (isError || !isRedundantToolSummary(tool.name, rawSummary));
     const summaryText = showSummary
@@ -329,7 +334,8 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
         : null;
 
     const hasExpandable = Boolean(
-      FILE_DIFF_TOOLS.has(tool.name) ||
+      message ||
+        FILE_DIFF_TOOLS.has(tool.name) ||
         fallbackPreview.trim() ||
         tool.result ||
         Object.keys(tool.input_preview || {}).length > 0
@@ -372,6 +378,10 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
       e.stopPropagation();
       if (!onInspect) return;
       const label = display.target ? `${display.verb} ${display.target}` : display.verb;
+      if (message && !isError) {
+        onInspect(label, message, false);
+        return;
+      }
       if (fullOutput !== null && loadedResultId === toolResultId) {
         onInspect(label, formatToolBody(tool.name, fullOutput, isError), renderAsMarkdown);
         return;
@@ -484,7 +494,11 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
           <div className="tool-summary-line">{summaryText}</div>
         )}
 
-        {expanded &&
+        {message && (
+          <div className={`tool-message${expanded ? "" : " collapsed"}`}>{message}</div>
+        )}
+
+        {expanded && (!message || isError) &&
           (isBashTool && bashCommand ? (
             <div className="tool-body tool-body-bash">
               <div className="bash-cmd-part">

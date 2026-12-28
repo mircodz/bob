@@ -646,6 +646,29 @@ fn old_pages_join_their_tools_independently_of_the_diagnostic_window() {
 }
 
 #[test]
+fn transcript_preserves_long_agent_messages_within_the_tool_limit() {
+    let (_dir, store, receipt, _models) = fixture();
+    let run = seed_run(&store, &receipt.thread, "active");
+    for size in [16_000, 20_000] {
+        let input = json!({"to": "Reviewer", "message": "x".repeat(size)});
+        seed_tool(
+            &store,
+            &receipt.thread,
+            &run,
+            "send_message",
+            "done",
+            &input,
+        );
+        let page = store
+            .transcript(Some(receipt.thread.clone()), None, 1, None)
+            .unwrap();
+        let preview = &page.entries[0].tool.as_ref().unwrap().input_preview;
+        assert_eq!(preview["to"], "Reviewer");
+        assert_eq!(preview["message"], "x".repeat(16_000));
+    }
+}
+
+#[test]
 fn large_old_and_new_inputs_have_bounded_previews_and_exact_inspection() {
     let (dir, store, receipt, _models) = fixture();
     let run = seed_run(&store, &receipt.thread, "active");

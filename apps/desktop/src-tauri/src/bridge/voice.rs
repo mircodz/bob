@@ -1,4 +1,6 @@
 use super::DesktopState;
+#[cfg(any(target_os = "macos", windows))]
+use super::MainEmitter;
 use crate::dto::VoiceStatusDto;
 #[cfg(any(target_os = "macos", windows))]
 use crate::dto::{VoiceEventDto, VoiceInstallProgressDto, VoiceModelDto};
@@ -8,8 +10,6 @@ use anyhow::{anyhow, Context};
 #[cfg(any(target_os = "macos", windows))]
 use std::path::PathBuf;
 use tauri::AppHandle;
-#[cfg(any(target_os = "macos", windows))]
-use tauri::Emitter;
 
 impl DesktopState {
     pub async fn voice_status(&self, workspace: Option<String>) -> Result<VoiceStatusDto> {
@@ -90,7 +90,7 @@ impl DesktopState {
                     bob::voice::Update::Idle => VoiceEventDto::Idle,
                     bob::voice::Update::Error(message) => VoiceEventDto::Error { message },
                 };
-                let _ = emitter.emit("bob:voice-event", &dto);
+                let _ = emitter.emit_main("bob:voice-event", &dto);
             })?;
             recorder.start();
             *guard = Some((model_key, recorder));
@@ -188,7 +188,7 @@ impl DesktopState {
             let emitter = tauri_app.clone();
             let model_name = model.clone();
             let result = bob::voice::install_with_progress(turbo, None, |phase, done, total| {
-                let _ = emitter.emit(
+                let _ = emitter.emit_main(
                     "bob:voice-install-progress",
                     &VoiceInstallProgressDto {
                         model: model_name.clone(),
@@ -204,7 +204,7 @@ impl DesktopState {
                 *guard = None;
             }
             if let Err(err) = result {
-                let _ = tauri_app.emit(
+                let _ = tauri_app.emit_main(
                     "bob:voice-install-progress",
                     &VoiceInstallProgressDto {
                         model,

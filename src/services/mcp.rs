@@ -550,6 +550,7 @@ fn reserved_tool_name(name: &str) -> bool {
             | "bash"
             | "web_fetch"
             | "web_search"
+            | "open_browser"
             | "memory"
             | "lsp"
             | "rename_symbol"
@@ -909,6 +910,7 @@ done
             "load_skill",
             "web_fetch",
             "web_search",
+            "open_browser",
             "rename_symbol",
             "code_action",
             "todo_write",

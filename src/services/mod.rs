@@ -1,3 +1,4 @@
+mod browser;
 mod lsp;
 mod mcp;
 mod memory;
@@ -32,6 +33,7 @@ pub struct Services {
     repo_scope: MemoryScope,
     memories: Arc<dyn MemoryRepository>,
     web: WebClient,
+    browser: Mutex<Option<browser::Target>>,
     mcp: mcp::McpService,
     lsp: Arc<lsp::LspService>,
     worktrees: Mutex<WorktreeLsp>,
@@ -60,6 +62,7 @@ struct BoundService {
 )]
 enum ServiceAction {
     Web(WebRequest),
+    OpenBrowser(browser::Request),
     Memory(MemoryRequest),
     Mcp(Value),
     Lsp(Value),
@@ -81,6 +84,7 @@ impl Services {
             repo_scope,
             memories,
             web,
+            browser: Mutex::new(None),
             mcp,
             lsp: Arc::new(lsp),
             worktrees: Mutex::new(WorktreeLsp {
@@ -96,6 +100,9 @@ impl Services {
 
     pub fn descriptors(&self) -> Vec<ToolDescriptor> {
         let mut descriptors = web::descriptors();
+        if self.browser.lock().unwrap().is_some() {
+            descriptors.push(browser::descriptor());
+        }
         descriptors.push(memory::descriptor());
         descriptors.extend(self.lsp.descriptors());
         descriptors.extend(self.mcp.descriptors());
@@ -103,6 +110,9 @@ impl Services {
     }
 
     pub fn contains(&self, name: &str) -> bool {
+        if name == "open_browser" {
+            return self.browser.lock().unwrap().is_some();
+        }
         matches!(
             name,
             "web_fetch" | "web_search" | "memory" | "lsp" | "rename_symbol" | "code_action"
@@ -111,6 +121,12 @@ impl Services {
 
     pub fn tool_capabilities(&self, name: &str) -> ToolCapabilities {
         match name {
+            "open_browser" => ToolCapabilities {
+                mutates_state: true,
+                external_access: true,
+                requires_approval: true,
+                ..Default::default()
+            },
             "memory" => ToolCapabilities {
                 plan_safe: true,
                 ..Default::default()
@@ -278,6 +294,7 @@ impl Services {
         );
         let name = invocation.name.as_str();
         let action = match name {
+            "open_browser" => ServiceAction::OpenBrowser(self.prepare_browser(&invocation)?),
             "web_fetch" | "web_search" => {
                 ServiceAction::Web(WebRequest::prepare(name, &invocation.input)?)
             }
@@ -295,6 +312,9 @@ impl Services {
             _ => anyhow::bail!("unknown integration tool: {name}"),
         };
         let preview = match &action {
+            ServiceAction::OpenBrowser(request) => {
+                format!("Request sidebar preview: {}", request.url)
+            }
             ServiceAction::Web(WebRequest::Fetch { url, .. }) => format!("Fetch {url}"),
             ServiceAction::Web(WebRequest::Search { query, .. }) => format!("Search web: {query}"),
             ServiceAction::Memory(request) => request.summary(),
@@ -367,6 +387,9 @@ impl Services {
             action => {
                 let work = async {
                     match action {
+                        ServiceAction::OpenBrowser(request) => {
+                            self.request_browser(&tool.invocation, request)
+                        }
                         ServiceAction::Web(request) => {
                             ensure!(
                                 request == WebRequest::prepare(name, &tool.invocation.input)?,

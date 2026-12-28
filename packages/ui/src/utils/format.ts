@@ -102,7 +102,7 @@ export function resolveAgentThread(
     if (bySender) return bySender;
   }
 
-  const idMatch = STARTED_AGENT_ID_RE.exec(entry.text);
+  const idMatch = entry.tool?.name === "send_message" ? null : STARTED_AGENT_ID_RE.exec(entry.text);
   if (idMatch) {
     const byId = threads.find((t) => t.id === idMatch[1]);
     if (byId) return byId;
@@ -278,7 +278,14 @@ export interface HumanToolDisplay {
   target: string;
 }
 
-export function formatToolTitle(tool: ToolSummary): HumanToolDisplay {
+export function agentMessage(tool: ToolSummary): string {
+  const input = tool.input_preview;
+  const message = strField(input, "message", "text");
+  if (!message) return "Message text unavailable.";
+  return input?.preview_truncated ? `${message}\n…` : message;
+}
+
+export function formatToolTitle(tool: ToolSummary, recipientName?: string): HumanToolDisplay {
   const input = tool.input_preview || {};
   const path = strField(input, "path", "filePath", "file_path");
   const cmd = strField(input, "command");
@@ -341,11 +348,13 @@ export function formatToolTitle(tool: ToolSummary): HumanToolDisplay {
         verb: "Spawn agent",
         target: truncateInline(strField(input, "name"), 60),
       };
-    case "send_message":
+    case "send_message": {
+      const to = recipientName || strField(input, "to", "thread_id");
       return {
-        verb: "Message",
-        target: truncateInline(strField(input, "to", "thread_id"), 60),
+        verb: "Message to",
+        target: !to || STARTED_AGENT_ID_RE.test(to) ? "agent" : truncateInline(to, 60),
       };
+    }
     case "wait_message":
       return {
         verb: "Wait for reply",
@@ -367,6 +376,8 @@ export function formatToolTitle(tool: ToolSummary): HumanToolDisplay {
       return { verb: "Stop agent", target: strField(input, "name") };
     case "list_agents":
       return { verb: "List agents", target: "" };
+    case "open_browser":
+      return { verb: "Request sidebar preview", target: truncateInline(strField(input, "url")) };
     case "web_search":
       return {
         verb: "Web search",

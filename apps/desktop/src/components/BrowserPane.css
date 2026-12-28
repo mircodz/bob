@@ -1,0 +1,28 @@
+.browser-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px 5px 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.browser-toolbar .text-input {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  font-size: 12px;
+}
+
+.browser-error {
+  color: var(--red);
+  font-size: 12px;
+  padding: 6px 10px;
+  overflow-wrap: anywhere;
+}
+
+.browser-viewport {
+  flex: 1;
+  min-height: 0;
+  /* Keep the rail's resize handle outside the native view. */
+  margin-left: 6px;
+}

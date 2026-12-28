@@ -392,6 +392,21 @@ for (const mode of ["plan", "mobile-plan"]) {
   });
 }
 
+test("Messages expand and inspect the actual text without fetching a delivery receipt", async t => {
+  const page = await workspace(t, "light", "agent-message");
+  const row = page.locator(".tool-row").filter({ hasText: "Review overnight routes" });
+  const message = row.locator(".tool-message");
+  await message.waitFor();
+  assert.equal(await row.count(), 1);
+  assert.doesNotMatch(await row.innerText(), /cafecafe|durably queued/);
+  assert.ok(await message.evaluate(el => el.scrollHeight > el.clientHeight));
+  await row.locator(".tool-head").click();
+  assert.ok(await message.evaluate(el => el.scrollHeight === el.clientHeight));
+  await row.getByTitle("Open full output").click();
+  await page.getByText("Check Lisbon.", { exact: false }).nth(1).waitFor();
+  assert.ok(!(await calls(page, "get_tool_output")).some(c => c.operationId === "message"));
+});
+
 for (const mode of ["tool-cards", "mobile-tool-cards"]) {
   test(`${mode}: unknown tools replace truncated previews with readable results`, async t => {
     const page = await workspace(t, "light", mode);
@@ -414,6 +429,32 @@ for (const mode of ["running-command", "mobile-running-command"]) {
     assert.match(command, mode === "running-command" ? /\nEOF$/ : /\n…$/);
     assert.equal(await row.locator(".bash-out-part").textContent(), "Running…");
     assert.doesNotMatch(await row.textContent(), /bash \{|"command":|\\nprint/);
+  });
+}
+
+for (const mode of ["tasks", "mobile-tasks"]) {
+  test(`${mode}: remember the Tasks bar separately for each session`, async t => {
+    const page = await workspace(t, "dark", mode);
+    const mobile = mode === "mobile-tasks";
+    const select = async title => {
+      if (mobile) await page.getByTitle("Back to sessions").click();
+      const item = page.locator(mobile ? ".session-card" : ".session-item").filter({ hasText: title });
+      await item.click();
+      if (!mobile) await item.and(page.locator(".selected")).waitFor();
+    };
+    const tasks = page.locator(".todo-head");
+    await page.locator(".todo-list").waitFor();
+    await tasks.click();
+    assert.equal(await tasks.getAttribute("aria-expanded"), "false");
+    await select("Show elevation");
+    await page.locator(".todo-list").waitFor();
+    await select("Fix overnight");
+    await page.locator('.todo-head[aria-expanded="false"]').waitFor();
+    assert.equal(await page.locator(".todo-list").count(), 0);
+    await tasks.click();
+    await select("Show elevation");
+    await select("Fix overnight");
+    await page.locator(".todo-list").waitFor();
   });
 }
 
@@ -461,6 +502,87 @@ test("Workbench shortcuts toggle panels without writing to or replacing the focu
   assert.equal((await calls(page, "pty_spawn")).length, 1);
   assert.deepEqual(await calls(page, "pty_write"), []);
   assert.deepEqual(await calls(page, "pty_kill"), []);
+});
+
+test("Sidebar preview uses one URL, reloads and hides behind dialogs", async t => {
+  const page = await workspace(t, "dark");
+  await page.getByRole("button", { name: "Git Changes", exact: true }).click();
+  await page.locator(".workbench-add-btn").click();
+  await page.locator(".workbench-launcher-card").filter({ hasText: "Browser" }).click();
+  const address = page.getByRole("textbox", { name: "Browser URL" });
+  await address.fill("file:///routes");
+  await address.press("Enter");
+  assert.ok(!(await calls(page, "browser_sync")).some(c => c.bounds));
+  const url = new URL("/scene", page.url()).href;
+  await address.fill(url);
+  await address.press("Enter");
+  const waitShown = () => page.waitForFunction(() => !!window.fixture.calls.filter(c => c.cmd === "browser_sync").at(-1)?.bounds);
+  await waitShown();
+  const shown = (await calls(page, "browser_sync")).at(-1);
+  assert.equal(shown.url, url);
+  assert.equal(shown.localOnly, false);
+  assert.ok(shown.bounds.width > 100 && shown.bounds.height > 100);
+  const finished = payload => page.evaluate(data => window.fixture.emit("bob:browser-navigation", data),
+    { owner: shown.owner, revision: shown.revision, status: "finished", url, ...payload });
+  await finished({ url: url + "2" });
+  await page.waitForFunction(u => document.querySelector('[aria-label="Browser URL"]').value === u, url + "2");
+  await page.getByRole("button", { name: "Reload", exact: true }).click();
+  await page.waitForFunction(() => window.fixture.calls.some(c => c.cmd === "browser_reload"));
+  assert.equal((await calls(page, "browser_reload"))[0].owner, shown.owner);
+  await finished({ url: url + "2" });
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.waitForFunction(() => window.fixture.calls.filter(c => c.cmd === "browser_sync").at(-1)?.bounds === null);
+  await page.keyboard.press("Escape");
+  await waitShown();
+  await page.setViewportSize({ width: 1300, height: 770 });
+  await page.waitForFunction(h => window.fixture.calls.some(c => c.cmd === "browser_sync" && c.bounds && c.bounds.height !== h), shown.bounds.height);
+  await page.clock.install();
+  await address.fill("localhost:5173");
+  await address.press("Enter");
+  await page.waitForFunction(() => window.fixture.calls.some(c => c.cmd === "browser_sync" && c.url === "http://localhost:5173/"));
+  await finished({}); // A late event from the previous page must not cancel the warning.
+  await page.clock.fastForward(9000);
+  await page.getByText(/Check the server and reload/).waitFor();
+  await page.getByRole("button", { name: "Reload", exact: true }).click();
+  await page.waitForFunction(rev => window.fixture.calls.some(c => c.cmd === "browser_sync" && c.bounds && c.revision === rev + 2), shown.revision);
+  assert.equal(await address.inputValue(), "http://localhost:5173/");
+  await page.getByRole("button", { name: "Close Browser", exact: true }).click();
+  await page.waitForFunction(owner => window.fixture.calls.some(c => c.cmd === "browser_close" && c.owner === owner), shown.owner);
+});
+
+test("Only fresh, locally confirmed agent requests can open the session preview", async t => {
+  const page = await workspace(t, "light");
+  await page.waitForFunction(() => window.fixture.calls.some(c => c.cmd === "set_browser_active" && c.active));
+  const { sessionId, generation } = (await calls(page, "set_browser_active")).filter(c => c.active).at(-1);
+  const url = new URL("/scene", page.url()).href;
+  const request = (operationId, overrides = {}) => page.evaluate(payload => window.fixture.emit("bob:open-browser", payload),
+    { sessionId, generation, url, operationId, ...overrides });
+  const banner = page.getByRole("group", { name: "Local preview request" });
+  await request("wrong", { sessionId: "route-1" });
+  await request("stale", { generation: "old" });
+  assert.equal(await banner.count(), 0);
+  await request("one");
+  await banner.getByRole("button", { name: "Dismiss" }).click();
+  await request("one");
+  assert.equal(await banner.count(), 0);
+  await request("two");
+  assert.equal((await calls(page, "browser_sync")).length, 0);
+  await banner.getByRole("button", { name: "Open preview" }).click();
+  await page.waitForFunction(() => window.fixture.calls.some(c => c.cmd === "browser_sync" && c.bounds && c.localOnly));
+  const first = (await calls(page, "browser_sync")).at(-1);
+  assert.equal(first.url, url);
+  await request("three", { url: url + "2" });
+  await banner.getByRole("button", { name: "Open preview" }).click();
+  await page.waitForFunction(url => window.fixture.calls.some(c => c.cmd === "browser_sync" && c.bounds && c.url === url), url + "2");
+  assert.equal(await page.locator(".workbench-tab").count(), 1);
+  await page.locator(".session-item").filter({ hasText: "Show elevation" }).click();
+  await page.waitForFunction(() => window.fixture.calls.some(c => c.cmd === "set_browser_active" && c.active && c.sessionId === "route-1"));
+  await page.locator('.tab-strip [role="tab"]').filter({ hasText: "Fix overnight" }).click();
+  await page.waitForFunction(old => window.fixture.calls.some(c => c.cmd === "set_browser_active" && c.active && c.sessionId === "route-0" && c.generation !== old), generation);
+  await request("late");
+  assert.equal(await banner.count(), 0);
+  assert.equal(await page.getByLabel("Browser URL").inputValue(), url + "2");
+  assert.deepEqual(await calls(page, "open_external_url"), []);
 });
 
 test("Desktop isolates side panels and keeps only the owner's shell alive until closed", async t => {

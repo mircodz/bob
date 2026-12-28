@@ -953,7 +953,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         {/* Composer */}
         <div className="mobile-composer-wrap">
           <div className="composer-shell">
-            {todos.length > 0 && <TodoShelf todos={todos} embedded={true} />}
+            {todos.length > 0 && <TodoShelf key={sessionId} sessionId={sessionId} todos={todos} embedded />}
 
             {queuedMessages.length > 0 && mode === "live" && (
               <div className={`queue-shelf ${todos.length > 0 ? "stacked" : "top"}`}>

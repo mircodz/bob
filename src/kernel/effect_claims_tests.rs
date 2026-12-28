@@ -290,10 +290,14 @@ fn earlier_ready_writer_reserves_only_its_verified_target() {
 fn web_calls_neither_own_nor_wait_on_workspace_claims() {
     let (_dir, mut store, root, _) = fixture();
     let (shell, workspace) = scoped(&store, &root, "bash", None, true);
-    for name in ["web_search", "web_fetch"] {
-        let (web, paths) = scoped(&store, &root, name, None, false);
+    for (name, write) in [
+        ("web_search", false),
+        ("web_fetch", false),
+        ("open_browser", true),
+    ] {
+        let (web, paths) = scoped(&store, &root, name, None, write);
         assert!(paths.is_empty());
-        assert!(attempt(&mut store, &web, &root, &paths, false));
+        assert!(attempt(&mut store, &web, &root, &paths, write));
         assert_eq!(count(&store.db, &web), 0);
         if name == "web_search" {
             assert!(attempt(&mut store, &shell, &root, &workspace, true));
@@ -307,8 +311,10 @@ fn web_calls_neither_own_nor_wait_on_workspace_claims() {
         let (next, paths) = scoped(&store, &root, name, path, write);
         assert!(!attempt(&mut store, &next, &root, &paths, write));
     }
-    let (_, guarded) = scoped(&store, &root, "web_fetch", Some("a"), false);
-    assert!(guarded.contains(&workspace[0]));
+    for (name, write) in [("web_fetch", false), ("open_browser", true)] {
+        let (_, guarded) = scoped(&store, &root, name, Some("a"), write);
+        assert!(guarded.contains(&workspace[0]));
+    }
 }
 
 #[tokio::test]

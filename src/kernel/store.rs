@@ -55,7 +55,11 @@ CREATE TRIGGER entry_created AFTER INSERT ON entries BEGIN UPDATE entries SET cr
 pub(crate) const CHUNK: usize = 64 * 1024;
 pub(crate) const PAGE_SQL: &str = "SELECT e.seq,e.kind,e.text,e.result,e.operation,
     CASE WHEN o.kind='tool' THEN o.id END,o.name,o.state,
-    CASE WHEN length(o.input)<=4096 THEN o.input ELSE json_object(
+    CASE WHEN length(o.input)<=4096 THEN o.input
+    WHEN o.name='send_message' THEN json_object(
+        'to',substr(coalesce(json_extract(o.input,'$.to'),json_extract(o.input,'$.thread_id')),1,160),
+        'message',substr(coalesce(json_extract(o.input,'$.message'),json_extract(o.input,'$.text')),1,16000))
+    ELSE json_object(
         'path',substr(json_extract(o.input,'$.path'),1,1024),
         'command',substr(json_extract(o.input,'$.command'),1,1024),
         'name',substr(json_extract(o.input,'$.name'),1,256),

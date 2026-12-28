@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebview, type DragDropEvent } from "@tauri-apps/api/webview";
 import type { PromptCatalog } from "../utils/promptCommands";
 import type {
@@ -38,6 +38,24 @@ import type {
   WorkspaceDirEntryDto,
   WorkspaceFileDto,
 } from "../types/bob";
+
+export interface BrowserRequest {
+  sessionId: string;
+  generation: string;
+  operationId: string;
+  url: string;
+}
+
+interface BrowserNavigation {
+  owner: string;
+  url: string;
+  revision: number;
+  status: "loading" | "finished" | "blocked";
+}
+
+export function onBrowserNavigation(handler: (event: BrowserNavigation) => void) {
+  return getCurrentWebview().listen<BrowserNavigation>("bob:browser-navigation", event => handler(event.payload));
+}
 
 export interface MachineStatusDto {
   id: string;
@@ -315,7 +333,7 @@ export const api = {
   onMachineState: (
     handler: (status: MachineStatusDto) => void
   ): Promise<UnlistenFn> =>
-    listen<MachineStatusDto>("bob:machine-state", (event) => handler(event.payload)),
+    getCurrentWebview().listen<MachineStatusDto>("bob:machine-state", (event) => handler(event.payload)),
 
   // Routed machine operations
   getBootstrap: (hostId?: string | null) =>
@@ -905,12 +923,26 @@ export const api = {
       provider,
     }),
 
+  setBrowserActive: (sessionId: string, generation: string, active: boolean) =>
+    invoke<void>("set_browser_active", { sessionId, generation, active }),
+
+  onOpenBrowser: (handler: (request: BrowserRequest) => void) =>
+    getCurrentWebview().listen<BrowserRequest>("bob:open-browser", event => handler(event.payload)),
+
+  browserSync: (
+    owner: string, url: string, revision: number,
+    bounds: { x: number; y: number; width: number; height: number } | null, localOnly: boolean,
+  ) => invoke<void>("browser_sync", { owner, url, revision, bounds, localOnly }),
+
+  browserClose: (owner: string) => invoke<void>("browser_close", { owner }),
+  browserReload: (owner: string) => invoke<void>("browser_reload", { owner }),
+
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
 
   onProviderAuthEvent: (
     handler: (event: ProviderAuthEventDto) => void
   ): Promise<UnlistenFn> =>
-    listen<ProviderAuthEventDto>("bob:provider-auth-event", (event) =>
+    getCurrentWebview().listen<ProviderAuthEventDto>("bob:provider-auth-event", (event) =>
       handler(event.payload)
     ),
 
@@ -1030,7 +1062,7 @@ export const api = {
   onRemotePairEvent: (
     handler: (event: RemotePairEventDto) => void
   ): Promise<UnlistenFn> =>
-    listen<RemotePairEventDto>("bob:remote-pair-event", (event) =>
+    getCurrentWebview().listen<RemotePairEventDto>("bob:remote-pair-event", (event) =>
       handler(event.payload)
     ),
 
@@ -1081,14 +1113,14 @@ export const api = {
   onPtyOutput: (
     handler: (event: { id: string; data_base64: string }) => void
   ): Promise<UnlistenFn> =>
-    listen<{ id: string; data_base64: string }>("bob:pty-output", (event) =>
+    getCurrentWebview().listen<{ id: string; data_base64: string }>("bob:pty-output", (event) =>
       handler(event.payload)
     ),
 
   onPtyExit: (
     handler: (event: { id: string; code: number | null }) => void
   ): Promise<UnlistenFn> =>
-    listen<{ id: string; code: number | null }>("bob:pty-exit", (event) =>
+    getCurrentWebview().listen<{ id: string; code: number | null }>("bob:pty-exit", (event) =>
       handler(event.payload)
     ),
 
@@ -1104,28 +1136,28 @@ export const api = {
   windowClose: () => invoke<void>("window_close"),
 
   onLiveSnapshot: (handler: (snapshot: LiveSnapshotDto) => void): Promise<UnlistenFn> =>
-    listen<LiveSnapshotDto>("bob:live", (event) => handler(event.payload)),
+    getCurrentWebview().listen<LiveSnapshotDto>("bob:live", (event) => handler(event.payload)),
 
   onReadonlyTick: (handler: (tick: ReadonlyTickDto) => void): Promise<UnlistenFn> =>
-    listen<ReadonlyTickDto>("bob:readonly-tick", (event) => handler(event.payload)),
+    getCurrentWebview().listen<ReadonlyTickDto>("bob:readonly-tick", (event) => handler(event.payload)),
 
   onSessionStatus: (
     handler: (status: SessionStatusEventDto) => void
   ): Promise<UnlistenFn> =>
-    listen<SessionStatusEventDto>("bob:session-status", (event) => handler(event.payload)),
+    getCurrentWebview().listen<SessionStatusEventDto>("bob:session-status", (event) => handler(event.payload)),
 
   onLspStatus: (
     handler: (status: LspStatusEventDto) => void
   ): Promise<UnlistenFn> =>
-    listen<LspStatusEventDto>("bob:lsp-status", (event) => handler(event.payload)),
+    getCurrentWebview().listen<LspStatusEventDto>("bob:lsp-status", (event) => handler(event.payload)),
 
   onVoiceEvent: (handler: (event: VoiceEventDto) => void): Promise<UnlistenFn> =>
-    listen<VoiceEventDto>("bob:voice-event", (event) => handler(event.payload)),
+    getCurrentWebview().listen<VoiceEventDto>("bob:voice-event", (event) => handler(event.payload)),
 
   onVoiceInstallProgress: (
     handler: (progress: VoiceInstallProgressDto) => void
   ): Promise<UnlistenFn> =>
-    listen<VoiceInstallProgressDto>("bob:voice-install-progress", (event) =>
+    getCurrentWebview().listen<VoiceInstallProgressDto>("bob:voice-install-progress", (event) =>
       handler(event.payload)
     ),
 

@@ -1,8 +1,8 @@
-use super::DesktopState;
+use super::{DesktopState, MainEmitter};
 use anyhow::{anyhow, Result};
 use std::path::PathBuf;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 
 impl DesktopState {
     async fn has_live_embedded_daemon(&self) -> bool {
@@ -79,7 +79,7 @@ impl DesktopState {
                 }
                 Err(_) => serde_json::json!({ "kind": "timeout" }),
             };
-            let _ = app_handle.emit("bob:remote-pair-event", payload);
+            let _ = app_handle.emit_main("bob:remote-pair-event", payload);
         });
         *self.pair_watcher.lock().await = Some(watcher);
         Ok(ticket)

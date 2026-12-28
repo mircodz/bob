@@ -279,7 +279,7 @@ export const Composer: React.FC<ComposerProps> = ({
           }
         }}
       >
-        <TodoShelf key={opened.session.id} todos={activeTodos} embedded />
+        <TodoShelf key={opened.session.id} sessionId={opened.session.id} todos={activeTodos} embedded />
         <QueuedMessagesShelf
           mode={opened.mode}
           queuedMessages={queuedMessages}

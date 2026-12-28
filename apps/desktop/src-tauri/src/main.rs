@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bridge;
+mod browser;
 mod dto;
 
 use bob::kernel::{PermissionGrant, PermissionMode};
@@ -14,9 +15,7 @@ use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tauri::{
-    window::Color, AppHandle, Manager, RunEvent, State, Theme, WebviewWindow, WindowEvent,
-};
+use tauri::{window::Color, AppHandle, Manager, RunEvent, State, Theme, Window, WindowEvent};
 
 #[cfg(target_os = "macos")]
 extern "C" {
@@ -859,7 +858,7 @@ async fn open_notification_settings() -> CmdResult<()> {
 
 #[tauri::command]
 async fn send_notification(
-    window: WebviewWindow,
+    window: Window,
     title: String,
     body: String,
     urgent: Option<bool>,
@@ -1356,7 +1355,21 @@ async fn pty_kill(state: State<'_, Arc<DesktopState>>, id: String) -> CmdResult<
 }
 
 #[tauri::command]
-fn sync_window_theme(window: WebviewWindow, theme: String, background: [u8; 3]) -> CmdResult<()> {
+async fn set_browser_active(
+    state: State<'_, Arc<DesktopState>>,
+    session_id: String,
+    generation: String,
+    active: bool,
+) -> CmdResult<()> {
+    state
+        .host
+        .set_browser_active(session_id, generation, active)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+fn sync_window_theme(window: Window, theme: String, background: [u8; 3]) -> CmdResult<()> {
     let appearance = match theme.as_str() {
         "system" => None,
         "light" => Some(Theme::Light),
@@ -1370,12 +1383,12 @@ fn sync_window_theme(window: WebviewWindow, theme: String, background: [u8; 3]) 
 }
 
 #[tauri::command]
-fn window_minimize(window: WebviewWindow) -> CmdResult<()> {
+fn window_minimize(window: Window) -> CmdResult<()> {
     window.minimize().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn window_toggle_maximize(window: WebviewWindow) -> CmdResult<bool> {
+fn window_toggle_maximize(window: Window) -> CmdResult<bool> {
     let maximized = window.is_maximized().map_err(|e| e.to_string())?;
     if maximized {
         window.unmaximize().map_err(|e| e.to_string())?;
@@ -1387,12 +1400,12 @@ fn window_toggle_maximize(window: WebviewWindow) -> CmdResult<bool> {
 }
 
 #[tauri::command]
-fn window_is_maximized(window: WebviewWindow) -> CmdResult<bool> {
+fn window_is_maximized(window: Window) -> CmdResult<bool> {
     window.is_maximized().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn window_close(window: WebviewWindow) -> CmdResult<()> {
+fn window_close(window: Window) -> CmdResult<()> {
     window.close().map_err(|e| e.to_string())
 }
 
@@ -1433,6 +1446,19 @@ fn ensure_helper_env() {
     }
 }
 
+// Capabilities alone do not restrict custom application commands.
+fn main_webview_only(
+    handler: impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static,
+) -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
+    move |invoke| {
+        if invoke.message.webview().label() != "main" {
+            invoke.resolver.reject("Unavailable in the preview");
+            return true;
+        }
+        handler(invoke)
+    }
+}
+
 fn main() {
     ensure_helper_env();
     let state = Arc::new(DesktopState::new().expect("initialize bob desktop state"));
@@ -1443,6 +1469,8 @@ fn main() {
     let closing = Arc::new(AtomicBool::new(false));
     tauri::Builder::default()
         .manage(state)
+        .manage(browser::BrowserState::default())
+        .on_page_load(browser::on_page_load)
         .setup(move |app| {
             state_for_setup.start_event_bridges(app.handle().clone());
             if let Some(window) = app.get_webview_window("main") {
@@ -1468,7 +1496,11 @@ fn main() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(main_webview_only(tauri::generate_handler![
+            set_browser_active,
+            browser::browser_sync,
+            browser::browser_reload,
+            browser::browser_close,
             list_machines,
             pair_machine,
             connect_machine,
@@ -1574,7 +1606,7 @@ fn main() {
             window_toggle_maximize,
             window_is_maximized,
             window_close,
-        ])
+        ]))
         .build(tauri::generate_context!())
         .expect("error while building bob desktop")
         .run(move |_app_handle, event| match event {

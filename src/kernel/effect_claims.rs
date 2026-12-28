@@ -55,7 +55,10 @@ fn resources_for(
     requirements: &[PreparedAuthorizationRequirement],
     writer: bool,
 ) -> anyhow::Result<Vec<PathBuf>> {
-    if !writer && requirements.is_empty() && matches!(name, "web_search" | "web_fetch") {
+    // Requesting a desktop preview is a UI effect, not a workspace write.
+    if requirements.is_empty()
+        && (name == "open_browser" || (!writer && matches!(name, "web_search" | "web_fetch")))
+    {
         return Ok(Vec::new());
     }
     let mut resources = Vec::new();

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Activity, BarChart3, Brain, Plus, Terminal } from "lucide-react";
 import { api } from "./api/tauri";
 import { ActivityBar } from "./components/ActivityBar";
+import { BrowserRequestBanner } from "./components/BrowserRequestBanner";
 import { ChildAttentionBar } from "./components/ChildAttentionBar";
 import { CommandPalette } from "./components/CommandPalette";
 import { Composer } from "./components/Composer";
@@ -510,6 +511,13 @@ export const App: React.FC = () => {
                 />
               )}
 
+              {activeSession?.mode === "live" && sessionTabs.activeSessionHostId === "local" && (
+                <BrowserRequestBanner
+                  key={activeSession.session.id}
+                  sessionId={activeSession.session.id}
+                  onOpen={url => openWorkbenchKind("browser", url)}
+                />
+              )}
               <SessionBanners
                 opened={opened}
                 bannerError={bannerError}
@@ -657,6 +665,11 @@ export const App: React.FC = () => {
         {sessionTabs.openTabs.length > 0 && (
           <RightWorkbench
             visible={nav === "sessions" && workbench.agentsOpen}
+            browserObscured={Boolean(
+              newSessionOpen || renameTarget || deleteTarget || inspector || settingsTab ||
+              paletteOpen || composer.policyMenuOpen || popovers.slashPopoverOpen ||
+              popovers.slashArgPopoverOpen || popovers.filePopoverOpen
+            )}
             theme={layout.palette}
             tabs={workbench.workbenchTabs}
             mountedTabs={workbench.mountedTabs}

@@ -34,6 +34,7 @@ import type {
 } from "../types/bob";
 import {
   COLLAPSIBLE_WORK_TOOLS,
+  agentMessage,
   formatBytes,
   formatRecoveryNotice,
   formatToolBody,
@@ -245,7 +246,7 @@ function isErrorItem(item: DisplayItem): boolean {
   return false;
 }
 
-function itemSearchableText(item: DisplayItem): string {
+function itemSearchableText(item: DisplayItem, threads: ThreadSummary[]): string {
   if (item.kind === "turn_diff") {
     return item.summary.files.map((f) => f.path).join(" ");
   }
@@ -261,6 +262,11 @@ function itemSearchableText(item: DisplayItem): string {
   }
   const e = item.entry;
   if (e.tool) {
+    if (e.tool.name === "send_message") {
+      const title = formatToolTitle(e.tool, resolveAgentThread(e, threads)?.name);
+      const error = e.kind === "tool_error" ? e.text : "";
+      return `${title.verb} ${title.target} ${e.tool.name} ${agentMessage(e.tool)} ${error}`;
+    }
     const disp = formatToolTitle(e.tool);
     const previewStr = e.tool.input_preview ? JSON.stringify(e.tool.input_preview) : "";
     return `${disp.verb} ${disp.target ?? ""} ${e.tool.name} ${e.tool.presentation?.summary ?? ""} ${e.tool.presentation?.body_preview ?? ""} ${previewStr} ${e.text}`;
@@ -1205,7 +1211,7 @@ const VirtualRowItem = React.memo<VirtualRowItemProps>(
           entry.kind === "tool_error")
       ) {
         const navigateThread =
-          entry.tool.name === "spawn_agent" || entry.tool.name === "launch_agent"
+          entry.tool.name === "spawn_agent" || entry.tool.name === "launch_agent" || entry.tool.name === "send_message"
             ? resolveAgentThread(entry, threads)
             : null;
         content = (
@@ -1572,13 +1578,13 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
       const item = items[i];
       if (!itemMatchesFilter(item, findFilter)) continue;
       if (findTerms.length > 0) {
-        const hay = itemSearchableText(item).toLowerCase();
+        const hay = itemSearchableText(item, threads).toLowerCase();
         if (!findTerms.every((t) => hay.includes(t))) continue;
       }
       indices.push(i);
     }
     return indices;
-  }, [findFilter, findOpen, findTerms, items]);
+  }, [findFilter, findOpen, findTerms, items, threads]);
 
   const loadedMatchSet = useMemo(() => {
     const s = new Set<number>();

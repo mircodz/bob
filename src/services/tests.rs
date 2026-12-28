@@ -76,6 +76,102 @@ async fn integration_catalog_is_explicit_and_memory_is_not_a_workspace_edit() {
 }
 
 #[tokio::test]
+async fn open_browser_is_bound_to_one_desktop_activation_and_root_thread() {
+    let services = fixture().await;
+    let url = "http://localhost:3000/scene?q=a%20b#view";
+    let call = invocation(&services, "open_browser", json!({"url":url}));
+    assert!(!services.contains("open_browser"));
+    assert!(services.prepare(call.clone()).await.is_err());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let enable = |generation: &str| {
+        let tx = tx.clone();
+        services.enable_browser(call.thread_id.clone(), generation.into(), move |id, url| {
+            tx.send((id, url)).unwrap();
+            Ok(())
+        });
+    };
+    enable("first-token");
+    assert!(services.contains("open_browser"));
+    assert!(services.descriptors().iter().any(|tool| {
+        tool.spec.name == "open_browser" && tool.effect == crate::kernel::EffectClass::Write
+    }));
+    let mut child = call.clone();
+    child.thread_id = ThreadId::new();
+    assert!(services.prepare(child).await.is_err());
+    let prepared = services.prepare(call.clone()).await.unwrap();
+    assert!(!prepared.specification.to_string().contains("first-token"));
+    assert!(prepared.preview.contains(url));
+    let caps = services.prepared_capabilities(&prepared).unwrap();
+    assert!(caps.requires_approval && caps.external_access && !caps.plan_safe);
+    let (_sender, cancel) = watch::channel(false);
+    enable("second-token");
+    assert!(!services.disable_browser(Some("first-token")));
+    assert!(services.execute(prepared, cancel.clone()).await.is_err());
+    let current = services.prepare(call.clone()).await.unwrap();
+    let mut changed = current.clone();
+    changed.invocation.input["url"] = json!("http://localhost:4444");
+    assert!(services.execute(changed, cancel.clone()).await.is_err());
+    let (_sender, cancelled) = watch::channel(true);
+    assert!(
+        services
+            .execute(current.clone(), cancelled)
+            .await
+            .unwrap()
+            .is_error
+    );
+    assert!(rx.try_recv().is_err());
+    let outcome = services.execute(current, cancel).await.unwrap();
+    assert!(!outcome.is_error && outcome.text.contains("Requested"));
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        (call.operation_id.0, url.to_owned())
+    );
+    assert!(rx.try_recv().is_err());
+    assert!(services.disable_browser(Some("second-token")));
+    assert!(!services.contains("open_browser"));
+}
+
+#[tokio::test]
+async fn open_browser_accepts_only_bounded_literal_loopback_http_urls() {
+    let services = fixture().await;
+    let call = |url: &str| invocation(&services, "open_browser", json!({"url":url}));
+    services.enable_browser(call("").thread_id, "token".into(), |_, _| unreachable!());
+    for url in [
+        "http://localhost",
+        "https://127.0.0.1:443",
+        "http://[::1]:5173/",
+    ] {
+        services.prepare(call(url)).await.unwrap();
+    }
+    for url in [
+        "file:///tmp/page",
+        "https://example.invalid",
+        "http://localhost.example.invalid",
+        "http://localhost@127.0.0.1",
+        "http://user:pass@localhost",
+        "http://@localhost",
+        "http:foo@localhost/path://localhost",
+        "http://localhost:0",
+        "http://localhost:65536",
+        "http://localhost:",
+        "http://127.1",
+        "http://2130706433",
+        "http://%6cocalhost",
+        "http://[::]",
+        "http:///localhost",
+        "http://localhost\\a",
+        "http://localhost/\n",
+        "http://localhost/a b",
+        &format!("http://localhost/{}", "a".repeat(2048)),
+    ] {
+        assert!(services.prepare(call(url)).await.is_err(), "{url}");
+    }
+    let mut extra = call("http://localhost");
+    extra.input["session_id"] = json!("another");
+    assert!(services.prepare(extra).await.is_err());
+}
+
+#[tokio::test]
 async fn preparation_is_pure_and_mutated_inputs_fail_before_execution() {
     let services = fixture().await;
     let request = invocation(&services, "memory", json!({"content":"fixture preference"}));

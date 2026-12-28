@@ -54,6 +54,18 @@ const view = {
   threads: [thread], entries, sequence: entries.length, entry_sequence: entries.length,
   decisions: [], operations: [], policies: [], error: null,
 };
+if (location.search === "?agent-message") {
+  const to = "cafecafe-0000-4000-8000-000000000001";
+  view.threads.push({ ...thread, id: to, name: "Review overnight routes", parent_thread: thread.id });
+  const message = "Check Porto.\nCheck Lisbon.\nKeep same-day trips working.";
+  const tool = { name: "send_message", id: "message", state: "done", result: "receipt" };
+  const receipt = `Message durably queued for ${to}; this acknowledges enqueue, not that the recipient read it.`;
+  entries.push({ thread: thread.id, sequence: entries.length + 1, kind: "tool_call", operation: tool.id,
+    text: "", tool: { ...tool, input_preview: { to, message } } });
+  entries.push({ thread: thread.id, sequence: entries.length + 1, kind: "tool_result", operation: tool.id,
+    text: receipt, tool: { ...tool, presentation: { summary: receipt, body_preview: receipt } } });
+  view.sequence = view.entry_sequence = entries.length;
+}
 const metadata = {
   session, sequence: view.sequence,
   context: {
@@ -71,6 +83,9 @@ const metadata = {
     pending: [{ id: "next", thread: thread.id, text: "Check the Lisbon night train too, then update the release notes." }],
   },
 };
+if (location.search === "?tasks" || location.search === "?mobile-tasks") {
+  metadata.controls.todos = [{ content: "Check routes", active_form: null, status: "in_progress" }];
+}
 if (location.search === "?plan" || location.search === "?mobile-plan") {
   metadata.jobs = [];
   metadata.queue.pending = [];
@@ -131,6 +146,7 @@ mockWindows("main");
 const fixture = window.fixture = { calls: [], emit, sessions };
 mockIPC(async (cmd, args) => {
   fixture.calls.push({ cmd, ...args });
+  if (["set_browser_active", "browser_sync", "browser_close", "browser_reload"].includes(cmd)) return;
   if (cmd === "get_tool_output" && args.operationId === "lookup") {
     return JSON.stringify({ nearby_stops: [{ name: "Porto Norte", minutes_away: 12 }] });
   }

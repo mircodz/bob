@@ -38,7 +38,8 @@ interface PromptDeckProps {
   onInspectJob?: (job: JobSummary) => void;
 }
 
-export const TodoShelf: React.FC<{ todos: TodoItem[]; embedded?: boolean }> = ({
+export const TodoShelf: React.FC<{ sessionId: string; todos: TodoItem[]; embedded?: boolean }> = ({
+  sessionId,
   todos,
   embedded = false,
 }) => {
@@ -46,9 +47,22 @@ export const TodoShelf: React.FC<{ todos: TodoItem[]; embedded?: boolean }> = ({
   const hasUnfinishedTodos = todos.length > 0 && completedTodos < todos.length;
   const activeTodo = todos.find((t) => t.status === "in_progress");
 
-  // Default expanded when unfinished tasks exist so TODOs stay visible cleanly
-  const [todosCollapsed, setTodosCollapsed] = useState<boolean | null>(null);
-  const todosOpen = todosCollapsed === null ? hasUnfinishedTodos : !todosCollapsed;
+  const storageKey = `bob-tasks-open:${sessionId}`;
+  const [savedOpen, setSavedOpen] = useState<boolean | null>(() => {
+    try {
+      const value = localStorage.getItem(storageKey);
+      return value === null ? null : value === "true";
+    } catch {
+      return null;
+    }
+  });
+  const todosOpen = savedOpen ?? hasUnfinishedTodos;
+  const toggle = () => {
+    setSavedOpen(!todosOpen);
+    try {
+      localStorage.setItem(storageKey, String(!todosOpen));
+    } catch {}
+  };
 
   if (todos.length === 0) return null;
 
@@ -57,7 +71,8 @@ export const TodoShelf: React.FC<{ todos: TodoItem[]; embedded?: boolean }> = ({
       <button
         type="button"
         className="todo-head"
-        onClick={() => setTodosCollapsed(todosOpen)}
+        aria-expanded={todosOpen}
+        onClick={toggle}
       >
         <span className="todo-head-main">
           {todosOpen ? (

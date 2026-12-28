@@ -4,6 +4,7 @@ import type { Palette } from "@bob/ui/utils/themes";
 import {
   FileDiff,
   FolderTree,
+  Globe,
   Layers,
   Plus,
   Terminal,
@@ -11,6 +12,7 @@ import {
   X,
 } from "lucide-react";
 import { AgentsSidebar } from "./AgentsSidebar";
+import { BrowserPane } from "./BrowserPane";
 import { GitChangesDrawer, type WorkspaceDrawerTab } from "./GitChangesDrawer";
 import { JobsPane } from "./JobsPane";
 import {
@@ -25,7 +27,7 @@ import type {
   ThreadSummary,
 } from "../types/bob";
 
-export type WorkbenchKind = "agents" | "files" | "diffs" | "terminal" | "jobs";
+export type WorkbenchKind = "agents" | "files" | "diffs" | "terminal" | "jobs" | "browser";
 
 export interface WorkbenchTab {
   id: string;
@@ -64,6 +66,7 @@ function readWidth(key: string, fallback: number): number {
 
 interface RightWorkbenchProps {
   visible: boolean;
+  browserObscured: boolean;
   theme: Palette;
   tabs: WorkbenchTab[];
   mountedTabs: WorkbenchTab[];
@@ -107,11 +110,14 @@ function tabIcon(kind: WorkbenchKind) {
       return <Terminal size={12} />;
     case "jobs":
       return <Layers size={12} />;
+    case "browser":
+      return <Globe size={12} />;
   }
 }
 
 export const RightWorkbench: React.FC<RightWorkbenchProps> = ({
   visible,
+  browserObscured,
   theme,
   tabs,
   mountedTabs,
@@ -442,6 +448,20 @@ export const RightWorkbench: React.FC<RightWorkbenchProps> = ({
                   </span>
                 </span>
               </button>
+
+              <button
+                type="button"
+                className="workbench-launcher-card"
+                onClick={() => onOpenKind("browser")}
+              >
+                <span className="workbench-launcher-icon">
+                  <Globe size={15} />
+                </span>
+                <span className="workbench-launcher-copy">
+                  <span className="workbench-launcher-name">Browser</span>
+                  <span className="workbench-launcher-desc">Preview a page alongside chat</span>
+                </span>
+              </button>
             </div>
           </div>
         )}
@@ -485,6 +505,12 @@ export const RightWorkbench: React.FC<RightWorkbenchProps> = ({
                     const num = tab.terminalNumber ?? 1;
                     onRenameTab(tab, num > 1 ? `${shell} ${num}` : shell);
                   }}
+                />
+              ) : tab.kind === "browser" ? (
+                <BrowserPane
+                  visible={isVisible && !browserObscured && !resizing}
+                  initialUrl={tab.initialPath}
+                  initialUrlToken={tab.initialPathToken}
                 />
               ) : tab.kind === "jobs" ? (
                 <JobsPane

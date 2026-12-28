@@ -72,6 +72,7 @@ impl DaemonHost {
                             let _ = tx.send(RpcEvent::LspStatus(val));
                         }
                     }
+                    Ok(HostEvent::OpenBrowser { .. }) => continue,
                     Ok(HostEvent::ProviderAuth(dto)) => {
                         if let Ok(val) = serde_json::to_value(&dto) {
                             let _ = tx.send(RpcEvent::ProviderAuth(val));
