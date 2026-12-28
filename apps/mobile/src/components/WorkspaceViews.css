@@ -30,9 +30,8 @@
   color: var(--text-2);
 }
 
-.mw-toolbar .mobile-icon-btn {
-  width: 44px;
-  height: 44px;
+.mw-toolbar .ui-button {
+  flex-shrink: 0;
 }
 
 .mw-toolbar > span,

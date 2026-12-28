@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { ChevronLeft, ChevronRight, FileText, Folder, GitBranch, RefreshCw, Square, Terminal } from "lucide-react";
+import { Button } from "@bob/ui/components/Button";
+import { IconButton } from "@bob/ui/components/IconButton";
 import type { JobSummary } from "@bob/ui/types/bob";
-import { formatBytes, formatToolBody, workspaceName } from "@bob/ui/utils/format";
+import { cleanErrorText, formatBytes, formatToolBody, formatToolText, workspaceName } from "@bob/ui/utils/format";
 import { highlightCode, languageForPath } from "@bob/ui/utils/highlight";
 import { remoteApi } from "../api/remote";
 import "./WorkspaceViews.css";
@@ -124,7 +126,7 @@ function WorkspaceContent({
       {shell.map(j => (
         <button key={j.id} className="mw-row" onClick={() => setSelection({ ...selection, job: j.id })}>
           <Terminal size={18} />
-          <span>{j.title}</span>
+          <span>{formatToolText(j.title)}</span>
           <small className={active(j) ? "mw-active" : j.state === "failed" ? "mw-error" : undefined}>{j.state}</small>
           <ChevronRight size={16} />
         </button>
@@ -168,21 +170,21 @@ function JobDetail({ job, hostId, readOnly, onRefresh, back }: Pick<WorkspaceVie
       await remoteApi.stopJob(job.id, job.session);
       refresh.current?.();
     } catch (err) {
-      setError(String(err));
+      setError(cleanErrorText(String(err)));
       setStopping(false);
     }
   };
   return (
-    <Resource title={`${job.state} · ${command || job.title}`} load={load} back={back} poll={live && !readOnly}
+    <Resource title={`${job.state} · ${command || formatToolText(job.title)}`} load={load} back={back} poll={live && !readOnly}
       notice={error}
-      action={live && !readOnly && job.state !== "stopping" && (
-        <button className="btn-danger mobile-btn" onClick={stop} disabled={stopping}>
-          <Square size={13} /> {stopping ? "Stopping…" : "Stop"}
-        </button>
+      action={live && !readOnly && (
+        <Button compact variant="danger" onClick={stop} busy={stopping || job.state === "stopping"}>
+          <Square size={13} /> Stop
+        </Button>
       )}>
       {raw => (
-        <Code text={formatToolBody("bash", raw, job.state === "failed")}
-          empty={job.result || (live ? "Waiting for output…" : "No output")} />
+        <Code text={formatToolBody(job.kind, raw, job.state === "failed")}
+          empty={live ? "Waiting for output…" : "No output"} />
       )}
     </Resource>
   );
@@ -200,6 +202,7 @@ function Resource<T>({ title, load, back, action, notice, poll = false, children
   const [data, setData] = useState<T>();
   const [error, setError] = useState("");
   const [revision, setRevision] = useState(0);
+  const [refreshing, setRefreshing] = useState(true);
   const scroll = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
   useEffect(() => {
@@ -216,10 +219,13 @@ function Resource<T>({ title, load, back, action, notice, poll = false, children
         setData(value);
         setError("");
       } catch (err) {
-        if (!cancelled) setError(String(err));
+        if (!cancelled) setError(cleanErrorText(String(err)));
       } finally {
         busy = false;
-        if (!cancelled && poll && !document.hidden) timer = window.setTimeout(update, 1500);
+        if (!cancelled) {
+          setRefreshing(false);
+          if (poll && !document.hidden) timer = window.setTimeout(update, 1500);
+        }
       }
     };
     void update();
@@ -235,10 +241,15 @@ function Resource<T>({ title, load, back, action, notice, poll = false, children
   }, [data, poll]);
   return <>
     <div className="mw-toolbar">
-      {back && <button className="btn-ghost mobile-icon-btn" aria-label="Back" onClick={back}><ChevronLeft size={20} /></button>}
+      {back && <IconButton label="Back" onClick={back}><ChevronLeft size={20} /></IconButton>}
       <span>{title}</span>
       {action}
-      <button className="btn-ghost mobile-icon-btn" aria-label="Refresh" onClick={() => setRevision(r => r + 1)}><RefreshCw size={17} /></button>
+      <IconButton label="Refresh" busy={refreshing} onClick={() => {
+        setRefreshing(true);
+        setRevision(r => r + 1);
+      }}>
+        <RefreshCw size={17} />
+      </IconButton>
     </div>
     {notice && <div role="alert" className="mw-note mw-error">{notice}</div>}
     <div className="mw-scroll" ref={scroll} onScroll={event => {

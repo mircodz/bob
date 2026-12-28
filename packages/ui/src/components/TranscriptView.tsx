@@ -36,6 +36,8 @@ import {
   COLLAPSIBLE_WORK_TOOLS,
   formatBytes,
   formatRecoveryNotice,
+  formatToolBody,
+  formatToolText,
   formatToolTitle,
   isEntryVisible,
   isFullContrastNotice,
@@ -371,7 +373,7 @@ const RecoveryRow: React.FC<{
       </div>
       {!inspect && open && (
         <div className="tool-body">
-          <pre className="tool-output-pre">{entry.text}</pre>
+          <pre className="tool-output-pre">{formatToolText(entry.text)}</pre>
         </div>
       )}
     </div>
@@ -952,7 +954,13 @@ const CoordinationEntryRow: React.FC<{
     initialOpen = false,
     onOpenChange,
   }) => {
-    const body = useFullEntryText(entry, threadId);
+    const raw = useFullEntryText(entry, threadId);
+    const body = useMemo(() => {
+      const task = /^Task job \S+ (\w+):\s*([\s\S]*)$/i.exec(raw);
+      if (!task) return formatToolText(raw);
+      const result = task[2].replace(/\nUse job_output with id=\S+[\s\S]*$/i, "");
+      return `Task ${task[1]}\n\n${formatToolBody("task", result, false)}`;
+    }, [raw]);
     const [open, setOpen] = useState(initialOpen);
     const isParent = Boolean(
       entry.parent_guidance || (senderThread && senderThread.parent_thread === null)
@@ -1251,7 +1259,7 @@ const VirtualRowItem = React.memo<VirtualRowItemProps>(
             >
               <span className="agent-launch-left">
                 <span className={`tool-bullet ${startedBulletClass}`} />
-                <span>{entry.text}</span>
+                <span>{formatToolText(entry.text)}</span>
               </span>
               <span className="agent-jump-pill">
                 Open
@@ -1268,14 +1276,14 @@ const VirtualRowItem = React.memo<VirtualRowItemProps>(
                   entry.kind === "agent_started" ? { animation: "none" } : undefined
                 }
               />
-              <span>{entry.text}</span>
+              <span>{formatToolText(entry.text)}</span>
             </div>
           );
         }
       } else {
         content = (
           <div className="notice-row muted">
-            <span>{entry.text}</span>
+            <span>{formatToolText(entry.text)}</span>
           </div>
         );
       }

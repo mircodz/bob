@@ -4,6 +4,10 @@ import { Terminal as XTerm, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { api } from "../api/tauri";
+import { IS_MAC } from "../utils/composer";
+import { matchWorkbenchShortcut } from "../utils/workbenchShortcuts";
+import { Button } from "@bob/ui/components/Button";
+import { IconButton } from "@bob/ui/components/IconButton";
 import { themeMode, type Palette } from "@bob/ui/utils/themes";
 
 export interface TerminalSnapshot {
@@ -92,10 +96,6 @@ function terminalTheme(palette: Palette): ITheme {
     selectionBackground: token("--terminal-selection") || token("--focus-ring"),
   };
 }
-
-const IS_MAC =
-  typeof navigator !== "undefined" &&
-  navigator.platform.toLowerCase().includes("mac");
 
 function decodeBase64ToBytes(b64: string): Uint8Array {
   const bin = atob(b64);
@@ -261,7 +261,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     fitRef.current = fit;
 
     term.attachCustomKeyEventHandler((ev) => {
-      if (!visibleRef.current) return false;
+      if (!visibleRef.current || matchWorkbenchShortcut(ev)) return false;
       const key = ev.key.toLowerCase();
       // Let Ctrl+T bubble up to App.tsx to toggle the side panel without sending ^T
       if (ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey && key === "t") {
@@ -502,9 +502,9 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
             <span className="wb-terminal-feedback mono">{attachFeedback}</span>
           )}
           {onAttachToChat && (
-            <button
-              type="button"
-              className={`btn-ghost wb-terminal-action-btn ${hasSelection ? "accent" : ""}`}
+            <Button
+              compact variant="ghost"
+              className={`wb-terminal-action-btn ${hasSelection ? "accent" : ""}`}
               onClick={handleAttachClick}
               title={
                 hasSelection
@@ -514,19 +514,18 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
             >
               <AtSign size={11} />
               <span>{hasSelection ? "Send selection" : "Send to chat"}</span>
-            </button>
+            </Button>
           )}
-          <button
-            type="button"
-            className="btn-ghost wb-terminal-icon-btn"
+          <IconButton
+            label="Clear terminal buffer"
+            className="wb-terminal-icon-btn"
             onClick={() => {
               termRef.current?.clear();
               termRef.current?.focus();
             }}
-            title="Clear terminal buffer"
           >
             <Eraser size={11} />
-          </button>
+          </IconButton>
         </div>
       </div>
 
@@ -534,15 +533,10 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         {error && (
           <div className="wb-terminal-banner error">
             <span>{error}</span>
-            <button
-              type="button"
-              className="btn-ghost"
-              style={{ height: 24, padding: "0 8px", fontSize: 11.5 }}
-              onClick={() => setSpawnNonce((n) => n + 1)}
-            >
+            <Button compact variant="ghost" onClick={() => setSpawnNonce((n) => n + 1)}>
               <RotateCcw size={11} />
               Retry
-            </button>
+            </Button>
           </div>
         )}
         <div
@@ -553,15 +547,10 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         {exited && (
           <div className="wb-terminal-banner">
             <span>Shell exited</span>
-            <button
-              type="button"
-              className="btn-ghost"
-              style={{ height: 24, padding: "0 8px", fontSize: 11.5 }}
-              onClick={() => setSpawnNonce((n) => n + 1)}
-            >
+            <Button compact variant="ghost" onClick={() => setSpawnNonce((n) => n + 1)}>
               <RotateCcw size={11} />
               Restart
-            </button>
+            </Button>
           </div>
         )}
       </div>

@@ -15,7 +15,13 @@ import {
 import { highlightCode, Markdown } from "@bob/ui";
 import { api } from "../api/tauri";
 import type { JobSummary } from "../types/bob";
-import { formatRelativeTime, formatToolBody } from "../utils/format";
+import {
+  cleanErrorText,
+  formatRelativeTime,
+  formatToolBody,
+  formatToolInputFallback,
+  formatToolText,
+} from "../utils/format";
 
 interface JobsPaneProps {
   visible: boolean;
@@ -169,7 +175,7 @@ function parseShellJobOutput(raw: string): ParsedShellOutput | null {
 }
 
 interface JobCommandDisplay {
-  kind: "shell" | "markdown" | "json" | "text";
+  kind: "shell" | "markdown" | "text";
   command: string;
   timeoutSec: number | null;
 }
@@ -224,18 +230,12 @@ function extractCommandDisplay(
         timeoutSec: timeout,
       };
     }
-    const keys = Object.keys(toolInput);
-    if (keys.length > 0) {
-      return {
-        kind: "json",
-        command: JSON.stringify(toolInput, null, 2),
-        timeoutSec: timeout,
-      };
-    }
+    const input = formatToolInputFallback(job.kind, toolInput);
+    if (input) return { kind: "text", command: input, timeoutSec: timeout };
   }
   return {
     kind: job.kind === "shell" ? "shell" : "text",
-    command: job.title,
+    command: formatToolText(job.title),
     timeoutSec: null,
   };
 }
@@ -366,7 +366,7 @@ export const JobsPane: React.FC<JobsPaneProps> = ({
         }
       } catch (e) {
         if (outputReqIdRef.current === reqId) {
-          setOutput(`Unable to fetch job output: ${String(e)}`);
+          setOutput(`Unable to fetch job output: ${cleanErrorText(String(e))}`);
         }
       } finally {
         if (!silent && outputReqIdRef.current === reqId) {
@@ -428,22 +428,21 @@ export const JobsPane: React.FC<JobsPaneProps> = ({
     if (commandDisplay.kind === "shell") {
       return highlightCode(commandDisplay.command, "bash");
     }
-    if (commandDisplay.kind === "json") {
-      return highlightCode(commandDisplay.command, "json");
-    }
     return null;
   }, [commandDisplay]);
 
-  const isMarkdownJobOutput = selectedJob?.kind === "task";
-  const formattedTaskOutput = useMemo(() => {
-    if (!isMarkdownJobOutput || !output) return "";
-    return formatToolBody("task", output, selectedJob?.state === "failed");
-  }, [isMarkdownJobOutput, output, selectedJob?.state]);
+  const jobKind = selectedJob?.kind;
+  const isMarkdownJobOutput = jobKind === "task";
 
   const shellOutput = useMemo(() => {
-    if (selectedJob?.kind !== "shell" || !output) return null;
+    if (jobKind !== "shell" || !output) return null;
     return parseShellJobOutput(output);
-  }, [output, selectedJob?.kind]);
+  }, [output, jobKind]);
+
+  const formattedOutput = useMemo(() => {
+    if (!jobKind || !output || shellOutput) return "";
+    return formatToolBody(jobKind, output, selectedJobState === "failed");
+  }, [output, jobKind, selectedJobState, shellOutput]);
 
   const handleCopyCommand = useCallback(() => {
     if (!commandDisplay?.command) return;
@@ -454,10 +453,8 @@ export const JobsPane: React.FC<JobsPaneProps> = ({
   }, [commandDisplay]);
 
   const handleCopyOutput = useCallback(() => {
-    let text = output;
-    if (isMarkdownJobOutput && !showRawOutput && formattedTaskOutput) {
-      text = formattedTaskOutput;
-    } else if (shellOutput?.structured) {
+    let text = formattedOutput;
+    if (shellOutput?.structured) {
       if (streamView === "stdout") {
         text = shellOutput.stdout;
       } else if (streamView === "stderr") {
@@ -471,7 +468,7 @@ export const JobsPane: React.FC<JobsPaneProps> = ({
       setCopiedOut(true);
       window.setTimeout(() => setCopiedOut(false), 1400);
     });
-  }, [formattedTaskOutput, isMarkdownJobOutput, output, shellOutput, showRawOutput, streamView]);
+  }, [formattedOutput, shellOutput, streamView]);
 
   if (!visible) return null;
   return (
@@ -561,17 +558,18 @@ export const JobsPane: React.FC<JobsPaneProps> = ({
                       <AlertTriangle size={12} color="var(--text-3)" />
                     )}
                     {(() => {
+                      const title = formatToolText(job.title);
                       const highlightedTitle =
-                        job.kind === "shell" ? highlightCode(job.title, "bash") : null;
+                        job.kind === "shell" ? highlightCode(title, "bash") : null;
                       return highlightedTitle ? (
                         <span
                           className="job-list-title mono hljs"
-                          title={job.title}
+                          title={title}
                           dangerouslySetInnerHTML={{ __html: highlightedTitle }}
                         />
                       ) : (
-                        <span className="job-list-title mono" title={job.title}>
-                          {job.title}
+                        <span className="job-list-title mono" title={title}>
+                          {title}
                         </span>
                       );
                     })()}
@@ -629,7 +627,7 @@ export const JobsPane: React.FC<JobsPaneProps> = ({
                           api
                             .stopJob(selectedJob.id, sessionId)
                             .then(onRefresh)
-                            .catch((e) => onError(String(e)));
+                            .catch((e) => onError(cleanErrorText(String(e))));
                         }}
                       >
                         <Square size={10} />
@@ -654,13 +652,6 @@ export const JobsPane: React.FC<JobsPaneProps> = ({
                       ) : (
                         commandDisplay.command
                       )}
-                    </pre>
-                  ) : highlightedCommandHtml ? (
-                    <pre className="tool-output-pre jobs-command-pre">
-                      <code
-                        className="hljs"
-                        dangerouslySetInnerHTML={{ __html: highlightedCommandHtml }}
-                      />
                     </pre>
                   ) : (
                     <pre className="tool-output-pre jobs-command-pre">
@@ -724,7 +715,7 @@ export const JobsPane: React.FC<JobsPaneProps> = ({
                         type="button"
                         className="btn-ghost jobs-mini-btn"
                         onClick={() => setShowRawOutput((v) => !v)}
-                        title={showRawOutput ? "Render Markdown" : "View raw output"}
+                        title={showRawOutput ? "Render Markdown" : "View Markdown source"}
                       >
                         <span>{showRawOutput ? "Rendered" : "Raw"}</span>
                       </button>
@@ -759,7 +750,7 @@ export const JobsPane: React.FC<JobsPaneProps> = ({
                   ) : output ? (
                     isMarkdownJobOutput && !showRawOutput ? (
                       <div className="tool-markdown-body">
-                        <Markdown content={formattedTaskOutput || output} />
+                        <Markdown content={formattedOutput} />
                       </div>
                     ) : shellOutput?.structured ? (
                       streamView === "stdout" ? (
@@ -795,7 +786,7 @@ export const JobsPane: React.FC<JobsPaneProps> = ({
                         </div>
                       )
                     ) : (
-                      <pre className="tool-output-pre">{output}</pre>
+                      <pre className="tool-output-pre">{formattedOutput}</pre>
                     )
                   ) : (
                     <div className="jobs-empty-output">

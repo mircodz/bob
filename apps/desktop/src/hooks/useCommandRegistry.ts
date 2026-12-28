@@ -15,6 +15,7 @@ import type {
   ReasoningEffort,
 } from "../types/bob";
 import { IS_MAC, REASONING_LEVELS } from "../utils/composer";
+import { workbenchShortcuts } from "../utils/workbenchShortcuts";
 import {
   formatRelativeTime,
   formatTokens,
@@ -103,6 +104,7 @@ interface UseCommandRegistryParams {
   onToggleNav: (target: "stats" | "memories" | "diagnostics") => void;
   onOpenSettings: (tab: SettingsTab) => void;
   onToggleAgents: () => void;
+  onToggleWorkbench: (kind: WorkbenchKind) => void;
   onError: (msg: string | null) => void;
 }
 
@@ -122,6 +124,7 @@ export function useCommandRegistry({
   onToggleNav,
   onOpenSettings,
   onToggleAgents,
+  onToggleWorkbench,
   onError,
 }: UseCommandRegistryParams) {
   const {
@@ -203,6 +206,7 @@ export function useCommandRegistry({
   // Unified action registry backing both Cmd/Ctrl+K palette and inline / slash commands.
   const paletteActions = useMemo<PaletteAction[]>(() => {
     const modKey = IS_MAC ? "⌘" : "Ctrl+";
+    const hasWorkspace = opened?.session.id === activeTabId && !!opened?.session.workspace;
     const items: PaletteAction[] = [
       {
         id: "new",
@@ -310,12 +314,14 @@ export function useCommandRegistry({
         id: "diff",
         slash: "/diff",
         argHint: "[file]",
-        label: "Workspace Changes",
+        label: "Toggle Git Changes",
         description: "Inspect uncommitted git status and diffs for this workspace",
         category: "View",
-        disabled: !opened?.session.workspace,
+        shortcut: workbenchShortcuts.diffs,
+        disabled: !hasWorkspace,
         keywords: ["git", "status", "changes"],
-        run: (arg?: string) => {
+        run: () => onToggleWorkbench("diffs"),
+        runSlash: (arg?: string) => {
           void onRefreshGitStatus();
           const q = (arg ?? "").trim();
           if (q && q.toLowerCase() !== "all") {
@@ -336,26 +342,32 @@ export function useCommandRegistry({
       },
       {
         id: "files",
-        label: "Browse Workspace Files",
-        description: "Open the workspace file explorer and code viewer",
+        label: "Toggle Workspace Files",
+        description: "Show or hide the workspace file explorer and code viewer",
         category: "View",
-        disabled: !opened?.session.workspace,
+        shortcut: workbenchShortcuts.files,
+        disabled: !hasWorkspace,
         keywords: ["files", "explorer", "tree", "browse", "code"],
-        run: () => {
-          void onRefreshGitStatus();
-          onOpenWorkbenchKind("files");
-        },
+        run: () => onToggleWorkbench("files"),
       },
       {
         id: "terminal",
-        label: "Open Terminal",
-        description: "Open an interactive shell in the session workspace",
+        label: "Toggle Terminal",
+        description: "Show or hide the session terminal, creating one if needed",
         category: "View",
-        disabled: !opened?.session.workspace,
+        shortcut: workbenchShortcuts.terminal,
+        disabled: !hasWorkspace,
         keywords: ["terminal", "shell", "pty", "bash", "zsh"],
-        run: () => {
-          onOpenWorkbenchKind("terminal");
-        },
+        run: () => onToggleWorkbench("terminal"),
+      },
+      {
+        id: "new-terminal",
+        label: "New Terminal",
+        description: "Start a new shell in the session workspace",
+        category: "View",
+        disabled: !hasWorkspace,
+        keywords: ["terminal", "shell", "pty", "bash", "zsh"],
+        run: () => onOpenWorkbenchKind("terminal"),
       },
       {
         id: "jobs",
@@ -723,6 +735,7 @@ export function useCommandRegistry({
     onRequestRenameSession,
     onSetThemeExplicit,
     onToggleAgents,
+    onToggleWorkbench,
     onToggleNav,
     onToggleSidebar,
     onToggleYolo,
@@ -1275,7 +1288,7 @@ export function useCommandRegistry({
         return true;
       }
       onClearDraft(false);
-      await action.run(arg || undefined);
+      await (action.runSlash ?? action.run)(arg || undefined);
       return true;
     },
     [localSessionId, onClearDraft, onError, paletteActions]

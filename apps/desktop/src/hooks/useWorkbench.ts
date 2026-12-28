@@ -176,16 +176,24 @@ export function useWorkbench({
   const [git, setGit] = useState<{ key: string; status: GitStatusDto | null } | null>(null);
   const gitKey = JSON.stringify([activeKey, activeWorkspace]);
   const currentGitKey = useRef(gitKey);
+  const statusRequest = useRef(0);
   currentGitKey.current = gitKey;
   const refreshGitStatus = useCallback(async () => {
-    if (!activeWorkspace) return;
+    if (!activeWorkspace || currentGitKey.current !== gitKey) return;
+    const request = ++statusRequest.current;
     const status = await api.getGitStatus(activeWorkspace, activeHostId).catch(() => null);
-    if (currentGitKey.current === gitKey) setGit({ key: gitKey, status });
+    if (currentGitKey.current === gitKey && request === statusRequest.current) {
+      setGit({ key: gitKey, status });
+    }
   }, [activeHostId, activeWorkspace, gitKey]);
 
   useEffect(() => {
     if (!activeWorkspace) return;
-    const timer = window.setTimeout(refreshGitStatus, 320);
+    // A manual refresh during the debounce already covers this view update.
+    const request = statusRequest.current;
+    const timer = window.setTimeout(() => {
+      if (request === statusRequest.current) void refreshGitStatus();
+    }, 320);
     return () => window.clearTimeout(timer);
   }, [activeWorkspace, viewSequence, refreshGitStatus]);
 

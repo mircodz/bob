@@ -1,9 +1,11 @@
 import type React from "react";
 import { useEffect } from "react";
+import type { WorkbenchKind } from "../components/RightWorkbench";
 import type { SettingsTab } from "../components/SettingsModal";
 import type { OpenTab } from "../components/TabBar";
 import type { OpenedSessionDto } from "../types/bob";
 import { ALLOWED_IMAGE_TYPES, IS_MAC } from "../utils/composer";
+import { matchWorkbenchShortcut } from "../utils/workbenchShortcuts";
 import type { ComposerPopoverState, ComposerState } from "./useComposerState";
 import type { VoiceUiState } from "./useVoiceDictation";
 
@@ -51,6 +53,8 @@ interface UseGlobalShortcutsParams {
   newSessionOpen: boolean;
   setNewSessionOpen: React.Dispatch<React.SetStateAction<boolean>>;
   onToggleSidebar: () => void;
+  onToggleWorkbench: (kind: WorkbenchKind) => void;
+  sessionDialogOpen: boolean;
   setAgentsOpen: React.Dispatch<React.SetStateAction<boolean>>;
 }
 
@@ -77,6 +81,8 @@ export function useGlobalShortcuts({
   newSessionOpen,
   setNewSessionOpen,
   onToggleSidebar,
+  onToggleWorkbench,
+  sessionDialogOpen,
   setAgentsOpen,
 }: UseGlobalShortcutsParams) {
   const {
@@ -114,6 +120,18 @@ export function useGlobalShortcuts({
     if (onboardingActive) return;
 
     const onKeyDown = (e: KeyboardEvent) => {
+      const panel = matchWorkbenchShortcut(e);
+      if (panel) {
+        const session = openedRef.current?.session;
+        if (
+          e.defaultPrevented || paletteOpen || settingsTab || inspectorOpen ||
+          newSessionOpen || sessionDialogOpen || !session?.workspace ||
+          session.id !== activeTabIdRef.current
+        ) return;
+        e.preventDefault();
+        if (!e.repeat) onToggleWorkbench(panel);
+        return;
+      }
       const key = e.key.toLowerCase();
       const targetEl = e.target as HTMLElement | null;
       const inTerminal = Boolean(targetEl?.closest?.(".wb-terminal-host, .xterm"));
@@ -293,6 +311,7 @@ export function useGlobalShortcuts({
     onOpenSession,
     onStopThread,
     onToggleSidebar,
+    onToggleWorkbench,
     onToggleVoice,
     onboardingActive,
     openTabsRef,
@@ -301,6 +320,7 @@ export function useGlobalShortcuts({
     policyMenuOpen,
     popoverKey,
     selectedThreadId,
+    sessionDialogOpen,
     setAgentsOpen,
     setFindOpen,
     setNewSessionOpen,

@@ -7,7 +7,8 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "screenshots": "node --test screenshots/desktop.mjs",
+    "test": "node --test --test-concurrency=1 *.test.mjs screenshots/desktop.mjs",
+    "screenshots": "BOB_WRITE_SCREENSHOTS=1 node --test screenshots/desktop.mjs",
     "tauri": "tauri",
     "desktop": "tauri dev"
   },

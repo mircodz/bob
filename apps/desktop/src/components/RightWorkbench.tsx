@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { IconButton } from "@bob/ui/components/IconButton";
 import type { Palette } from "@bob/ui/utils/themes";
 import {
   FileDiff,
@@ -337,14 +338,9 @@ export const RightWorkbench: React.FC<RightWorkbenchProps> = ({
           </div>
         )}
 
-        <button
-          type="button"
-          className="btn-ghost workbench-collapse-btn"
-          onClick={onCollapse}
-          title="Hide panel (Ctrl+T)"
-        >
+        <IconButton label="Hide panel" title="Hide panel (Ctrl+T)" onClick={onCollapse}>
           <X size={13} />
-        </button>
+        </IconButton>
       </div>
 
       <div className="workbench-body">

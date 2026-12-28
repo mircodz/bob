@@ -36,6 +36,7 @@ export interface PaletteAction {
   disabled?: boolean;
   keywords?: string[];
   run: (arg?: string) => void | Promise<void>;
+  runSlash?: (arg?: string) => void | Promise<void>;
 }
 
 interface CommandPaletteProps {

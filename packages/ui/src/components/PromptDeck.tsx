@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { useBobTransport } from "../transport";
 import type {
+  ApprovalOption,
   ApprovalOptions,
   ControlSnapshot,
   Decision,
@@ -20,7 +21,10 @@ import type {
   PermissionGrant,
   TodoItem,
 } from "../types/bob";
+import { cleanErrorText, formatToolText } from "../utils/format";
 import { highlightCode } from "../utils/highlight";
+import { ActionRow } from "./ActionRow";
+import { Button } from "./Button";
 import { Markdown } from "./Markdown";
 
 interface PromptDeckProps {
@@ -106,6 +110,11 @@ export const TodoShelf: React.FC<{ todos: TodoItem[]; embedded?: boolean }> = ({
   );
 };
 
+const fallbackOptions: ApprovalOption[] = [
+  { label: "Approve once", approve: true, grant: null },
+  { label: "Deny", approve: false, grant: null },
+];
+
 const ApprovalCard: React.FC<{
   sessionId: string;
   decision: Decision;
@@ -141,18 +150,19 @@ const ApprovalCard: React.FC<{
   };
 
   const pres = decision.presentation;
+  const actions = options?.options.length ? options.options : fallbackOptions;
   return (
     <div className="prompt-card">
       <div className="prompt-card-head">
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <ShieldAlert size={15} color="var(--amber)" />
-          <span>{pres ? pres.title : `Approve ${decision.name}`}</span>
+          <span>{pres ? formatToolText(pres.title) : `Approve ${decision.name}`}</span>
           {pres?.target && (
             <span
               className="badge badge-neutral"
               style={{ maxWidth: 360, overflow: "hidden", textOverflow: "ellipsis" }}
             >
-              {pres.target}
+              {formatToolText(pres.target)}
             </span>
           )}
         </div>
@@ -197,53 +207,23 @@ const ApprovalCard: React.FC<{
         ) : pres?.body.kind === "create" ? (
           <pre className="tool-output-pre">{pres.body.content.slice(0, 1500)}</pre>
         ) : (
-          <pre className="tool-output-pre">{decision.preview}</pre>
+          <pre className="tool-output-pre">{formatToolText(pres?.body.text || decision.preview)}</pre>
         )}
       </div>
 
-      <div className="prompt-actions prompt-approval">
-        {options && options.options.length > 0 ? (
-          options.options.map((opt, idx) => (
-            <button
-              key={idx}
-              type="button"
-              disabled={disabled || busy}
-              className={
-                !opt.approve
-                  ? "btn-danger"
-                  : opt.grant
-                    ? "btn-secondary"
-                    : "btn-primary"
-              }
-              onClick={() => act(opt.approve, opt.grant)}
-            >
-              {opt.approve ? <Check size={13} /> : <X size={13} />}
-              {opt.label}
-            </button>
-          ))
-        ) : (
-          <>
-            <button
-              type="button"
-              disabled={disabled || busy}
-              className="btn-primary"
-              onClick={() => act(true, null)}
-            >
-              <Check size={13} />
-              Approve once
-            </button>
-            <button
-              type="button"
-              disabled={disabled || busy}
-              className="btn-danger"
-              onClick={() => act(false, null)}
-            >
-              <X size={13} />
-              Deny
-            </button>
-          </>
-        )}
-      </div>
+      <ActionRow className="prompt-approval">
+        {actions.map((opt, idx) => (
+          <Button
+            key={`${idx}:${opt.label}`}
+            disabled={disabled || busy}
+            variant={!opt.approve ? "danger" : opt.grant ? "secondary" : "primary"}
+            onClick={() => act(opt.approve, opt.grant)}
+          >
+            {opt.approve ? <Check size={13} /> : <X size={13} />}
+            {opt.label}
+          </Button>
+        ))}
+      </ActionRow>
     </div>
   );
 };
@@ -329,7 +309,8 @@ export const PromptDeck: React.FC<PromptDeckProps> = ({
                     />
                     <Terminal size={13} color="var(--text-2)" style={{ flexShrink: 0 }} />
                     {(() => {
-                      const highlighted = highlightCode(job.title, "bash");
+                      const title = formatToolText(job.title);
+                      const highlighted = highlightCode(title, "bash");
                       return highlighted ? (
                         <span
                           className="shell-job-cmd hljs"
@@ -349,7 +330,7 @@ export const PromptDeck: React.FC<PromptDeckProps> = ({
                             whiteSpace: "nowrap",
                           }}
                         >
-                          {job.title}
+                          {title}
                         </span>
                       );
                     })()}
@@ -370,7 +351,7 @@ export const PromptDeck: React.FC<PromptDeckProps> = ({
                           transport
                             .stopJob(job.id, sessionId)
                             .then(onRefresh)
-                            .catch((err) => onError(String(err)));
+                            .catch((err) => onError(cleanErrorText(String(err))));
                         }}
                       >
                         <Square size={10} />
@@ -402,7 +383,7 @@ export const PromptDeck: React.FC<PromptDeckProps> = ({
               );
               onRefresh();
             } catch (e) {
-              onError(String(e));
+              onError(cleanErrorText(String(e)));
             }
           }}
         />
@@ -508,21 +489,25 @@ export const PromptDeck: React.FC<PromptDeckProps> = ({
           >
             <Markdown content={plan.plan} />
           </div>
-          <div className="prompt-plan-actions">
-            <input
-              type="text"
-              className="text-input"
+          <ActionRow
+            className="prompt-plan-actions"
+            field={
+              <input
+                type="text"
+                className="text-input"
+                aria-label="Optional feedback if requesting changes"
+                disabled={disabled}
+                placeholder="Optional feedback if requesting changes…"
+                value={planFeedback[plan.operation] || ""}
+                onChange={(e) =>
+                  setPlanFeedback((prev) => ({ ...prev, [plan.operation]: e.target.value }))
+                }
+              />
+            }
+          >
+            <Button
               disabled={disabled}
-              placeholder="Optional feedback if requesting changes…"
-              value={planFeedback[plan.operation] || ""}
-              onChange={(e) =>
-                setPlanFeedback((prev) => ({ ...prev, [plan.operation]: e.target.value }))
-              }
-            />
-            <button
-              type="button"
-              disabled={disabled}
-              className="btn-primary"
+              variant="primary"
               onClick={() => {
                 transport
                   .decidePlan(plan.operation, plan.revision, true, null, sessionId)
@@ -532,11 +517,10 @@ export const PromptDeck: React.FC<PromptDeckProps> = ({
             >
               <Check size={14} />
               Approve Plan
-            </button>
-            <button
-              type="button"
+            </Button>
+            <Button
               disabled={disabled}
-              className="btn-secondary"
+              variant="secondary"
               onClick={() => {
                 const fb = (planFeedback[plan.operation] || "").trim() || null;
                 transport
@@ -546,8 +530,8 @@ export const PromptDeck: React.FC<PromptDeckProps> = ({
               }}
             >
               Revise
-            </button>
-          </div>
+            </Button>
+          </ActionRow>
         </div>
       ))}
     </>

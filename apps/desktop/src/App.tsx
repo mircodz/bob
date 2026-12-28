@@ -156,7 +156,11 @@ export const App: React.FC = () => {
     composer.replaceDraftAndFocus(text, false);
   bridgeRef.current.insertSpokenText = composer.insertSpokenText;
 
-  const { setAgentsOpen, openWorkbenchKind } = workbench;
+  const {
+    agentsOpen, setAgentsOpen, openWorkbenchKind, workbenchTabs,
+    activeWorkbenchTabId, setActiveWorkbenchTabId, refreshGitStatus,
+  } = workbench;
+  const { textareaRef } = composer;
 
   const handleOpenNewSession = useCallback(() => setNewSessionOpen(true), []);
   const handleOpenFind = useCallback(() => {
@@ -188,32 +192,34 @@ export const App: React.FC = () => {
   const handleOpenSettings = useCallback((tab: SettingsTab) => {
     setSettingsTab(tab);
   }, []);
-  const activeWorkbenchKind: WorkbenchKind | null =
-    nav === "sessions" && workbench.agentsOpen
-      ? workbench.workbenchTabs.find((t) => t.id === workbench.activeWorkbenchTabId)?.kind ?? null
-      : null;
+  const selectedPanel = workbenchTabs.find((t) => t.id === activeWorkbenchTabId);
+  const activeWorkbenchKind = nav === "sessions" && agentsOpen ? selectedPanel?.kind ?? null : null;
 
   const handleToggleActivityWorkbench = useCallback(
     (kind: WorkbenchKind) => {
-      if (nav === "sessions" && workbench.agentsOpen && activeWorkbenchKind === kind) {
-        workbench.setAgentsOpen(false);
+      if (activeWorkbenchKind === kind) {
+        setAgentsOpen(false);
+        textareaRef.current?.focus();
         return;
       }
-      if (kind === "diffs") {
-        void workbench.refreshGitStatus();
-      }
       if (kind === "terminal") {
-        const existing = workbench.workbenchTabs.find((t) => t.kind === "terminal");
+        const existing = selectedPanel?.kind === "terminal"
+          ? selectedPanel
+          : workbenchTabs.find((t) => t.kind === "terminal");
         if (existing) {
-          setNav("sessions");
-          workbench.setAgentsOpen(true);
-          workbench.setActiveWorkbenchTabId(existing.id);
+          enterSessionsNav();
+          setAgentsOpen(true);
+          setActiveWorkbenchTabId(existing.id);
           return;
         }
+      } else if (document.activeElement?.closest(".workbench-rail")) {
+        textareaRef.current?.focus();
       }
-      workbench.openWorkbenchKind(kind);
+      if (kind === "diffs" || kind === "files") void refreshGitStatus();
+      openWorkbenchKind(kind);
     },
-    [activeWorkbenchKind, nav, workbench]
+    [activeWorkbenchKind, enterSessionsNav, openWorkbenchKind, refreshGitStatus, selectedPanel,
+      setActiveWorkbenchTabId, setAgentsOpen, textareaRef, workbenchTabs]
   );
 
   const handleToggleAgents = useCallback(() => {
@@ -263,6 +269,7 @@ export const App: React.FC = () => {
     onToggleNav: handleToggleNav,
     onOpenSettings: handleOpenSettings,
     onToggleAgents: handleToggleAgents,
+    onToggleWorkbench: handleToggleActivityWorkbench,
     onError: setBannerError,
   });
   executeSlashCommandRef.current = commands.executeSlashCommand;
@@ -298,6 +305,8 @@ export const App: React.FC = () => {
     newSessionOpen,
     setNewSessionOpen,
     onToggleSidebar: layout.toggleSidebar,
+    onToggleWorkbench: handleToggleActivityWorkbench,
+    sessionDialogOpen: Boolean(renameTarget || deleteTarget),
     setAgentsOpen,
   });
 

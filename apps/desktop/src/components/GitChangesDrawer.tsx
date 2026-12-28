@@ -18,7 +18,7 @@ import {
   Search,
   X,
 } from "lucide-react";
-import { highlightCodeLines, languageForPath } from "@bob/ui";
+import { Button, highlightCodeLines, languageForPath } from "@bob/ui";
 import { formatBytes } from "@bob/ui/utils/format";
 import { api } from "../api/tauri";
 import type {
@@ -170,11 +170,13 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
   onRefreshStatus,
   onInsertMention,
 }) => {
-  const [selectedPath, setSelectedPath] = useState<string | null>(
-    mode === "changes" ? (initialPath ?? null) : null
-  );
-  const [diffText, setDiffText] = useState<string>("");
-  const [loadingDiff, setLoadingDiff] = useState(false);
+  const [selection, setSelection] = useState<{ source: string; path: string | null } | null>(null);
+  const [diff, setDiff] = useState<{
+    target: string;
+    text: string | null;
+    error: string | null;
+    loading: boolean;
+  } | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [copied, setCopied] = useState(false);
   const [treeView, setTreeView] = useState<boolean>(readInitialTreeMode);
@@ -200,10 +202,7 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const workspaceGenRef = useRef(0);
   const fileReqIdRef = useRef(0);
-  const diffReqIdRef = useRef(0);
   const dirReqIdsRef = useRef<Map<string, number>>(new Map());
-  const userPickedAllRef = useRef(initialPath === null);
-  const hasAutoSelectedRef = useRef(initialPath !== undefined);
   const copyTimerRef = useRef<number | null>(null);
   const resizeCleanupRef = useRef<(() => void) | null>(null);
 
@@ -281,14 +280,10 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
   useEffect(() => {
     workspaceGenRef.current += 1;
     fileReqIdRef.current += 1;
-    diffReqIdRef.current += 1;
     dirReqIdsRef.current.clear();
-    userPickedAllRef.current = false;
-    hasAutoSelectedRef.current = false;
 
-    setSelectedPath(null);
-    setDiffText("");
-    setLoadingDiff(false);
+    setDiff(null);
+    setRefreshing(false);
     setCollapsedDirs(new Set());
 
     setDirCache({});
@@ -303,14 +298,26 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
     setFileError(null);
   }, [hostId, workspace]);
 
+  // Undefined selects the first dirty file; null explicitly selects All changes.
+  const selectionSource = JSON.stringify({ hostId, workspace, initialPath, initialPathToken });
+  const requestedPath = selection?.source === selectionSource ? selection.path : initialPath;
+  const selectedPath =
+    requestedPath === undefined ||
+    (requestedPath !== null && status && !gitFileByPath.has(requestedPath))
+      ? files[0]?.path ?? null
+      : requestedPath;
+
+  // Keep the chosen file when the list is reordered, including after a fallback.
+  useEffect(() => {
+    if (mode !== "changes" || requestedPath === selectedPath) return;
+    if (requestedPath === undefined && selectedPath === null) return;
+    setSelection({ source: selectionSource, path: selectedPath });
+  }, [mode, requestedPath, selectedPath, selectionSource]);
+
   // Sync incoming initialPath when re-triggered
   useEffect(() => {
     if (mode === "files" && initialPath) {
       setSelectedFilePath(initialPath);
-    } else if (mode === "changes" && initialPath !== undefined) {
-      userPickedAllRef.current = initialPath === null;
-      hasAutoSelectedRef.current = true;
-      setSelectedPath(initialPath);
     }
   }, [initialPath, initialPathToken, mode]);
 
@@ -552,69 +559,53 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
     window.addEventListener("mouseup", onUp);
   };
 
-  // Default to the first dirty file initially or if the selected file disappeared,
-  // while never snapping back if the user explicitly chose "All changes".
-  useEffect(() => {
-    if (mode !== "changes" || !status) return;
-    if (selectedPath !== null && !files.some((f) => f.path === selectedPath)) {
-      setSelectedPath(files[0]?.path ?? null);
-    } else if (
-      !hasAutoSelectedRef.current &&
-      !userPickedAllRef.current &&
-      initialPath === undefined &&
-      selectedPath === null &&
-      files.length > 0
-    ) {
-      hasAutoSelectedRef.current = true;
-      setSelectedPath(files[0].path);
-    }
-  }, [files, initialPath, mode, selectedPath, status]);
+  const diffTarget = JSON.stringify([hostId, workspace, selectedPath]);
+  const currentDiff = diff?.target === diffTarget ? diff : null;
 
-  const loadDiff = useCallback(
-    async (path: string | null) => {
-      if (!workspace) return;
-      const reqId = ++diffReqIdRef.current;
-      const wsGen = workspaceGenRef.current;
-      setLoadingDiff(true);
-      try {
-        const text = await api.getGitDiff(workspace, path, hostId);
-        if (diffReqIdRef.current === reqId && workspaceGenRef.current === wsGen) {
-          setDiffText(text);
-        }
-      } catch (e) {
-        if (diffReqIdRef.current === reqId && workspaceGenRef.current === wsGen) {
-          setDiffText(`Unable to load diff: ${String(e)}`);
-        }
-      } finally {
-        if (diffReqIdRef.current === reqId && workspaceGenRef.current === wsGen) {
-          setLoadingDiff(false);
-        }
+  // Manual refresh waits for status to settle, then uses the same load as a status update.
+  useEffect(() => {
+    if (!visible || mode !== "changes" || !workspace || refreshing) return;
+    let cancelled = false;
+    setDiff((prev) => ({
+      target: diffTarget,
+      text: prev?.target === diffTarget ? prev.text : null,
+      error: null,
+      loading: true,
+    }));
+    api.getGitDiff(workspace, selectedPath, hostId).then(
+      (text) => {
+        if (!cancelled) setDiff({ target: diffTarget, text, error: null, loading: false });
+      },
+      (error) => {
+        if (cancelled) return;
+        setDiff((prev) =>
+          prev?.target === diffTarget
+            ? { ...prev, error: `Unable to load diff: ${String(error)}`, loading: false }
+            : prev
+        );
       }
-    },
-    [hostId, workspace]
-  );
-
-  useEffect(() => {
-    if (!visible || mode !== "changes") return;
-    void loadDiff(selectedPath);
-  }, [loadDiff, mode, selectedPath, status, visible]);
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [diffTarget, hostId, mode, refreshing, selectedPath, status, visible, workspace]);
 
   const handleRefresh = async () => {
+    if (refreshing) return;
+    const wsGen = workspaceGenRef.current;
     setRefreshing(true);
     try {
       await onRefreshStatus();
-      if (!visibleRef.current) return;
-      if (mode === "changes") {
-        await loadDiff(selectedPath);
-      } else {
+      if (!visibleRef.current || workspaceGenRef.current !== wsGen) return;
+      if (mode === "files") {
         const dirsToReload = ["", ...Array.from(expandedDirs)];
         await Promise.all(dirsToReload.map((d) => fetchDir(d, false)));
-        if (selectedFilePath && visibleRef.current) {
+        if (selectedFilePath && visibleRef.current && workspaceGenRef.current === wsGen) {
           await loadFile(selectedFilePath);
         }
       }
     } finally {
-      setRefreshing(false);
+      if (workspaceGenRef.current === wsGen) setRefreshing(false);
     }
   };
 
@@ -635,9 +626,7 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
   };
 
   const selectFileDiff = (path: string | null) => {
-    userPickedAllRef.current = path === null;
-    hasAutoSelectedRef.current = true;
-    setSelectedPath(path);
+    setSelection({ source: selectionSource, path });
   };
 
   const openFileFromChanges = (path: string) => {
@@ -661,6 +650,7 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
   }, [fileData]);
 
   if (!visible) return null;
+  const diffText = currentDiff?.text;
   const diffLines = diffText ? diffText.split("\n") : [];
   const selectedGitFile = selectedPath ? gitFileByPath.get(selectedPath) ?? null : null;
   const selectedExplorerGitFile = selectedFilePath
@@ -870,27 +860,24 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
           {mode === "changes" && (
-            <button
-              type="button"
-              className="btn-ghost"
-              style={{ height: 24, padding: "0 7px", fontSize: 11.5 }}
+            <Button
+              compact variant="ghost"
               onClick={toggleTreeView}
               title={treeView ? "Switch to flat file list" : "Group files by directory tree"}
             >
               {treeView ? <FolderTree size={12} /> : <List size={12} />}
               {treeView ? "Tree" : "Flat"}
-            </button>
+            </Button>
           )}
-          <button
-            type="button"
-            className="btn-ghost"
-            style={{ height: 24, padding: "0 7px", fontSize: 11.5 }}
+          <Button
+            compact variant="ghost"
+            busy={refreshing || (mode === "changes" && currentDiff?.loading)}
             onClick={handleRefresh}
             title={mode === "changes" ? "Refresh git status & diff" : "Refresh workspace files"}
           >
-            <RefreshCw size={12} className={refreshing ? "spin" : ""} />
+            <RefreshCw size={12} />
             Refresh
-          </button>
+          </Button>
         </div>
       </div>
 
@@ -1090,53 +1077,58 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
               >
                 {selectedPath ?? "All uncommitted changes (HEAD)"}
               </span>
+              {currentDiff?.error && diffText != null && (
+                <small role="status" title={currentDiff.error} style={{ color: "var(--red)" }}>
+                  Refresh failed. Showing previous diff.
+                </small>
+              )}
               {selectedPath && (
                 <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
                   {selectedGitFile?.status !== "deleted" && (
-                    <button
-                      type="button"
-                      className="btn-ghost"
-                      style={{ height: 24, padding: "0 7px", fontSize: 11.5 }}
+                    <Button
+                      compact variant="ghost"
                       onClick={() => openFileFromChanges(selectedPath)}
                       title="Open full file in Files viewer"
                     >
                       <FileCode2 size={11} />
                       File
-                    </button>
+                    </Button>
                   )}
                   {onInsertMention && (
-                    <button
-                      type="button"
-                      className="btn-ghost"
-                      style={{ height: 24, padding: "0 7px", fontSize: 11.5 }}
+                    <Button
+                      compact variant="ghost"
                       onClick={() => onInsertMention(selectedPath)}
                       title="Insert @path into prompt"
                     >
                       <AtSign size={11} />
                       Mention
-                    </button>
+                    </Button>
                   )}
-                  <button
-                    type="button"
-                    className="btn-ghost"
-                    style={{ height: 24, padding: "0 7px", fontSize: 11.5 }}
+                  <Button
+                    compact variant="ghost"
                     onClick={() => void handleCopyPath(selectedPath)}
                     title="Copy relative path"
                   >
                     {copied ? <Check size={11} color="var(--green)" /> : <Copy size={11} />}
                     {copied ? "Copied" : "Copy"}
-                  </button>
+                  </Button>
                 </div>
               )}
             </div>
 
-            <div className="git-diff-scroll">
-              {loadingDiff ? (
+            <div
+              key={diffTarget}
+              className="git-diff-scroll"
+              aria-busy={refreshing || !!currentDiff?.loading}
+            >
+              {diffText == null && currentDiff?.error ? (
+                <div className="git-diff-empty">{currentDiff.error}</div>
+              ) : diffText == null && workspace ? (
                 <div className="git-diff-empty">
                   <Loader2 size={14} className="spin" />
                   <span>Loading diff…</span>
                 </div>
-              ) : !diffText.trim() ? (
+              ) : !diffText?.trim() ? (
                 <div className="git-diff-empty">No uncommitted diff to display</div>
               ) : (
                 <div className="diff-box">
@@ -1187,39 +1179,33 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
               {selectedFilePath && (
                 <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
                   {selectedExplorerGitFile && (
-                    <button
-                      type="button"
-                      className="btn-ghost"
-                      style={{ height: 24, padding: "0 7px", fontSize: 11.5 }}
+                    <Button
+                      compact variant="ghost"
                       onClick={() => openDiffFromFiles(selectedFilePath)}
                       title="View uncommitted diff for this file"
                     >
                       <FileDiff size={11} />
                       Diff
-                    </button>
+                    </Button>
                   )}
                   {onInsertMention && (
-                    <button
-                      type="button"
-                      className="btn-ghost"
-                      style={{ height: 24, padding: "0 7px", fontSize: 11.5 }}
+                    <Button
+                      compact variant="ghost"
                       onClick={() => onInsertMention(selectedFilePath)}
                       title="Insert @path into prompt"
                     >
                       <AtSign size={11} />
                       Mention
-                    </button>
+                    </Button>
                   )}
-                  <button
-                    type="button"
-                    className="btn-ghost"
-                    style={{ height: 24, padding: "0 7px", fontSize: 11.5 }}
+                  <Button
+                    compact variant="ghost"
                     onClick={() => void handleCopyPath(selectedFilePath)}
                     title="Copy relative path"
                   >
                     {copied ? <Check size={11} color="var(--green)" /> : <Copy size={11} />}
                     {copied ? "Copied" : "Copy"}
-                  </button>
+                  </Button>
                 </div>
               )}
             </div>

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Check, Copy } from "lucide-react";
+import { useBobTransport } from "../transport";
 import { highlightCode } from "../utils/highlight";
 
 interface MarkdownProps {
@@ -66,12 +67,40 @@ const CodeBlock: React.FC<{ language?: string; code: string }> = ({
   );
 };
 
+function webUrl(href: string | undefined): string | null {
+  if (!href || !/^https?:\/\/[^/\\\s]/i.test(href)) return null;
+  try {
+    return new URL(href).href;
+  } catch {
+    return null;
+  }
+}
+
 export const Markdown: React.FC<MarkdownProps> = React.memo(({ content }) => {
+  const { openExternalUrl } = useBobTransport();
+
   return (
     <div className="prose">
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         components={{
+          a({ node, href, ...props }) {
+            if (!openExternalUrl) return <a {...props} href={href} />;
+
+            const handleClick = async (event: React.MouseEvent<HTMLAnchorElement>) => {
+              event.preventDefault();
+              if (event.button !== 0 && event.button !== 1) return;
+              const url = webUrl(href);
+              if (!url) return;
+              try {
+                await openExternalUrl(url);
+              } catch (error) {
+                console.warn("Failed to open link in default browser", error);
+              }
+            };
+
+            return <a {...props} href={href} onClick={handleClick} onAuxClick={handleClick} />;
+          },
           code({ className, children, ...rest }) {
             const match = /language-([\w-]+)/.exec(className || "");
             const raw = String(children).replace(/\n$/, "");

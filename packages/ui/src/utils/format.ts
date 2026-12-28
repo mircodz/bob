@@ -55,7 +55,7 @@ export function parseChildReportAlert(entry: Entry): ChildReportAlert | null {
   if (m) {
     return {
       state: m[1].toLowerCase() as "failed" | "cancelled" | "unknown",
-      body: m[2].trim(),
+      body: formatToolText(m[2].trim()),
       senderName,
     };
   }
@@ -77,7 +77,7 @@ export function parseChildReportAlert(entry: Entry): ChildReportAlert | null {
     const formatted = formatDelegationMarkdown("task", body);
     return {
       state,
-      body: formatted || body,
+      body: formatted || formatToolText(body),
       senderName: "Task batch",
     };
   }
@@ -454,13 +454,58 @@ export function isRedundantToolSummary(
   return false;
 }
 
+const STRUCTURED_START = /^(?:\{\s*(?:"|\}|$)|\[\s*(?:["{\[\]]|$)|"\s*[\[{])/;
+const INCOMPLETE_PREVIEW = "Preview incomplete. Full details are unavailable.";
+
+// Format transport data only. Commands, file contents, diffs and shell streams are literal.
+export function formatToolText(raw: string, depth = 0): string {
+  const text = raw.trim();
+  const prefix = /^(?:[\w.-]+\s+|[^\n{\[]+?:\s+)(?=[\[{])/i.exec(text)?.[0] ?? "";
+  const payload = text.slice(prefix.length);
+  if (!STRUCTURED_START.test(payload) && !(payload.startsWith("[") && payload.endsWith("]"))) {
+    const marker = "Structured content:\n";
+    const index = text.lastIndexOf(marker);
+    if (index === -1) return raw;
+    return text.slice(0, index + marker.length) + formatToolText(text.slice(index + marker.length), depth);
+  }
+  if (depth >= 12) return "…";
+  try {
+    const value = JSON.parse(payload);
+    if (typeof value?.command === "string" && Object.keys(value).length === 1 && (!prefix || /^(bash|shell)\b/i.test(prefix))) {
+      return value.command;
+    }
+    return prefix + formatToolValue(value, depth + 1);
+  } catch {
+    return STRUCTURED_START.test(payload) ? prefix + INCOMPLETE_PREVIEW : raw;
+  }
+}
+
+function formatToolValue(value: unknown, depth = 0): string {
+  if (depth >= 12) return "…";
+  if (typeof value === "string") return formatToolText(value, depth);
+  if (Array.isArray(value)) {
+    return value.map(item => `• ${formatToolValue(item, depth + 1).replace(/\n/g, "\n  ")}`).join("\n") || "No items";
+  }
+  if (value && typeof value === "object") {
+    return Object.entries(value).map(([key, item]) => {
+      const label = key.replace(/_/g, " ").replace(/([a-z])([A-Z])/g, "$1 $2");
+      const literal = ["command", "old_string", "new_string", "content", "diff"].includes(key);
+      const body = literal && typeof item === "string" ? item : formatToolValue(item, depth + 1);
+      return body.includes("\n") || (item && typeof item === "object")
+        ? `${label}:\n  ${body.replace(/\n/g, "\n  ")}` : `${label}: ${body}`;
+    }).join("\n") || "No details";
+  }
+  return String(value ?? "none");
+}
+
 export function cleanErrorText(raw: string): string {
-  return raw
+  const message = raw
     .replace(/^Preparation failed;\s*nothing executed:\s*/i, "")
     .replace(/^open anchored component:\s*/i, "")
     .replace(/^Execution failed:\s*/i, "")
     .replace(/\s*\(os error \d+\)\s*$/i, "")
     .trim();
+  return formatToolText(message);
 }
 
 const MARKDOWN_RENDER_TOOLS = new Set([
@@ -486,15 +531,15 @@ function formatDelegationMarkdown(
     const single = AGENT_REPORT_RE.exec(trimmed);
     if (single) {
       const state = single[1].toLowerCase();
-      const body = single[2].trim();
+      const body = formatToolText(single[2].trim());
       return body ? `**Agent · ${state}**\n\n${body}` : `**Agent · ${state}**`;
     }
-    return trimmed.replace(/^===\s+(.+?)\s+\([0-9a-f-]{36}\)\s+===$/gim, "### $1");
+    return formatToolText(trimmed).replace(/^===\s+(.+?)\s+\([0-9a-f-]{36}\)\s+===$/gim, "### $1");
   }
 
   if (toolName === "task" || toolName === "explore") {
     if (!trimmed.startsWith("{")) {
-      return isError ? cleanErrorText(trimmed) : trimmed;
+      return isError ? cleanErrorText(trimmed) : formatToolText(trimmed);
     }
     try {
       const obj = JSON.parse(trimmed) as {
@@ -521,21 +566,21 @@ function formatDelegationMarkdown(
           const heading = `### ${a.name || "Agent"} · ${a.status || "unknown"}`;
           let body = "";
           if (typeof a.output === "string" && a.output.trim()) {
-            body = a.output.trim();
+            body = formatToolText(a.output.trim());
           } else if (a.output !== null && a.output !== undefined) {
-            body = `\`\`\`json\n${JSON.stringify(a.output, null, 2)}\n\`\`\``;
+            body = formatToolValue(a.output);
           } else if (a.note) {
-            body = `_${a.note}_`;
+            body = `_${formatToolText(a.note)}_`;
           }
           return body ? `${heading}\n\n${body}` : heading;
         });
         return sections.join("\n\n---\n\n");
       }
       if (typeof obj.output === "string" && obj.output.trim()) {
-        return obj.output.trim();
+        return formatToolText(obj.output.trim());
       }
       if (typeof obj.message === "string" && obj.message.trim()) {
-        return obj.message.trim();
+        return formatToolText(obj.message.trim());
       }
       if (typeof obj.error === "string" && obj.error.trim()) {
         return cleanErrorText(obj.error);
@@ -560,11 +605,27 @@ export function formatToolBody(toolName: string, raw: string, isError: boolean):
     if (md !== null) return md;
   }
 
-  if (isError) return cleanErrorText(raw);
-
   const trimmed = raw.trim();
+  const shell = toolName === "bash" || toolName === "shell";
+  if (isError && !shell) return cleanErrorText(raw);
 
-  if (toolName === "bash" && trimmed.startsWith("{")) {
+  if (toolName === "list_agents" && trimmed.startsWith("{")) {
+    try {
+      const { agents, next_cursor } = JSON.parse(trimmed) as {
+        agents: Array<{ name: string; state: string; current_activity?: string | null }>;
+        next_cursor?: string | null;
+      };
+      const rows = agents.map(({ name, state, current_activity }) =>
+        [name, state, current_activity].filter(Boolean).join(" · ")
+      );
+      if (next_cursor) rows.push("… more agents on the next page");
+      return rows.join("\n") || "No agents found.";
+    } catch {
+      return "Agent list unavailable.";
+    }
+  }
+
+  if (shell && trimmed.startsWith("{")) {
     try {
       const obj = JSON.parse(trimmed) as {
         stdout?: { text?: string; truncated?: boolean; incomplete?: boolean };
@@ -575,7 +636,8 @@ export function formatToolBody(toolName: string, raw: string, isError: boolean):
         job_id?: string;
         message?: string;
       };
-      if (obj.job_id && obj.message) return obj.message;
+      if (obj.job_id && obj.message) return formatToolText(obj.message);
+      if (!obj.stdout && !obj.stderr && !obj.outcome) return isError ? cleanErrorText(raw) : raw;
       const parts: string[] = [];
       if (obj.stdout?.text) parts.push(obj.stdout.text.trimEnd());
       if (obj.stderr?.text) {
@@ -590,9 +652,10 @@ export function formatToolBody(toolName: string, raw: string, isError: boolean):
       if (parts.length > 0) return parts.join("\n\n");
       return obj.outcome && obj.outcome !== "exited" ? `Outcome: ${obj.outcome}` : "(no output)";
     } catch {
-      return raw;
+      if (/^\{\s*"(?:stdout|stderr|outcome|core_dumped|exit_code|job_id)"/.test(trimmed)) return INCOMPLETE_PREVIEW;
     }
   }
+  if (shell) return isError ? cleanErrorText(raw) : raw;
 
   if (
     (toolName === "grep" || toolName === "glob" || toolName === "list_dir") &&
@@ -606,6 +669,7 @@ export function formatToolBody(toolName: string, raw: string, isError: boolean):
         truncated?: boolean;
         limits_reached?: string[];
       };
+      if (!report.entries && !report.errors && !report.cancelled) return formatToolText(raw);
       const lines: string[] = [];
       if (report.cancelled) lines.push("[search cancelled]");
       for (const e of report.entries ?? []) {
@@ -626,7 +690,7 @@ export function formatToolBody(toolName: string, raw: string, isError: boolean):
       }
       return lines.length > 0 ? lines.join("\n") : "(no matches)";
     } catch {
-      return raw;
+      return formatToolText(raw);
     }
   }
 
@@ -663,12 +727,12 @@ export function formatToolBody(toolName: string, raw: string, isError: boolean):
           typeof obj.total_bytes === "number" && obj.next_offset != null
             ? `[bytes ${obj.offset ?? 0}..${obj.next_offset} of ${obj.total_bytes}]\n\n`
             : "";
-        return obj.text.length > 0 ? `${header}${obj.text}` : `${header}(empty)`;
+        return obj.text.length > 0 ? `${header}${formatToolText(obj.text)}` : `${header}(empty)`;
       }
       if (Array.isArray(obj.entries)) {
         const lines = obj.entries.map((e) => {
           const tag = e.tool_name ? `${e.kind}:${e.tool_name}` : (e.kind ?? "entry");
-          const snippet = (e.text ?? "").replace(/\s+/g, " ").trim();
+          const snippet = formatToolText(e.text ?? "").replace(/\s+/g, " ").trim();
           const cut = snippet.length > 140 ? `${snippet.slice(0, 139)}…` : snippet;
           return `#${e.sequence ?? "?"}  [${tag}]  ${cut}`;
         });
@@ -680,7 +744,7 @@ export function formatToolBody(toolName: string, raw: string, isError: boolean):
           const head = [m.title, m.workspace ? workspaceName(m.workspace) : ""]
             .filter(Boolean)
             .join(" · ");
-          const snip = (m.snippet ?? "").replace(/\s+/g, " ").trim();
+          const snip = formatToolText(m.snippet ?? "").replace(/\s+/g, " ").trim();
           return `${head}${m.sequence != null ? ` #${m.sequence}` : ""}\n  ${snip}`;
         });
         return lines.length > 0 ? lines.join("\n") : "(no matches)";
@@ -691,7 +755,7 @@ export function formatToolBody(toolName: string, raw: string, isError: boolean):
           .join("\n");
       }
     } catch {
-      return "";
+      return formatToolText(raw);
     }
   }
 
@@ -704,7 +768,7 @@ export function formatToolBody(toolName: string, raw: string, isError: boolean):
       .trimEnd();
   }
 
-  return raw;
+  return formatToolText(raw);
 }
 
 export function formatToolInputFallback(
@@ -725,18 +789,9 @@ export function formatToolInputFallback(
     return isDone ? "(no output)" : "";
   }
 
-  const cleaned: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(inputPreview)) {
-    if (v === null || v === undefined || k === "preview_truncated") continue;
-    cleaned[k] = v;
-  }
-  const keys = Object.keys(cleaned);
-  if (keys.length === 0) return isDone ? "(no output)" : "";
-  if (keys.length === 1 && typeof cleaned[keys[0]] === "string") {
-    const val = (cleaned[keys[0]] as string).trimEnd();
-    return isDone ? `${val}\n\n(no output)` : val;
-  }
-  return JSON.stringify(cleaned, null, 2);
+  const fields = Object.entries(inputPreview).filter(([key, value]) => value != null && key !== "preview_truncated");
+  if (!fields.length) return isDone ? "(no output)" : "";
+  return formatToolValue(Object.fromEntries(fields)) + (inputPreview.preview_truncated ? "\n…" : "");
 }
 
 const FILE_MUTATION_TOOLS = new Set([

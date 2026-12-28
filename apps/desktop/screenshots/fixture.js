@@ -28,6 +28,28 @@ const entries = [
   { kind: "tool_call", operation: "test", tool: { name: "bash", id: "test", state: "done", input_preview: { command: "bun test routes" } } },
   { kind: "assistant", text: "The Porto trip now shows **35 minutes**. I only roll the arrival forward when it falls before departure.\n\n```ts\nconst elapsed = arrival - departure;\nreturn elapsed < 0 ? elapsed + 24 * 60 : elapsed;\n```\n\nAll 12 route tests passed. I’m checking the full timetable and running the browser tests in parallel." },
 ].map((entry, i) => ({ thread: thread.id, sequence: i + 1, text: "", ...entry }));
+if (location.search === "?links") {
+  const secure = location.origin.replace("http:", "https:");
+  entries.at(-1).text += `\n\n[Guide](${secure}/guide?q=bus#night) [Local](${location.origin}/local) [Failed](${secure}/failed) [Relative](./routes) [Unsupported](file:///routes) [Malformed](https://)`;
+}
+if (location.search.endsWith("tool-cards")) {
+  const preview = '{"nearby_stops":[{"name":"Port';
+  entries.push({
+    thread: thread.id, sequence: entries.length + 1, kind: "tool_result", operation: "lookup", text: preview,
+    tool: { name: "route_lookup", id: "lookup", state: "done", result: "stops",
+      presentation: { summary: preview, body_preview: preview } },
+  });
+}
+if (location.search.endsWith("running-command")) {
+  const truncated = location.search.startsWith("?mobile");
+  const command = `python3 - <<'EOF'\nprint("${"x".repeat(truncated ? 5000 : 3000)}")\nEOF`;
+  const input_preview = truncated ? { command: command.slice(0, 1024), preview_truncated: true } : { command };
+  entries.push({
+    thread: thread.id, sequence: entries.length + 1, kind: "tool_call", operation: "long",
+    text: `bash ${JSON.stringify({ command })}`.slice(0, 2048),
+    tool: { name: "bash", id: "long", state: "started", input_preview },
+  });
+}
 const view = {
   threads: [thread], entries, sequence: entries.length, entry_sequence: entries.length,
   decisions: [], operations: [], policies: [], error: null,
@@ -49,6 +71,11 @@ const metadata = {
     pending: [{ id: "next", thread: thread.id, text: "Check the Lisbon night train too, then update the release notes." }],
   },
 };
+if (location.search === "?plan" || location.search === "?mobile-plan") {
+  metadata.jobs = [];
+  metadata.queue.pending = [];
+  metadata.controls.plans = [{ operation: "plan", revision: 2, plan: "Verify overnight routes." }];
+}
 if (location.search === "?many-jobs") {
   metadata.jobs = Array.from({ length: 12 }, (_, i) => ({
     ...metadata.jobs[0], id: `job-${i}`, title: `bun test routes-${i}`,
@@ -104,7 +131,28 @@ mockWindows("main");
 const fixture = window.fixture = { calls: [], emit, sessions };
 mockIPC(async (cmd, args) => {
   fixture.calls.push({ cmd, ...args });
+  if (cmd === "get_tool_output" && args.operationId === "lookup") {
+    return JSON.stringify({ nearby_stops: [{ name: "Porto Norte", minutes_away: 12 }] });
+  }
+  if (cmd === "open_external_url") {
+    if (args.url.endsWith("/failed")) throw new Error("No default browser");
+    return;
+  }
+  if (location.search === "?long-diff") {
+    if (cmd === "get_git_status") return { ...responses.get_git_status };
+    if (cmd === "get_git_diff") {
+      const revision = fixture.calls.filter(c => c.cmd === cmd).length;
+      if (fixture.delayDiff) {
+        fixture.delayDiff = false;
+        await new Promise((resolve, reject) => {
+          fixture.releaseDiff = fail => fail ? reject(new Error("Diff unavailable")) : resolve();
+        });
+      }
+      return `+${args.path ?? "all"} revision ${revision}\n` + `+${"route ".repeat(48)}\n`.repeat(400);
+    }
+  }
   if (cmd === "open_session" && fixture.readOnly) return { ...responses.open_session, mode: "read_only" };
+  if (cmd === "decide_plan") return { session: session.id, thread: thread.id };
   if (cmd === "pty_spawn") return { id: args.id, shell: "zsh" };
   if (cmd.startsWith("pty_")) return;
   if (cmd === "list_workspace_dir") return [{ name: "routes.ts", path: "routes.ts", size: 12, is_dir: false, ignored: false }];

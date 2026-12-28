@@ -53,6 +53,7 @@ import {
   extractTodosFromEntries,
   formatDuration,
   formatTokens,
+  formatToolText,
   modelProvider,
   shortModelName,
   workspaceName,
@@ -943,7 +944,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                 onClick={() => setPanel({ id: "jobs", jobId: job.id })}
               >
                 <Terminal size={12} />
-                <span>{job.title}</span>
+                <span>{formatToolText(job.title)}</span>
               </button>
             ))}
           </div>

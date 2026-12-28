@@ -8,6 +8,7 @@ import type {
 } from "./types/bob";
 
 export interface BobTransport {
+  openExternalUrl?: (url: string) => Promise<void>;
   getToolOutput: (operationId: string) => Promise<string>;
   getEntryText: (threadId: string, sequence: number) => Promise<string>;
   getAttachment: (attachmentId: string, sessionId?: string) => Promise<AttachmentData>;

@@ -480,20 +480,24 @@ body,
   max-width: 100%;
 }
 
-.mobile-chat-body :is(.prompt-approval, .prompt-plan-actions) {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+.mobile-root .action-grid {
   row-gap: 0;
 }
 
-.mobile-chat-body .prompt-plan-actions input {
-  grid-column: 1 / -1;
+.mobile-root .action-grid:not(.with-field) {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.mobile-root .action-grid .text-input {
+  min-height: 44px;
   font-size: 16px;
 }
 
 /* Preserve the shared inner corner radius while extending the tap area vertically. */
 .mobile-root button.mobile-btn,
 .mobile-dialog button.btn-primary,
-.mobile-chat-body :is(.prompt-actions, .prompt-plan-actions, .composer-footer) button {
+.mobile-root .ui-button,
+.mobile-chat-body :is(.prompt-actions, .composer-footer) button {
   min-height: 44px;
   border: solid transparent;
   border-width: var(--tap-inset, 8px) 0;
@@ -502,8 +506,20 @@ body,
   padding-block: 2px;
 }
 
+.mobile-root .ui-button-compact,
 .mobile-chat-body .composer-footer {
   --tap-inset: 10px;
+}
+
+.mobile-root .ui-button-compact {
+  min-width: 44px;
+  padding-block: 0;
+}
+
+.mobile-root .ui-icon-button {
+  width: 44px;
+  border-inline-width: var(--tap-inset, 8px);
+  border-radius: calc(var(--radius-sm) + var(--tap-inset, 8px));
 }
 
 /* Compact mobile composer */

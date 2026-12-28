@@ -34,6 +34,7 @@ import {
   type NotificationPreferences,
 } from "../utils/storage";
 import { formatBytes } from "../utils/format";
+import { workbenchShortcuts } from "../utils/workbenchShortcuts";
 import { LspModal } from "./LspModal";
 import { McpModal } from "./McpModal";
 import { ProvidersPanel } from "./ProvidersPanel";
@@ -257,6 +258,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     [`${mod}B`, "Toggle Sessions Sidebar"],
     [`${mod}F`, "Find in Thread"],
     ["Ctrl+T", "Toggle Side Panel"],
+    [workbenchShortcuts.terminal, "Toggle Terminal"],
+    [workbenchShortcuts.files, "Toggle Workspace Files"],
+    [workbenchShortcuts.diffs, "Toggle Git Changes"],
     ["Ctrl+R", "Start / Stop Voice Dictation"],
     [isMac ? "⌘↵ / ⌥↵" : "Ctrl+↵ / Alt+↵", "Steer Model Immediately"],
     ["Esc", "Close Overlay / Stop Active Turn"],

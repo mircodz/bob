@@ -34,6 +34,7 @@ async function workspace(t, theme, mode = "desktop") {
     assert.deepEqual(errors, []);
   });
   page.setDefaultTimeout(10000);
+  if (mode === "long-diff") await page.clock.install();
   await page.clock.setFixedTime(new Date("2026-06-12T15:00:00Z"));
   await page.addInitScript(([key, id]) => {
     if (!localStorage.getItem(key)) localStorage.setItem(key, id);
@@ -52,6 +53,7 @@ async function workspace(t, theme, mode = "desktop") {
   return page;
 }
 
+const writeScreenshots = process.env.BOB_WRITE_SCREENSHOTS === "1";
 const output = name => new URL(`../../../docs/screenshots/${name}.png`, import.meta.url);
 
 async function capture(t, theme) {
@@ -77,6 +79,7 @@ async function capture(t, theme) {
     assert.ok(visible > 0.99, `Clipped: ${await item.innerText()}`);
     return item.boundingBox();
   }));
+  if (!writeScreenshots) return { page, positions };
   const png = await page.screenshot({
     path: fileURLToPath(output(theme)), animations: "disabled", caret: "hide",
   });
@@ -87,6 +90,7 @@ test("show the same conversation in Studio Fog and Studio Slate", async t => {
   const light = await capture(t, "light");
   const dark = await capture(t, "dark");
   assert.deepEqual(light.positions, dark.positions, "Both themes must line up across the split");
+  if (!writeScreenshots) return;
   const merged = await light.page.evaluate(async sources => {
     const [fog, slate] = await Promise.all(sources.map(async source => {
       const image = new Image();
@@ -125,7 +129,7 @@ test("pair Desktop with a mobile command approval", async t => {
   const desktopStop = await desktop.page.locator(".composer-act-btn").evaluate(el => ({
     radius: parseFloat(getComputedStyle(el).borderTopLeftRadius), height: el.getBoundingClientRect().height,
   }));
-  const mobile = await phone.screenshot({ path: fileURLToPath(output("mobile")), animations: "disabled", caret: "hide" });
+  const mobile = writeScreenshots && await phone.screenshot({ path: fileURLToPath(output("mobile")), animations: "disabled", caret: "hide" });
   for (const width of [320, 393, 430]) {
     await phone.setViewportSize({ width, height: 770 });
     const card = await phone.locator(".prompt-card").boundingBox();
@@ -147,6 +151,7 @@ test("pair Desktop with a mobile command approval", async t => {
       assert.deepEqual(button.radius, [desktopStop.radius, desktopStop.radius]);
     }
   }
+  if (!writeScreenshots) return;
   const hero = await browser.newPage({ viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 2.5 });
   t.after(() => hero.close());
   await hero.goto(new URL("hero.html", import.meta.url).href);
@@ -226,6 +231,32 @@ test("Mobile has one session menu and explains unavailable terminals", async t =
   await phone.evaluate(() => window.fixture.emit('bob:connection-state', { state: 'disconnected', machine: { endpoint_id: 'demo' } }));
   await drawer.getByText('Host disconnected').waitFor();
   assert.deepEqual(await calls(phone, 'pty_spawn'), []);
+});
+
+test("Mobile workbench icons have labels, keyboard focus and 44px tap targets", async t => {
+  const page = await workspace(t, "black", "mobile-workbench");
+  await page.setViewportSize({ width: 320, height: 640 });
+  await page.getByRole("button", { name: "Workbench", exact: true }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Files" }).click();
+  await page.locator(".mw-row").click();
+  await page.locator(".mobile-workspace pre").waitFor();
+  const toolbar = page.locator(".mw-toolbar");
+  const back = toolbar.getByRole("button", { name: "Back", exact: true });
+  const refresh = toolbar.getByRole("button", { name: "Refresh", exact: true });
+  for (const button of [back, refresh]) {
+    const { x, width, height } = await button.boundingBox();
+    assert.ok(width >= 44 && height >= 44 && x >= 0 && x + width <= 320);
+    await button.hover();
+    assert.equal(await button.evaluate(el => getComputedStyle(el).backgroundClip), "padding-box");
+  }
+  await back.focus();
+  await page.keyboard.press("Tab");
+  assert.ok(await refresh.evaluate(el => el.matches(":focus-visible") && getComputedStyle(el).outlineStyle !== "none"));
+  const reads = (await calls(page, "read_workspace_file")).length;
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(n => window.fixture.calls.filter(c => c.cmd === "read_workspace_file").length > n, reads);
+  await back.click();
+  await page.locator(".mw-row").waitFor();
 });
 
 test("Mobile drawer restores selections and shells per session, never silently restarts", async t => {
@@ -317,6 +348,75 @@ test("mobile keeps saved palettes and follows appearance only in System", async 
 
 const calls = (page, command) => page.evaluate(cmd => window.fixture.calls.filter(item => item.cmd === cmd), command);
 
+for (const mode of ["plan", "mobile-plan"]) {
+  test(`${mode}: equal actions and room for feedback at narrow widths`, async t => {
+    const mobile = mode === "mobile-plan";
+    const page = await workspace(t, "dark", mode);
+    const card = page.locator(".prompt-card.plan");
+    const feedback = card.getByRole("textbox");
+    const approve = card.getByRole("button", { name: "Approve Plan" });
+    const revise = card.getByRole("button", { name: "Revise" });
+    await feedback.waitFor();
+    await page.evaluate(() => document.fonts.ready);
+    for (const width of mobile ? [320, 393, 430] : [640, 340]) {
+      if (mobile) await page.setViewportSize({ width, height: 800 });
+      else await card.evaluate((el, w) => { el.style.width = `${w}px`; }, width);
+      const [input, first, second] = await Promise.all([feedback, approve, revise].map(el => el.boundingBox()));
+      assert.equal(first.y, second.y);
+      assert.equal(first.height, second.height);
+      assert.ok(Math.abs(first.width - second.width) <= 1);
+      assert.ok(await card.evaluate(el => el.scrollWidth <= el.clientWidth));
+      if (mobile || width === 340) {
+        assert.ok(input.y + input.height <= first.y);
+        assert.ok(input.width >= first.width + second.width);
+      } else {
+        assert.ok(input.x + input.width <= first.x);
+      }
+      if (mobile) assert.ok(first.height >= 44 && input.height >= 44);
+    }
+    await feedback.fill("  Include weekends  ");
+    await page.keyboard.press("Tab");
+    assert.ok(await approve.evaluate(el => el.matches(":focus-visible") && getComputedStyle(el).outlineStyle !== "none"));
+    if (mobile) {
+      for (const button of [approve, revise]) {
+        await button.hover();
+        assert.equal(await button.evaluate(el => getComputedStyle(el).backgroundClip), "padding-box");
+      }
+    }
+    await (mobile ? approve : revise).click();
+    const [decision] = await calls(page, "decide_plan");
+    assert.equal(decision.operationId, "plan");
+    assert.equal(decision.revision, 2);
+    assert.equal(decision.approve, mobile);
+    assert.equal(decision.feedback, mobile ? null : "Include weekends");
+  });
+}
+
+for (const mode of ["tool-cards", "mobile-tool-cards"]) {
+  test(`${mode}: unknown tools replace truncated previews with readable results`, async t => {
+    const page = await workspace(t, "light", mode);
+    const row = page.locator(".tool-row").filter({ hasText: "Route lookup" });
+    assert.doesNotMatch(await row.innerText(), /nearby_stops|[{}]/);
+    await row.locator(".tool-head").click();
+    await row.getByText("Porto Norte", { exact: false }).waitFor();
+    assert.match(await row.innerText(), /minutes away: 12/i);
+    assert.doesNotMatch(await row.innerText(), /nearby_stops|[{}]|\[object Object\]/);
+  });
+}
+
+for (const mode of ["running-command", "mobile-running-command"]) {
+  test(`${mode}: show a multiline shell preview without serialized arguments`, async t => {
+    const page = await workspace(t, "dark", mode);
+    const row = page.locator(".tool-row").filter({ hasText: "python3" });
+    await row.locator(".tool-head").click();
+    const command = await row.locator(".bash-cmd-part").textContent();
+    assert.match(command, /^python3 - <<'EOF'\nprint\("/);
+    assert.match(command, mode === "running-command" ? /\nEOF$/ : /\n…$/);
+    assert.equal(await row.locator(".bash-out-part").textContent(), "Running…");
+    assert.doesNotMatch(await row.textContent(), /bash \{|"command":|\\nprint/);
+  });
+}
+
 test("Desktop collapses long job lists and keeps expanded jobs scrollable", async t => {
   const page = await workspace(t, "dark", "many-jobs");
   const toggle = page.getByRole("button", { name: "12 background jobs" });
@@ -336,6 +436,31 @@ test("Desktop collapses long job lists and keeps expanded jobs scrollable", asyn
   await toggle.click();
   assert.equal(await rows.count(), 0);
   assert.equal((await calls(page, "stop_job")).length, 0);
+});
+
+test("Workbench shortcuts toggle panels without writing to or replacing the focused terminal", async t => {
+  const page = await workspace(t, "dark");
+  const primary = await page.evaluate(() => navigator.platform.toLowerCase().includes("mac") ? "Meta" : "Control");
+  const active = page.locator('.workbench-rail:visible .workbench-tab[aria-selected="true"]');
+  const terminal = page.locator(".xterm-helper-textarea:focus");
+  const toggleTerminal = () => page.keyboard.press("Control+Backquote");
+  await toggleTerminal();
+  await terminal.waitFor({ state: "attached" });
+  await toggleTerminal();
+  await active.waitFor({ state: "hidden" });
+  await page.locator(".composer-textarea:focus").waitFor();
+  await toggleTerminal();
+  await terminal.waitFor({ state: "attached" });
+  await page.keyboard.press(`${primary}+Shift+KeyE`);
+  await active.getByText("Files").waitFor();
+  await toggleTerminal();
+  await terminal.waitFor({ state: "attached" });
+  await page.keyboard.press(`${primary}+Shift+KeyD`);
+  await active.getByText("Diffs").waitFor();
+  await page.locator(".git-diff-pane .diff-line.add").first().waitFor();
+  assert.equal((await calls(page, "pty_spawn")).length, 1);
+  assert.deepEqual(await calls(page, "pty_write"), []);
+  assert.deepEqual(await calls(page, "pty_kill"), []);
 });
 
 test("Desktop isolates side panels and keeps only the owner's shell alive until closed", async t => {
@@ -399,6 +524,86 @@ test("review Git changes", async t => {
   await page.getByRole("button", { name: "Git Changes", exact: true }).click();
   await page.locator(".git-diff-pane .diff-line.add").first().waitFor();
   await page.locator(".git-diff-pane .diff-line.del").first().waitFor();
+});
+
+test("Git refresh keeps the rendered diff and scroll until the target changes", async t => {
+  const page = await workspace(t, "dark", "long-diff");
+  await page.getByRole("button", { name: "Git Changes", exact: true }).click();
+  const pane = page.locator(".git-diff-scroll");
+  const first = pane.locator(".diff-line").first();
+  const refresh = page.locator(".git-drawer-head").getByRole("button", { name: "Refresh" });
+  const position = () => pane.evaluate(el => [el.scrollLeft, el.scrollTop]);
+  const requests = async () => (await calls(page, "get_git_diff")).length;
+  const startRefresh = async () => {
+    const count = await requests();
+    await page.evaluate(() => { window.fixture.delayDiff = true; });
+    await refresh.click();
+    await page.waitForFunction(() => !window.fixture.delayDiff);
+    await page.locator('.git-diff-scroll[aria-busy="true"]').waitFor();
+    assert.equal(await refresh.getAttribute("aria-busy"), "true");
+    assert.ok(await refresh.isDisabled());
+    assert.equal(await requests(), count + 1);
+  };
+  await pane.getByText("+src/routes.ts revision", { exact: false }).waitFor();
+  await page.evaluate(() => document.fonts.ready);
+  const size = await refresh.boundingBox();
+  assert.equal(size.height, 24);
+  await page.locator(".git-drawer-head button").first().focus();
+  await page.keyboard.press("Tab");
+  assert.ok(await refresh.evaluate(el => el.matches(":focus-visible") && getComputedStyle(el).outlineStyle !== "none"));
+  const line = await first.elementHandle();
+  await pane.evaluate(el => el.scrollTo(120, 1500));
+  const retained = async () => {
+    assert.deepEqual(await position(), [120, 1500]);
+    assert.ok(await line.evaluate(el => el.isConnected));
+    assert.deepEqual(await refresh.boundingBox(), size);
+  };
+  const before = await requests();
+  const statusCount = (await calls(page, "get_git_status")).length;
+  await startRefresh();
+  // Pass the initial 320ms status debounce while the manual refresh is pending.
+  await page.clock.fastForward(400);
+  assert.equal((await calls(page, "get_git_status")).length, statusCount + 1);
+  await retained();
+  await page.evaluate(() => window.fixture.releaseDiff());
+  await pane.getByText(`+src/routes.ts revision ${before + 1}`, { exact: true }).waitFor();
+  assert.equal(await requests(), before + 1);
+  await retained();
+  await startRefresh();
+  await page.evaluate(() => window.fixture.releaseDiff(true));
+  await page.locator('.git-diff-toolbar [role="status"]').waitFor();
+  await retained();
+  await startRefresh();
+  await page.locator('.git-file-row[title="test/routes.test.ts"]').click();
+  await pane.getByText("+test/routes.test.ts revision", { exact: false }).waitFor();
+  assert.deepEqual(await position(), [0, 0]);
+  await page.evaluate(() => window.fixture.releaseDiff());
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.match(await first.innerText(), /test\/routes.test.ts/);
+  await pane.evaluate(el => el.scrollTo(120, 1500));
+  await page.locator(".git-file-list > .git-file-row").click();
+  await pane.getByText("+all revision", { exact: false }).waitFor();
+  assert.deepEqual(await position(), [0, 0]);
+});
+
+test("Desktop Markdown opens web links externally without leaving the chat", async t => {
+  const page = await workspace(t, "light", "links");
+  const original = page.url();
+  const { origin } = new URL(original);
+  const secure = origin.replace("http:", "https:");
+  const guide = `${secure}/guide?q=bus#night`;
+  const link = name => page.locator(".prose").getByText(name, { exact: true });
+  await page.locator(".composer-textarea").fill("Keep this draft");
+  await link("Guide").click();
+  await link("Local").press("Enter");
+  await link("Guide").click({ modifiers: ["ControlOrMeta"] });
+  await link("Guide").click({ button: "middle" });
+  for (const name of ["Relative", "Unsupported", "Malformed", "Failed"]) await link(name).click();
+  assert.deepEqual((await calls(page, "open_external_url")).map(c => c.url),
+    [guide, `${origin}/local`, guide, guide, `${secure}/failed`]);
+  assert.equal(page.url(), original);
+  assert.equal(page.context().pages().length, 1);
+  assert.equal(await page.locator(".composer-textarea").innerText(), "Keep this draft");
 });
 
 test("switch to True Black in Settings", async t => {

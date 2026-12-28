@@ -12,6 +12,7 @@ import {
   Terminal,
   Users,
 } from "lucide-react";
+import { workbenchShortcuts } from "../utils/workbenchShortcuts";
 import type { WorkbenchKind } from "./RightWorkbench";
 
 interface ActivityBarProps {
@@ -117,7 +118,7 @@ export const ActivityBar: React.FC<ActivityBarProps> = ({
           className={`activity-btn ${activeWorkbenchKind === "files" ? "active" : ""}`}
           disabled={!hasWorkspace}
           onClick={() => onToggleWorkbench("files")}
-          title="Workspace Files"
+          title={`Workspace Files · ${workbenchShortcuts.files}`}
           aria-label="Workspace Files"
         >
           <FolderTree size={18} strokeWidth={1.75} />
@@ -130,8 +131,8 @@ export const ActivityBar: React.FC<ActivityBarProps> = ({
           onClick={() => onToggleWorkbench("diffs")}
           title={
             gitDirtyCount > 0
-              ? `Git Changes (${gitDirtyCount} changed) · /diff`
-              : "Git Changes · /diff"
+              ? `Git Changes (${gitDirtyCount} changed) · ${workbenchShortcuts.diffs} · /diff`
+              : `Git Changes · ${workbenchShortcuts.diffs} · /diff`
           }
           aria-label="Git Changes"
         >
@@ -148,7 +149,7 @@ export const ActivityBar: React.FC<ActivityBarProps> = ({
           className={`activity-btn ${activeWorkbenchKind === "terminal" ? "active" : ""}`}
           disabled={!hasWorkspace}
           onClick={() => onToggleWorkbench("terminal")}
-          title="Terminal"
+          title={`Terminal · ${workbenchShortcuts.terminal}`}
           aria-label="Terminal"
         >
           <Terminal size={18} strokeWidth={1.75} />

@@ -7,6 +7,7 @@ import {
   extractFileEditDelta,
   formatToolBody,
   formatToolInputFallback,
+  formatToolText,
   formatToolTitle,
   isMarkdownTool,
   isRedundantToolSummary,
@@ -222,7 +223,6 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
     const [expanded, setExpanded] = useState(initialExpanded || forceExpanded);
     const [fullOutput, setFullOutput] = useState<string | null>(null);
     const [loadedResultId, setLoadedResultId] = useState<string | null>(null);
-    const [loading, setLoading] = useState(false);
 
     useEffect(() => {
       if (forceExpanded && !expanded) {
@@ -235,12 +235,12 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
     // whenever expanded via click, initialExpanded, or forceExpanded.
     const toolId = tool?.id ?? null;
     const toolResultId = tool?.result ?? null;
-    const toolHasResult = Boolean(toolResultId);
-    const fallbackPreview = tool?.presentation?.body_preview || entry.text || "";
+    const loading = expanded && !!toolId && !!toolResultId && loadedResultId !== toolResultId;
+    const resultText = entry.kind === "tool_call" ? "" : entry.text;
+    const fallbackPreview = tool?.presentation?.body_preview || resultText;
     useEffect(() => {
       if (!expanded || !toolId || !toolResultId || loadedResultId === toolResultId) return;
       let cancelled = false;
-      setLoading(true);
       transport
         .getToolOutput(toolId)
         .then((text) => {
@@ -254,9 +254,6 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
             setFullOutput(fallbackPreview);
             setLoadedResultId(toolResultId);
           }
-        })
-        .finally(() => {
-          if (!cancelled) setLoading(false);
         });
       return () => {
         cancelled = true;
@@ -270,7 +267,7 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
       entry.kind === "tool_error" ||
       tool?.state === "failed" ||
       tool?.state === "unknown";
-    const rawBody = fullOutput ?? pres?.body_preview ?? entry.text;
+    const rawBody = (loadedResultId === toolResultId ? fullOutput : null) ?? fallbackPreview;
 
     const display = useMemo(() => (tool ? formatToolTitle(tool) : null), [tool]);
     const fileDelta = useMemo(() => extractFileEditDelta(entry), [entry]);
@@ -317,13 +314,13 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
     if (!tool || !display) return null;
 
     const bClass = bulletClass(tool.state, isError);
-    const rawSummary = pres?.summary ?? (isError ? entry.text : null);
+    const rawSummary = pres?.summary ?? (isError ? resultText : null);
     const showSummary =
       rawSummary && (isError || !isRedundantToolSummary(tool.name, rawSummary));
     const summaryText = showSummary
       ? isError
         ? cleanErrorText(rawSummary)
-        : rawSummary
+        : formatToolText(rawSummary)
       : null;
 
     const exitBadge =
@@ -333,20 +330,12 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
 
     const hasExpandable = Boolean(
       FILE_DIFF_TOOLS.has(tool.name) ||
-        pres?.body_preview ||
+        fallbackPreview.trim() ||
         tool.result ||
-        entry.text.trim() ||
         Object.keys(tool.input_preview || {}).length > 0
     );
 
     const renderAsMarkdown = isMarkdownTool(tool.name);
-    const awaitingFullMarkdown = Boolean(
-      renderAsMarkdown &&
-        toolHasResult &&
-        loadedResultId !== toolResultId &&
-        !pres?.body_preview &&
-        formattedBody.trimStart().startsWith("{")
-    );
 
     const canNavigateToAgent = Boolean(
       (tool.name === "spawn_agent" || tool.name === "launch_agent") &&
@@ -383,7 +372,7 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
       e.stopPropagation();
       if (!onInspect) return;
       const label = display.target ? `${display.verb} ${display.target}` : display.verb;
-      if (fullOutput !== null) {
+      if (fullOutput !== null && loadedResultId === toolResultId) {
         onInspect(label, formatToolBody(tool.name, fullOutput, isError), renderAsMarkdown);
         return;
       }
@@ -391,6 +380,7 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
         try {
           const text = await transport.getToolOutput(tool.id);
           setFullOutput(text);
+          setLoadedResultId(tool.result);
           onInspect(label, formatToolBody(tool.name, text, isError), renderAsMarkdown);
           return;
         } catch {
@@ -399,7 +389,7 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
       }
       onInspect(
         label,
-        formatToolBody(tool.name, pres?.body_preview || entry.text, isError) ||
+        formatToolBody(tool.name, fallbackPreview, isError) ||
           formatToolInputFallback(tool.name, tool.input_preview, tool.state),
         renderAsMarkdown
       );
@@ -507,6 +497,7 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
                   ) : (
                     bashCommand
                   )}
+                  {toolInputPreview?.preview_truncated === true && "\n…"}
                 </pre>
               </div>
               <div className="bash-divider" />
@@ -526,7 +517,7 @@ export const ToolCard: React.FC<ToolCardProps> = React.memo(
             </div>
           ) : (
             <div className="tool-body">
-              {loading || awaitingFullMarkdown ? (
+              {loading ? (
                 <div style={{ color: "var(--text-3)" }}>Loading output…</div>
               ) : diffPreview ? (
                 diffPreview
